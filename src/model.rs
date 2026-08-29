@@ -1,0 +1,1079 @@
+//! The typed view of a mailsift `.reservation.json` record.
+//!
+//! mailsift archives each reservation leg under
+//! `<reservations_dir>/<year>/<provider-slug>-<number>[-<date>].json`,
+//! keeping the extractor's schema.org payload verbatim. This module
+//! reads those files back into a [`Segment`]: one dated thing that
+//! happens on a trip.
+//!
+//! The deserialisation is deliberately forgiving. Extractors are
+//! per-vendor scripts and the payloads vary; a field in a shape we
+//! don't model should cost us that field, not the whole booking. What
+//! we refuse is a segment with no usable start time, since a segment
+//! that can't be placed on a timeline has nothing to contribute.
+
+use std::fmt;
+
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use serde::Deserialize;
+
+/// What kind of thing a segment is. Mirrors the schema.org
+/// reservation types mailsift's extractors emit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SegmentKind {
+    Flight,
+    Train,
+    Bus,
+    Boat,
+    Lodging,
+    Event,
+    Food,
+}
+
+impl SegmentKind {
+    /// Stable machine-readable name, used in URLs and CSS classes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SegmentKind::Flight => "flight",
+            SegmentKind::Train => "train",
+            SegmentKind::Bus => "bus",
+            SegmentKind::Boat => "boat",
+            SegmentKind::Lodging => "lodging",
+            SegmentKind::Event => "event",
+            SegmentKind::Food => "food",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SegmentKind::Flight => "Flight",
+            SegmentKind::Train => "Train",
+            SegmentKind::Bus => "Bus",
+            SegmentKind::Boat => "Ferry",
+            SegmentKind::Lodging => "Stay",
+            SegmentKind::Event => "Event",
+            SegmentKind::Food => "Restaurant",
+        }
+    }
+
+    /// Whether this kind moves you between places. Travel segments
+    /// bound a trip; lodging and events happen inside one, and on
+    /// their own don't make a trip.
+    pub fn is_travel(self) -> bool {
+        matches!(
+            self,
+            SegmentKind::Flight | SegmentKind::Train | SegmentKind::Bus | SegmentKind::Boat
+        )
+    }
+}
+
+/// One dated entry on a trip's timeline, parsed from a single
+/// reservation record.
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub kind: SegmentKind,
+    /// Booking reference, when the record carried one. Tickets are
+    /// matched back to segments through this.
+    pub reservation_number: Option<String>,
+    /// Airline, operator, hotel or venue name.
+    pub provider: Option<String>,
+    /// Who the booking is for.
+    pub under_name: Option<String>,
+    /// Service identifier: flight number, train number, vehicle name.
+    pub code: Option<String>,
+    /// Carrier's short code (an airline's IATA code), prefixed to
+    /// `code` to make the service number you'd read off a ticket.
+    pub provider_code: Option<String>,
+    pub start: Timestamp,
+    pub end: Option<Timestamp>,
+    /// Where the segment starts: departure airport/station, or the
+    /// hotel/venue for a stationary segment.
+    pub origin: Option<Place>,
+    /// Where a travel segment ends. `None` for stationary kinds.
+    pub destination: Option<Place>,
+    /// Free-text detail: party size for a restaurant, event name.
+    pub detail: Option<String>,
+    /// Vendor page for managing the booking.
+    pub url: Option<String>,
+}
+
+impl Segment {
+    /// One-line description, the way it reads on the timeline.
+    pub fn summary(&self) -> String {
+        match self.kind {
+            SegmentKind::Lodging => {
+                let name = self.place_name().unwrap_or("Accommodation");
+                format!("Stay at {name}")
+            }
+            SegmentKind::Event => self
+                .detail
+                .clone()
+                .or_else(|| self.place_name().map(str::to_string))
+                .unwrap_or_else(|| "Event".to_string()),
+            SegmentKind::Food => {
+                let name = self.place_name().unwrap_or("Restaurant");
+                match self.detail.as_deref() {
+                    Some(d) => format!("{name} ({d})"),
+                    None => name.to_string(),
+                }
+            }
+            _ => {
+                let route = format!(
+                    "{} to {}",
+                    self.origin.as_ref().map_or("?", Place::label),
+                    self.destination.as_ref().map_or("?", Place::label),
+                );
+                match self.service_code() {
+                    Some(code) => format!("{code}: {route}"),
+                    None => format!("{} {route}", self.kind.label()),
+                }
+            }
+        }
+    }
+
+    /// Operator code plus service number, as printed on a ticket
+    /// (`FR1234`). Falls back to whichever half is present.
+    pub fn service_code(&self) -> Option<String> {
+        let code = self
+            .code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let carrier = self
+            .provider_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (carrier, code) {
+            (Some(c), Some(n)) => Some(format!("{c}{n}")),
+            (Some(c), None) => Some(c.to_string()),
+            (None, Some(n)) => Some(n.to_string()),
+            (None, None) => None,
+        }
+    }
+
+    fn place_name(&self) -> Option<&str> {
+        self.origin.as_ref().and_then(|p| p.name.as_deref())
+    }
+
+    /// The city this segment is "at" for trip-naming purposes: where a
+    /// travel segment lands, or where a stationary one happens.
+    pub fn locality(&self) -> Option<&str> {
+        let place = match self.kind.is_travel() {
+            true => self.destination.as_ref(),
+            false => self.origin.as_ref(),
+        }?;
+        place.locality.as_deref().or(place.name.as_deref())
+    }
+}
+
+/// A place a segment departs from, arrives at, or happens in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Place {
+    pub name: Option<String>,
+    /// Airport IATA code, or a station identifier.
+    pub code: Option<String>,
+    pub locality: Option<String>,
+    pub address: Option<String>,
+}
+
+impl Place {
+    /// Shortest unambiguous label: the code when there is one (`AMS`),
+    /// otherwise the name.
+    pub fn label(&self) -> &str {
+        self.code
+            .as_deref()
+            .or(self.name.as_deref())
+            .or(self.locality.as_deref())
+            .unwrap_or("?")
+    }
+
+    fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.code.is_none()
+            && self.locality.is_none()
+            && self.address.is_none()
+    }
+}
+
+/// A reservation timestamp, which may or may not carry a UTC offset.
+///
+/// Travel times are inherently local: a flight leaving at 08:00 leaves
+/// at 08:00 local whatever the reader's timezone, and many extractors
+/// have no offset to give. Keeping the two cases apart means a zoned
+/// time can be ordered exactly while a floating one is displayed as
+/// written rather than silently shifted.
+///
+/// `Date` is the third case, and it exists so the renderer doesn't
+/// invent precision the booking never had: a check-in given as
+/// `2026-05-14` sorts as that day's midnight but must not be shown as
+/// "00:00", which reads as a time the hotel told you.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timestamp {
+    Zoned(DateTime<FixedOffset>),
+    Floating(NaiveDateTime),
+    Date(NaiveDate),
+}
+
+impl Timestamp {
+    /// The instant to sort and compare by. A floating time is treated
+    /// as UTC: without a zone there is nothing better to assume, and
+    /// segments of one trip are usually hours apart, far more than the
+    /// error this introduces.
+    pub fn instant(self) -> DateTime<Utc> {
+        match self {
+            Timestamp::Zoned(dt) => dt.with_timezone(&Utc),
+            Timestamp::Floating(dt) => dt.and_utc(),
+            Timestamp::Date(d) => d.and_time(NaiveTime::MIN).and_utc(),
+        }
+    }
+
+    /// The local wall-clock time, which is what a traveller reads off
+    /// a ticket.
+    pub fn naive(self) -> NaiveDateTime {
+        match self {
+            Timestamp::Zoned(dt) => dt.naive_local(),
+            Timestamp::Floating(dt) => dt,
+            Timestamp::Date(d) => d.and_time(NaiveTime::MIN),
+        }
+    }
+
+    /// Whether the booking gave a day but no time of day.
+    pub fn is_date_only(self) -> bool {
+        matches!(self, Timestamp::Date(_))
+    }
+
+    pub fn date(self) -> NaiveDate {
+        self.naive().date()
+    }
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Timestamp::Date(d) => write!(f, "{}", d.format("%Y-%m-%d")),
+            _ => write!(f, "{}", self.naive().format("%Y-%m-%d %H:%M")),
+        }
+    }
+}
+
+/// Parse the date-time spellings that reach us through mailsift's
+/// extractors: RFC 3339, naive ISO 8601 with or without seconds, and
+/// date-only values (which lodging extractors emit for check-in and
+/// check-out days).
+pub fn parse_timestamp(raw: &str) -> Option<Timestamp> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(Timestamp::Zoned(dt));
+    }
+    // `2026-04-10T08:00:00Z` without the colon in the offset, and
+    // other near-misses chrono's RFC 3339 parser rejects.
+    if let Some(trimmed) = s.strip_suffix('Z')
+        && let Ok(dt) = DateTime::parse_from_rfc3339(&format!("{trimmed}+00:00"))
+    {
+        return Some(Timestamp::Zoned(dt));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(Timestamp::Floating(dt));
+        }
+    }
+    // Date-only, as most lodging extractors give check-in and
+    // check-out. Kept distinct so it isn't rendered as midnight.
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Some(Timestamp::Date(d));
+    }
+    parse_instant_localizable(s)
+}
+
+/// Tebi serialises times as the debug representation of its internal
+/// `InstantLocalizable` type rather than as ISO 8601. mailsift already
+/// understands it on the calendar path; we need it here too or those
+/// restaurant bookings lose their start time. The year is two digits
+/// and is read as `20YY`.
+fn parse_instant_localizable(s: &str) -> Option<Timestamp> {
+    let inner = s
+        .strip_prefix("InstantLocalizable(instant ")?
+        .split_once(',')
+        .map(|(head, _)| head)?
+        .trim();
+    let (date_part, time_part) = inner.strip_suffix('Z')?.split_once('T')?;
+    let (year, rest) = date_part.split_once('-')?;
+    if year.len() != 2 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(&format!("20{year}-{rest}T{time_part}+00:00"))
+        .ok()
+        .map(Timestamp::Zoned)
+}
+
+/// The wire shape of one reservation record, as archived by mailsift.
+///
+/// Every field is optional and every nested node tolerates being a
+/// bare string instead of an object, because that is what extractors
+/// actually emit. `@type` drives the mapping to a [`SegmentKind`]; an
+/// unrecognised type yields `None` rather than an error, so a future
+/// mailsift kind passes through quietly instead of failing a scan.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    #[serde(rename = "@type", default)]
+    type_: Option<String>,
+    #[serde(default)]
+    reservation_number: Option<Scalar>,
+    #[serde(default)]
+    reservation_id: Option<Scalar>,
+    #[serde(default)]
+    identifier: Option<Scalar>,
+    #[serde(default)]
+    under_name: Option<Node>,
+    #[serde(default)]
+    provider: Option<Node>,
+    #[serde(default)]
+    broker: Option<Node>,
+    #[serde(default, deserialize_with = "lenient")]
+    reservation_for: For,
+    /// Lodging check-in. Most extractors emit the date-only
+    /// `checkinDate` spelling instead, so accept both.
+    #[serde(default, alias = "checkinDate")]
+    checkin_time: Option<Scalar>,
+    #[serde(default, alias = "checkoutDate")]
+    checkout_time: Option<Scalar>,
+    #[serde(default)]
+    start_time: Option<Scalar>,
+    #[serde(default)]
+    end_time: Option<Scalar>,
+    #[serde(default)]
+    party_size: Option<Scalar>,
+    #[serde(default)]
+    url: Option<Scalar>,
+    #[serde(default)]
+    reservation_status: Option<Scalar>,
+}
+
+/// The nested `reservationFor` node, flattened across every
+/// reservation type. Which fields are populated depends on the type;
+/// the serde aliases absorb schema.org's per-mode spellings of the
+/// same concept (`departureStation` vs `departureBusStop`).
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct For {
+    #[serde(default)]
+    name: Option<Scalar>,
+    #[serde(default)]
+    flight_number: Option<Scalar>,
+    #[serde(default)]
+    train_number: Option<Scalar>,
+    #[serde(default)]
+    bus_number: Option<Scalar>,
+    #[serde(default)]
+    vehicle_name: Option<Scalar>,
+    #[serde(default)]
+    airline: Option<Node>,
+    #[serde(default)]
+    provider: Option<Node>,
+    #[serde(
+        default,
+        alias = "departureStation",
+        alias = "departureBusStop",
+        alias = "departureBoatTerminal"
+    )]
+    departure_airport: Option<Node>,
+    #[serde(
+        default,
+        alias = "arrivalStation",
+        alias = "arrivalBusStop",
+        alias = "arrivalBoatTerminal"
+    )]
+    arrival_airport: Option<Node>,
+    #[serde(default)]
+    departure_time: Option<Scalar>,
+    #[serde(default)]
+    arrival_time: Option<Scalar>,
+    #[serde(default)]
+    start_date: Option<Scalar>,
+    #[serde(default)]
+    end_date: Option<Scalar>,
+    #[serde(default)]
+    door_time: Option<Scalar>,
+    #[serde(default)]
+    location: Option<Node>,
+    #[serde(default)]
+    address: Option<Node>,
+    #[serde(default)]
+    url: Option<Scalar>,
+}
+
+/// A value that ought to be a string but is routinely a number:
+/// booking references are often all digits, and flight numbers arrive
+/// both ways. Anything else degrades to `None`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Scalar {
+    Text(String),
+    Number(serde_json::Number),
+    Other(serde::de::IgnoredAny),
+}
+
+impl Scalar {
+    fn get(&self) -> Option<String> {
+        let s = match self {
+            Scalar::Text(s) => s.trim().to_string(),
+            Scalar::Number(n) => n.to_string(),
+            Scalar::Other(_) => return None,
+        };
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn scalar(v: &Option<Scalar>) -> Option<String> {
+    v.as_ref().and_then(Scalar::get)
+}
+
+/// First populated scalar from a list of candidates.
+fn first(candidates: [&Option<Scalar>; 4]) -> Option<String> {
+    candidates.into_iter().find_map(scalar)
+}
+
+/// A schema.org node: a `Place`, `Organization`, `Person` or
+/// `Airport`. May be given as a bare string, and the `Other` arm keeps
+/// an unexpected array or number from failing the whole record.
+///
+/// `Object` is deserialised through [`object_only`] rather than
+/// directly: serde fills a struct from a JSON *array* positionally, so
+/// `["Ann", "Bob"]` in `underName` would otherwise deserialise to a
+/// node named Ann with Bob as its IATA code. An array of names is a
+/// shape we don't model, and it has to reach `Other`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Node {
+    Text(String),
+    #[serde(deserialize_with = "object_only")]
+    Object(Box<NodeFields>),
+    Other(serde::de::IgnoredAny),
+}
+
+/// Deserialise a node's fields, rejecting anything that isn't a JSON
+/// object so the untagged enum falls through to the next arm.
+fn object_only<'de, D>(de: D) -> Result<Box<NodeFields>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(de)? {
+        v @ serde_json::Value::Object(_) => serde_json::from_value(v)
+            .map(Box::new)
+            .map_err(D::Error::custom),
+        _ => Err(D::Error::custom("not an object")),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct NodeFields {
+    #[serde(default)]
+    name: Option<Scalar>,
+    #[serde(default)]
+    iata_code: Option<Scalar>,
+    #[serde(default)]
+    identifier: Option<Scalar>,
+    #[serde(default)]
+    address: Option<Node>,
+    #[serde(default)]
+    address_locality: Option<Scalar>,
+    #[serde(default)]
+    address_region: Option<Scalar>,
+    #[serde(default)]
+    address_country: Option<Scalar>,
+    #[serde(default)]
+    street_address: Option<Scalar>,
+    #[serde(default)]
+    postal_code: Option<Scalar>,
+    #[serde(default)]
+    location: Option<Node>,
+}
+
+impl Node {
+    fn name(&self) -> Option<String> {
+        match self {
+            Node::Text(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Node::Object(o) => scalar(&o.name),
+            Node::Other(_) => None,
+        }
+    }
+
+    /// Short code: an airport's IATA code, or a station identifier.
+    fn code(&self) -> Option<String> {
+        match self {
+            Node::Object(o) => scalar(&o.iata_code).or_else(|| scalar(&o.identifier)),
+            _ => None,
+        }
+    }
+
+    /// Render the node as a postal address line. A bare string node is
+    /// already one; an object is joined from its parts.
+    fn address_line(&self) -> Option<String> {
+        match self {
+            Node::Text(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Node::Object(o) => {
+                let parts: Vec<String> = [
+                    &o.street_address,
+                    &o.postal_code,
+                    &o.address_locality,
+                    &o.address_region,
+                    &o.address_country,
+                ]
+                .into_iter()
+                .filter_map(scalar)
+                .collect();
+                (!parts.is_empty()).then(|| parts.join(", "))
+            }
+            Node::Other(_) => None,
+        }
+    }
+
+    fn locality(&self) -> Option<String> {
+        match self {
+            Node::Object(o) => scalar(&o.address_locality).or_else(|| {
+                o.address
+                    .as_ref()
+                    .and_then(Node::locality)
+                    .or_else(|| o.location.as_ref().and_then(Node::locality))
+            }),
+            _ => None,
+        }
+    }
+
+    /// Collapse the node into a [`Place`], following one level of
+    /// nesting into `address` / `location` for the fields that
+    /// commonly live there.
+    fn place(&self) -> Place {
+        let nested_address = match self {
+            Node::Object(o) => o
+                .address
+                .as_ref()
+                .and_then(Node::address_line)
+                .or_else(|| o.location.as_ref().and_then(Node::address_line)),
+            _ => None,
+        };
+        Place {
+            name: self.name(),
+            code: self.code(),
+            locality: self.locality(),
+            address: nested_address.or_else(|| match self {
+                // A bare-string node is an address only when it isn't
+                // already serving as the name.
+                Node::Text(_) => None,
+                _ => self.address_line(),
+            }),
+        }
+    }
+}
+
+/// Deserialise a nested node into `For`, falling back to the empty
+/// struct for shapes we don't model. Keeps one odd value from sinking
+/// an otherwise-usable booking.
+fn lenient<'de, D>(de: D) -> Result<For, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+fn kind_for(type_: &str) -> Option<SegmentKind> {
+    match type_ {
+        "FlightReservation" => Some(SegmentKind::Flight),
+        "TrainReservation" => Some(SegmentKind::Train),
+        "BusReservation" => Some(SegmentKind::Bus),
+        "BoatReservation" => Some(SegmentKind::Boat),
+        "LodgingReservation" => Some(SegmentKind::Lodging),
+        "EventReservation" => Some(SegmentKind::Event),
+        "FoodEstablishmentReservation" => Some(SegmentKind::Food),
+        _ => None,
+    }
+}
+
+/// Split a document into its legs. Extractors emitting JSON-LD
+/// sometimes wrap even a single booking in an array, and mailsift
+/// files each leg separately, so both shapes reach us.
+fn legs(doc: serde_json::Value) -> Vec<serde_json::Value> {
+    match doc {
+        serde_json::Value::Array(items) => items,
+        other => vec![other],
+    }
+}
+
+/// Parse an archived reservation document into segments.
+///
+/// Legs whose `@type` we don't recognise, and legs with no usable
+/// start time, are skipped: neither can be placed on a timeline.
+pub fn parse(doc: &serde_json::Value) -> Vec<Segment> {
+    legs(doc.clone())
+        .into_iter()
+        .filter_map(|leg| serde_json::from_value::<Record>(leg).ok())
+        .filter_map(segment_from)
+        .collect()
+}
+
+fn segment_from(r: Record) -> Option<Segment> {
+    let kind = kind_for(r.type_.as_deref()?)?;
+
+    // A cancelled booking is still a record but shouldn't shape a
+    // trip. schema.org spells the status as a URL, so compare the
+    // last path segment.
+    if let Some(status) = scalar(&r.reservation_status)
+        && status.rsplit('/').next() == Some("ReservationCancelled")
+    {
+        return None;
+    }
+
+    let f = r.reservation_for;
+
+    // Each kind keeps its times in a different pair of fields, and
+    // several accept aliases. Resolve both ends here so the rest of
+    // the mapping is kind-independent.
+    let (start_raw, end_raw) = match kind {
+        SegmentKind::Lodging => (
+            first([&r.checkin_time, &f.start_date, &r.start_time, &NONE]),
+            first([&r.checkout_time, &f.end_date, &r.end_time, &NONE]),
+        ),
+        SegmentKind::Event => (
+            first([&f.start_date, &f.door_time, &r.start_time, &NONE]),
+            first([&f.end_date, &r.end_time, &NONE, &NONE]),
+        ),
+        SegmentKind::Food => (
+            first([&r.start_time, &f.start_date, &NONE, &NONE]),
+            first([&r.end_time, &f.end_date, &NONE, &NONE]),
+        ),
+        _ => (
+            first([&f.departure_time, &r.start_time, &NONE, &NONE]),
+            first([&f.arrival_time, &r.end_time, &NONE, &NONE]),
+        ),
+    };
+
+    let start = parse_timestamp(&start_raw?)?;
+    let end = end_raw.as_deref().and_then(parse_timestamp);
+
+    // Where the segment happens. Travel has two ends; a stay, event or
+    // meal has one, which may be given as `reservationFor` itself or
+    // nested under `location`.
+    let (origin, destination) = if kind.is_travel() {
+        (
+            f.departure_airport.as_ref().map(Node::place),
+            f.arrival_airport.as_ref().map(Node::place),
+        )
+    } else {
+        let mut place = Place {
+            name: scalar(&f.name),
+            ..Default::default()
+        };
+        for node in [f.location.as_ref(), f.address.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let extra = node.place();
+            place.name = place.name.or(extra.name);
+            place.code = place.code.or(extra.code);
+            place.locality = place.locality.or(extra.locality);
+            place.address = place.address.or(extra.address);
+        }
+        (Some(place), None)
+    };
+
+    let provider = [
+        f.airline.as_ref(),
+        f.provider.as_ref(),
+        r.provider.as_ref(),
+        r.broker.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Node::name)
+    .or_else(|| match kind.is_travel() {
+        // For a stay or a meal the venue name is the provider.
+        false => origin.as_ref().and_then(|p| p.name.clone()),
+        true => None,
+    });
+
+    let provider_code = [f.airline.as_ref(), f.provider.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(Node::code);
+
+    // For an event, the thing you're going to see is the headline; for
+    // a meal, the party size is the useful extra.
+    let detail = match kind {
+        SegmentKind::Event => scalar(&f.name),
+        SegmentKind::Food => scalar(&r.party_size).map(|p| match p.parse::<u64>() {
+            Ok(1) => "1 person".to_string(),
+            Ok(n) => format!("{n} people"),
+            Err(_) => p,
+        }),
+        _ => None,
+    };
+
+    Some(Segment {
+        kind,
+        reservation_number: first([
+            &r.reservation_number,
+            &r.reservation_id,
+            &r.identifier,
+            &NONE,
+        ]),
+        provider,
+        under_name: r.under_name.as_ref().and_then(Node::name),
+        code: first([
+            &f.flight_number,
+            &f.train_number,
+            &f.bus_number,
+            &f.vehicle_name,
+        ]),
+        provider_code,
+        start,
+        end,
+        origin: origin.filter(|p| !p.is_empty()),
+        destination: destination.filter(|p| !p.is_empty()),
+        detail,
+        url: first([&r.url, &f.url, &NONE, &NONE])
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+    })
+}
+
+/// Padding for [`first`]'s fixed-size candidate list, so callers with
+/// fewer than four candidates don't need a second helper.
+const NONE: Option<Scalar> = None;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn one(v: serde_json::Value) -> Segment {
+        let mut segments = parse(&v);
+        assert_eq!(segments.len(), 1, "expected exactly one segment");
+        segments.pop().unwrap()
+    }
+
+    #[test]
+    fn flight_reads_route_and_times() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "XK9P2R",
+            "underName": {"name": "Jelmer Vernooij"},
+            "reservationFor": {
+                "flightNumber": "1023",
+                "airline": {"iataCode": "KL", "name": "KLM"},
+                "departureAirport": {"iataCode": "AMS", "address": {"addressLocality": "Amsterdam"}},
+                "arrivalAirport": {"iataCode": "LIS", "address": {"addressLocality": "Lisbon"}},
+                "departureTime": "2026-05-14T07:25:00+02:00",
+                "arrivalTime": "2026-05-14T09:50:00+01:00"
+            }
+        }));
+        assert_eq!(s.kind, SegmentKind::Flight);
+        assert_eq!(s.summary(), "KL1023: AMS to LIS");
+        assert_eq!(s.reservation_number.as_deref(), Some("XK9P2R"));
+        assert_eq!(s.under_name.as_deref(), Some("Jelmer Vernooij"));
+        assert_eq!(s.provider.as_deref(), Some("KLM"));
+        assert_eq!(s.locality(), Some("Lisbon"));
+        assert_eq!(s.start.naive().to_string(), "2026-05-14 07:25:00");
+        assert_eq!(s.end.unwrap().naive().to_string(), "2026-05-14 09:50:00");
+    }
+
+    /// Most lodging extractors emit `checkinDate` / `checkoutDate`
+    /// rather than schema.org's `checkinTime` / `checkoutTime`.
+    /// Missing the aliases dropped every hotel from every trip.
+    #[test]
+    fn lodging_accepts_date_aliases() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "reservationNumber": "H-55120",
+            "checkinDate": "2026-05-14",
+            "checkoutDate": "2026-05-18",
+            "reservationFor": {
+                "name": "Hotel Alegria",
+                "address": {
+                    "streetAddress": "Rua Garrett 12",
+                    "addressLocality": "Lisbon",
+                    "addressCountry": "Portugal"
+                }
+            }
+        }));
+        assert_eq!(s.kind, SegmentKind::Lodging);
+        assert_eq!(s.summary(), "Stay at Hotel Alegria");
+        assert_eq!(
+            s.start.date(),
+            NaiveDate::from_ymd_opt(2026, 5, 14).unwrap()
+        );
+        assert_eq!(
+            s.end.unwrap().date(),
+            NaiveDate::from_ymd_opt(2026, 5, 18).unwrap()
+        );
+        assert_eq!(s.locality(), Some("Lisbon"));
+        assert_eq!(
+            s.origin.unwrap().address.as_deref(),
+            Some("Rua Garrett 12, Lisbon, Portugal")
+        );
+    }
+
+    #[test]
+    fn train_reads_station_names_and_operator() {
+        let s = one(json!({
+            "@type": "TrainReservation",
+            "reservationNumber": "NS-4410",
+            "reservationFor": {
+                "trainNumber": "IC 848",
+                "provider": {"name": "NS"},
+                "departureStation": {"name": "Utrecht Centraal"},
+                "arrivalStation": {"name": "Berlin Hbf"},
+                "departureTime": "2026-06-10T08:02:00",
+                "arrivalTime": "2026-06-10T14:47:00"
+            }
+        }));
+        assert_eq!(s.kind, SegmentKind::Train);
+        assert_eq!(s.summary(), "IC 848: Utrecht Centraal to Berlin Hbf");
+        assert_eq!(s.provider.as_deref(), Some("NS"));
+    }
+
+    #[test]
+    fn food_renders_party_size_and_tebi_timestamp() {
+        let s = one(json!({
+            "@type": "FoodEstablishmentReservation",
+            "reservationNumber": "TB-7781",
+            "startTime": "InstantLocalizable(instant 26-05-15T19:30:00Z, timeZone=Europe/Lisbon, style=ShortDateTime)",
+            "partySize": 2,
+            "reservationFor": {"@type": "FoodEstablishment", "name": "Taberna Real"}
+        }));
+        assert_eq!(s.kind, SegmentKind::Food);
+        assert_eq!(s.summary(), "Taberna Real (2 people)");
+        assert_eq!(s.start.naive().to_string(), "2026-05-15 19:30:00");
+    }
+
+    #[test]
+    fn food_party_size_of_one_is_singular() {
+        let s = one(json!({
+            "@type": "FoodEstablishmentReservation",
+            "startTime": "2026-01-02T19:00:00Z",
+            "partySize": 1,
+            "reservationFor": {"name": "Diner"}
+        }));
+        assert_eq!(s.summary(), "Diner (1 person)");
+    }
+
+    #[test]
+    fn event_uses_its_name_and_venue() {
+        let s = one(json!({
+            "@type": "EventReservation",
+            "reservationNumber": "E-1",
+            "reservationFor": {
+                "name": "Beethoven 9",
+                "startDate": "2026-05-16T20:00:00",
+                "location": {"name": "Coliseu", "address": {"addressLocality": "Lisbon"}}
+            }
+        }));
+        assert_eq!(s.kind, SegmentKind::Event);
+        assert_eq!(s.summary(), "Beethoven 9");
+        assert_eq!(s.locality(), Some("Lisbon"));
+    }
+
+    #[test]
+    fn cancelled_reservation_is_dropped() {
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "ZZ0000",
+            "reservationStatus": "http://schema.org/ReservationCancelled",
+            "reservationFor": {
+                "flightNumber": "9",
+                "departureAirport": {"iataCode": "AMS"},
+                "arrivalAirport": {"iataCode": "CDG"},
+                "departureTime": "2026-05-15T10:00:00Z"
+            }
+        });
+        assert_eq!(parse(&v).len(), 0);
+    }
+
+    #[test]
+    fn confirmed_reservation_is_kept() {
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationStatus": "http://schema.org/ReservationConfirmed",
+            "reservationFor": {
+                "departureAirport": {"iataCode": "AMS"},
+                "arrivalAirport": {"iataCode": "CDG"},
+                "departureTime": "2026-05-15T10:00:00Z"
+            }
+        });
+        assert_eq!(parse(&v).len(), 1);
+    }
+
+    #[test]
+    fn array_document_yields_one_segment_per_leg() {
+        let v = json!([
+            {"@type": "FlightReservation", "reservationNumber": "A",
+             "reservationFor": {"departureAirport": {"iataCode": "AMS"},
+                "arrivalAirport": {"iataCode": "LIS"},
+                "departureTime": "2026-05-14T07:25:00Z"}},
+            {"@type": "FlightReservation", "reservationNumber": "A",
+             "reservationFor": {"departureAirport": {"iataCode": "LIS"},
+                "arrivalAirport": {"iataCode": "AMS"},
+                "departureTime": "2026-05-18T18:40:00Z"}}
+        ]);
+        let segments = parse(&v);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].summary(), "Flight AMS to LIS");
+        assert_eq!(segments[1].summary(), "Flight LIS to AMS");
+    }
+
+    #[test]
+    fn unknown_type_is_skipped() {
+        assert_eq!(parse(&json!({"@type": "EmailMessage"})).len(), 0);
+    }
+
+    #[test]
+    fn segment_without_a_start_time_is_skipped() {
+        let v = json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "A",
+            "reservationFor": {"departureAirport": {"iataCode": "AMS"}}
+        });
+        assert_eq!(parse(&v).len(), 0);
+    }
+
+    /// An unmodelled shape in one field must cost that field only.
+    /// An untagged enum without its catch-all arm would fail the
+    /// whole document here.
+    #[test]
+    fn odd_node_shape_does_not_sink_the_record() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "A",
+            "underName": ["Jelmer", "Someone"],
+            "reservationFor": {
+                "airline": 42,
+                "departureAirport": {"iataCode": "AMS"},
+                "arrivalAirport": {"iataCode": "LIS"},
+                "departureTime": "2026-05-14T07:25:00Z"
+            }
+        }));
+        assert_eq!(s.under_name, None);
+        assert_eq!(s.summary(), "Flight AMS to LIS");
+    }
+
+    /// serde fills a struct from a JSON array positionally, so an
+    /// array of passenger names once deserialised to a node named
+    /// after the first with the second as its IATA code.
+    #[test]
+    fn array_node_is_not_read_positionally() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "underName": ["Ann", "Bob"],
+            "reservationFor": {
+                "departureAirport": ["AMS", "LIS"],
+                "arrivalAirport": {"iataCode": "LIS"},
+                "departureTime": "2026-05-14T07:25:00Z"
+            }
+        }));
+        assert_eq!(s.under_name, None);
+        assert_eq!(s.origin, None);
+        assert_eq!(s.summary(), "Flight ? to LIS");
+    }
+
+    #[test]
+    fn numeric_booking_reference_becomes_a_string() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "reservationNumber": 9999999999_u64,
+            "checkinDate": "2026-05-14",
+            "reservationFor": {"name": "Hotel"}
+        }));
+        assert_eq!(s.reservation_number.as_deref(), Some("9999999999"));
+    }
+
+    #[test]
+    fn bare_string_nodes_are_accepted() {
+        let s = one(json!({
+            "@type": "TrainReservation",
+            "reservationNumber": "X1",
+            "provider": "Nederlandse Spoorwegen",
+            "reservationFor": {
+                "departureStation": "Utrecht Centraal",
+                "arrivalStation": "Amsterdam Centraal",
+                "departureTime": "2026-05-14T08:00:00"
+            }
+        }));
+        assert_eq!(s.provider.as_deref(), Some("Nederlandse Spoorwegen"));
+        assert_eq!(s.summary(), "Train Utrecht Centraal to Amsterdam Centraal");
+    }
+
+    #[test]
+    fn non_http_urls_are_dropped() {
+        let s = one(json!({
+            "@type": "FoodEstablishmentReservation",
+            "startTime": "2026-01-02T19:00:00Z",
+            "url": "javascript:alert(1)",
+            "reservationFor": {"name": "Diner"}
+        }));
+        assert_eq!(s.url, None);
+    }
+
+    #[test]
+    fn timestamps_parse_in_every_spelling() {
+        assert_eq!(
+            parse_timestamp("2026-05-14T07:25:00+02:00")
+                .unwrap()
+                .naive()
+                .to_string(),
+            "2026-05-14 07:25:00"
+        );
+        assert_eq!(
+            parse_timestamp("2026-05-14T07:25:00Z")
+                .unwrap()
+                .naive()
+                .to_string(),
+            "2026-05-14 07:25:00"
+        );
+        assert_eq!(
+            parse_timestamp("2026-05-14T07:25")
+                .unwrap()
+                .naive()
+                .to_string(),
+            "2026-05-14 07:25:00"
+        );
+        // A date-only value keeps that it had no time of day, while
+        // still sorting as that day.
+        let date_only = parse_timestamp("2026-05-14").unwrap();
+        assert!(date_only.is_date_only());
+        assert_eq!(date_only.to_string(), "2026-05-14");
+        assert_eq!(date_only.naive().to_string(), "2026-05-14 00:00:00");
+        // A written-out midnight is a real time, not a date.
+        assert!(
+            !parse_timestamp("2026-05-14T00:00:00")
+                .unwrap()
+                .is_date_only()
+        );
+        assert_eq!(parse_timestamp(""), None);
+        assert_eq!(parse_timestamp("not a date"), None);
+    }
+
+    /// A zoned time is ordered by its instant, not its wall clock: a
+    /// 07:25+02:00 departure is 05:25 UTC.
+    #[test]
+    fn zoned_timestamp_orders_by_instant() {
+        let zoned = parse_timestamp("2026-05-14T07:25:00+02:00").unwrap();
+        assert_eq!(zoned.instant().to_string(), "2026-05-14 05:25:00 UTC");
+        assert_eq!(zoned.naive().to_string(), "2026-05-14 07:25:00");
+    }
+}
