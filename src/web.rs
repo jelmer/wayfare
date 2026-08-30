@@ -11,8 +11,9 @@
 //! worse failure than a few milliseconds of I/O.
 
 use std::fmt::Write as _;
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -28,14 +29,70 @@ use crate::model::{Segment, SegmentKind};
 use crate::store::{self, Ticket};
 use crate::trip::{self, Grouping, Trip};
 
+/// How the server should listen. Mirrors mailsift's
+/// `--listen unix:/path` / `host:port` convention so the two are
+/// deployed the same way.
+pub enum Listen {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+impl Listen {
+    /// Parse `unix:/path`, or fall back to a TCP `SocketAddr`.
+    pub fn parse(spec: &str) -> Result<Self> {
+        if let Some(path) = spec.strip_prefix("unix:") {
+            return Ok(Self::Unix(PathBuf::from(path)));
+        }
+        let addr: SocketAddr = spec
+            .parse()
+            .with_context(|| format!("parsing listen spec {spec:?}"))?;
+        Ok(Self::Tcp(addr))
+    }
+}
+
+/// Normalise a user-supplied `--base-path`:
+/// - empty or `/` yields `""` (served at the site root)
+/// - otherwise ensure a leading `/` and drop any trailing one
+pub fn normalise_base_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return String::new();
+    }
+    let mut s = trimmed.trim_end_matches('/').to_string();
+    if !s.starts_with('/') {
+        s.insert(0, '/');
+    }
+    s
+}
+
+/// Permissions for a unix listen socket. 0666 so a reverse proxy
+/// running as another user can connect; the socket lives under $HOME,
+/// so the directory is what actually restricts access.
+pub const DEFAULT_SOCKET_MODE: u32 = 0o666;
+
 #[derive(Clone)]
 pub struct AppState {
     pub reservations_dir: Option<PathBuf>,
     pub tickets_dir: Option<PathBuf>,
     pub grouping: Grouping,
+    /// URL prefix this app is mounted under, without a trailing
+    /// slash; empty when served at the root. The reverse proxy strips
+    /// the prefix before forwarding, so every generated link has to
+    /// re-add it or the browser navigates out of the mount point.
+    pub base_path: String,
 }
 
 impl AppState {
+    /// Prefix a root-relative path with the configured base. `p` must
+    /// start with `/`.
+    fn url(&self, p: &str) -> String {
+        if self.base_path.is_empty() {
+            p.to_string()
+        } else {
+            format!("{}{}", self.base_path, p)
+        }
+    }
+
     /// Rescan the directories and regroup. Scan failures are logged
     /// rather than returned: one unreadable file shouldn't take the
     /// whole page down.
@@ -59,16 +116,71 @@ pub fn router(state: AppState) -> Router {
         .with_state(Arc::new(state))
 }
 
-pub async fn serve(state: AppState, addr: SocketAddr) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("binding {addr}"))?;
-    let bound = listener.local_addr().unwrap_or(addr);
-    tracing::info!(%bound, "listening");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown())
-        .await
-        .context("serving HTTP")
+pub async fn serve(state: AppState, listen: Listen, socket_mode: Option<u32>) -> Result<()> {
+    let app = router(state);
+    match listen {
+        Listen::Tcp(addr) => {
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding {addr}"))?;
+            let bound = listener.local_addr().unwrap_or(addr);
+            tracing::info!(%bound, "listening");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown())
+                .await
+                .context("serving HTTP")?;
+        }
+        Listen::Unix(path) => {
+            serve_unix(&path, app, socket_mode.unwrap_or(DEFAULT_SOCKET_MODE)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Accept-loop for a unix socket. axum 0.7's `serve` only takes a
+/// `TcpListener`, so hyper is driven directly here. Each connection
+/// gets its own task and a `Router` clone, which is cheap (an `Arc`
+/// internally).
+async fn serve_unix(path: &Path, app: Router, mode: u32) -> Result<()> {
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use tower_service::Service;
+
+    // Best-effort removal of a stale socket. systemd's ExecStartPre
+    // does this too, but running by hand benefits.
+    let _ = fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("binding {}", path.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)
+            .with_context(|| format!("stat {}", path.display()))?
+            .permissions();
+        perms.set_mode(mode);
+        fs::set_permissions(path, perms).with_context(|| format!("chmod {}", path.display()))?;
+    }
+    tracing::info!(path = %path.display(), mode = format!("{mode:o}"), "listening");
+
+    loop {
+        let (stream, _addr) = listener.accept().await.context("accepting connection")?;
+        let io = TokioIo::new(stream);
+        let app = app.clone();
+        tokio::spawn(async move {
+            let svc = service_fn(move |req: hyper::Request<Incoming>| {
+                let mut app = app.clone();
+                let req = req.map(axum::body::Body::new);
+                async move { app.call(req).await }
+            });
+            if let Err(err) = Builder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await
+            {
+                warn!(error = %err, "connection failed");
+            }
+        });
+    }
 }
 
 async fn shutdown() {
@@ -110,16 +222,16 @@ async fn index(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error
     }
     if !upcoming.is_empty() {
         body.push_str("<h2>Upcoming</h2>");
-        body.push_str(&trip_list(&upcoming));
+        body.push_str(&trip_list(&upcoming, &state));
     }
     if !past.is_empty() {
         body.push_str("<h2>Past</h2>");
-        body.push_str(&trip_list(&past));
+        body.push_str(&trip_list(&past, &state));
     }
     Ok(Html(page("Trips", &body)))
 }
 
-fn trip_list(trips: &[Trip]) -> String {
+fn trip_list(trips: &[Trip], state: &AppState) -> String {
     let mut out = String::from("<ul class=trips>");
     for trip in trips {
         let nights = match trip.nights() {
@@ -145,10 +257,10 @@ fn trip_list(trips: &[Trip]) -> String {
             .join("");
         let _ = write!(
             out,
-            "<li><a href=\"/trip/{id}\"><span class=when>{dates}</span>\
+            "<li><a href=\"{href}\"><span class=when>{dates}</span>\
              <span class=title>{title}</span>\
              <span class=meta>{nights}</span><span class=kinds>{kinds}</span></a></li>",
-            id = esc(&trip.id),
+            href = esc(&state.url(&format!("/trip/{}", trip.id))),
             dates = esc(&date_range(trip.start_date(), trip.end_date())),
             title = esc(&trip.title()),
             nights = esc(&nights),
@@ -171,8 +283,9 @@ async fn show_trip(
     let mut body = String::new();
     let _ = write!(
         body,
-        "<p class=back><a href=\"/\">&larr; All trips</a></p>\
+        "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
          <h1>{title}</h1><p class=subtitle>{dates}</p>",
+        home = esc(&state.url("/")),
         title = esc(&trip.title()),
         dates = esc(&date_range(trip.start_date(), trip.end_date())),
     );
@@ -185,7 +298,7 @@ async fn show_trip(
             esc(&date.format("%A %-d %B %Y").to_string())
         );
         for segment in segments {
-            body.push_str(&segment_entry(segment, &trip));
+            body.push_str(&segment_entry(segment, &trip, &state));
         }
         body.push_str("</ul></li>");
     }
@@ -205,7 +318,7 @@ async fn show_trip(
     if !orphans.is_empty() {
         body.push_str("<h2>Other tickets</h2><ul class=tickets>");
         for ticket in orphans {
-            body.push_str(&ticket_link(ticket));
+            body.push_str(&ticket_link(ticket, &state));
         }
         body.push_str("</ul>");
     }
@@ -213,7 +326,7 @@ async fn show_trip(
     Ok(Html(page(&trip.title(), &body)))
 }
 
-fn segment_entry(segment: &Segment, trip: &Trip) -> String {
+fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState) -> String {
     let mut out = format!(
         "<li class=\"segment {kind}\"><span class=time>{time}</span>\
          <div class=detail><span class=summary>{summary}</span>",
@@ -258,7 +371,7 @@ fn segment_entry(segment: &Segment, trip: &Trip) -> String {
     if !tickets.is_empty() {
         out.push_str("<ul class=tickets>");
         for ticket in tickets {
-            out.push_str(&ticket_link(ticket));
+            out.push_str(&ticket_link(ticket, state));
         }
         out.push_str("</ul>");
     }
@@ -266,10 +379,10 @@ fn segment_entry(segment: &Segment, trip: &Trip) -> String {
     out
 }
 
-fn ticket_link(ticket: &Ticket) -> String {
+fn ticket_link(ticket: &Ticket, state: &AppState) -> String {
     format!(
-        "<li><a href=\"/ticket/{slug}\">{label}</a></li>",
-        slug = esc(&ticket.slug),
+        "<li><a href=\"{href}\">{label}</a></li>",
+        href = esc(&state.url(&format!("/ticket/{}", ticket.slug))),
         label = esc(&ticket.slug),
     )
 }
@@ -447,3 +560,31 @@ background:var(--card);border:1px solid var(--line);border-left:3px solid var(--
 /// a variant without a colour is a compile-time reminder, not a
 /// silently unstyled row.
 const _: fn(SegmentKind) -> &'static str = SegmentKind::as_str;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_paths_are_normalised() {
+        assert_eq!(normalise_base_path(""), "");
+        assert_eq!(normalise_base_path("/"), "");
+        assert_eq!(normalise_base_path("   "), "");
+        assert_eq!(normalise_base_path("tripmate"), "/tripmate");
+        assert_eq!(normalise_base_path("/tripmate"), "/tripmate");
+        assert_eq!(normalise_base_path("/tripmate/"), "/tripmate");
+    }
+
+    #[test]
+    fn listen_spec_picks_transport() {
+        assert!(matches!(
+            Listen::parse("unix:/run/tripmate.sock").unwrap(),
+            Listen::Unix(p) if p == Path::new("/run/tripmate.sock")
+        ));
+        assert!(matches!(
+            Listen::parse("127.0.0.1:3000").unwrap(),
+            Listen::Tcp(_)
+        ));
+        assert!(Listen::parse("not-an-address").is_err());
+    }
+}

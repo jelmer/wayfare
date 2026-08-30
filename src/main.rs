@@ -1,5 +1,4 @@
 use std::fmt::Write as _;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -11,7 +10,7 @@ use tripmate::config::Config;
 use tripmate::model::Segment;
 use tripmate::store;
 use tripmate::trip::{self, Grouping, Trip};
-use tripmate::web::{AppState, serve};
+use tripmate::web::{AppState, Listen, normalise_base_path, serve};
 
 #[derive(Parser)]
 #[command(version, about = "Group mailsift reservations and tickets into trips")]
@@ -42,8 +41,18 @@ struct Cli {
 enum Command {
     /// Serve the web UI (the default).
     Web {
+        /// Address to listen on: `host:port`, or `unix:/path/to.sock`
+        /// to serve behind a reverse proxy.
         #[arg(long, default_value = "127.0.0.1:3000")]
-        listen: SocketAddr,
+        listen: String,
+        /// URL prefix the app is mounted under, when a reverse proxy
+        /// serves it from a sub-path (e.g. `/tripmate`). Generated
+        /// links re-add this so they point back through the proxy.
+        #[arg(long, default_value = "")]
+        base_path: String,
+        /// Permissions for a unix listen socket, in octal.
+        #[arg(long, value_parser = parse_octal)]
+        socket_mode: Option<u32>,
     },
     /// Scan the artifact directories and print the trips found, with
     /// the bookings and tickets in each.
@@ -80,16 +89,24 @@ fn main() -> Result<()> {
     };
 
     match cli.command.unwrap_or(Command::Web {
-        listen: "127.0.0.1:3000".parse().expect("valid default address"),
+        listen: "127.0.0.1:3000".to_string(),
+        base_path: String::new(),
+        socket_mode: None,
     }) {
         Command::List { upcoming } => list(&config, grouping, upcoming),
-        Command::Web { listen } => {
+        Command::Web {
+            listen,
+            base_path,
+            socket_mode,
+        } => {
             let state = AppState {
                 reservations_dir: config.reservations_dir,
                 tickets_dir: config.tickets_dir,
                 grouping,
+                base_path: normalise_base_path(&base_path),
             };
-            tokio::runtime::Runtime::new()?.block_on(serve(state, listen))
+            let listen = Listen::parse(&listen)?;
+            tokio::runtime::Runtime::new()?.block_on(serve(state, listen, socket_mode))
         }
     }
 }
@@ -255,4 +272,10 @@ fn date_range(start: NaiveDate, end: NaiveDate) -> String {
 
 fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
     if n == 1 { one } else { many }
+}
+
+/// Parse an octal permission mode like `660`.
+fn parse_octal(s: &str) -> Result<u32, String> {
+    u32::from_str_radix(s.trim_start_matches("0o"), 8)
+        .map_err(|e| format!("invalid octal mode {s:?}: {e}"))
 }

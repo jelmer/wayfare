@@ -65,15 +65,24 @@ fn fixture(root: &Path) {
 }
 
 fn app(root: &Path) -> axum::Router {
+    app_based(root, "")
+}
+
+fn app_based(root: &Path, base_path: &str) -> axum::Router {
     router(AppState {
         reservations_dir: Some(root.join("reservations")),
         tickets_dir: Some(root.join("tickets")),
         grouping: Grouping::default(),
+        base_path: base_path.to_string(),
     })
 }
 
 async fn get(root: &Path, uri: &str) -> (StatusCode, Vec<u8>, Option<String>) {
-    let response = app(root)
+    get_with(app(root), uri).await
+}
+
+async fn get_with(app: axum::Router, uri: &str) -> (StatusCode, Vec<u8>, Option<String>) {
+    let response = app
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -211,4 +220,44 @@ async fn a_date_only_stay_shows_no_invented_time() {
     let (_, body) = get_text(tmp.path(), "/trip/2026-05-14-lisbon").await;
     assert!(body.contains("all day - 17 May"), "{body}");
     assert!(!body.contains("00:00"), "{body}");
+}
+
+/// Behind `location /tripmate/`, nginx strips the prefix before
+/// forwarding, so every generated link has to re-add it or the
+/// browser navigates out of the mount point.
+#[tokio::test]
+async fn links_carry_the_base_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body, _) = get_with(app_based(tmp.path(), "/tripmate"), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(body).unwrap();
+    assert!(
+        body.contains(r#"href="/tripmate/trip/2026-05-14-lisbon""#),
+        "{body}"
+    );
+
+    let (status, body, _) = get_with(
+        app_based(tmp.path(), "/tripmate"),
+        "/trip/2026-05-14-lisbon",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.contains(r#"href="/tripmate/""#), "{body}");
+    assert!(
+        body.contains(r#"href="/tripmate/ticket/klm-kl1023-2026-05-14""#),
+        "{body}"
+    );
+}
+
+/// Served at the root, links stay unprefixed.
+#[tokio::test]
+async fn links_are_bare_without_a_base_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/").await;
+    assert!(body.contains(r#"href="/trip/2026-05-14-lisbon""#), "{body}");
 }
