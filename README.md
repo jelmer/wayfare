@@ -100,6 +100,12 @@ the mail archive is never touched.
 Taking a reservation out of an *inferred* trip stores that trip first,
 since otherwise the grouper would put it straight back.
 
+The same operations are in the web UI: rename, merge and forget on a
+trip's page, move or split out on each booking, and a form to create
+an empty trip on the front page. Edits are POST-only and redirect
+afterwards, so a reload can't repeat one. They appear only when
+`trips_dir` is set.
+
 ## Setup
 
 tripmate reads two of mailsift's output directories:

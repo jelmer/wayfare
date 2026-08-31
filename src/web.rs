@@ -1,9 +1,16 @@
-//! Read-only HTTP view of the inferred trips.
+//! The HTTP view of the trips, and the forms that edit them.
 //!
-//! Three routes: a list of trips, one trip's timeline, and the raw
-//! bytes of a ticket blob. Everything is rendered server-side; there
-//! is no JavaScript and no build step, which keeps the whole thing a
-//! single binary pointed at two directories.
+//! Reading: a list of trips, one trip's timeline, and the raw bytes of
+//! a ticket blob. Editing: the same operations the CLI offers, as
+//! plain forms. Everything is rendered server-side; there is no
+//! JavaScript and no build step, which keeps the whole thing a single
+//! binary pointed at a few directories.
+//!
+//! Edits are POST-only and redirect afterwards, so a reload can't
+//! repeat one and nothing that prefetches links can trigger one. They
+//! are offered only when a trips directory is configured - without
+//! somewhere to write, buttons would be a lie - and mailsift's own
+//! directories stay read-only either way.
 //!
 //! The state is rebuilt from disk on every request rather than cached.
 //! mailsift writes to these directories continuously, a personal
@@ -17,17 +24,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use axum::Form;
 use axum::Router;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use chrono::{Datelike, NaiveDate, Utc};
+use serde::Deserialize;
 use tracing::warn;
 
+use crate::edit::{self, Fields};
 use crate::model::{Segment, SegmentKind};
 use crate::store::{self, Ticket};
 use crate::trip::{self, Grouper, Trip};
+use crate::trips::Store;
 
 /// How the server should listen. Mirrors mailsift's
 /// `--listen unix:/path` / `host:port` convention so the two are
@@ -74,6 +85,9 @@ pub const DEFAULT_SOCKET_MODE: u32 = 0o666;
 pub struct AppState {
     pub reservations_dir: Option<PathBuf>,
     pub tickets_dir: Option<PathBuf>,
+    /// Where stored trips live. Editing is offered only when this is
+    /// set: without somewhere to write, the buttons would be a lie.
+    pub trips_dir: Option<PathBuf>,
     pub grouping: Grouper,
     /// URL prefix this app is mounted under, without a trailing
     /// slash; empty when served at the root. The reverse proxy strips
@@ -97,6 +111,13 @@ impl AppState {
     /// rather than returned: one unreadable file shouldn't take the
     /// whole page down.
     fn trips(&self) -> Result<Vec<Trip>> {
+        Ok(self.view()?.1)
+    }
+
+    /// The store and the trips as the grouper sees them. Rebuilt per
+    /// request: mailsift writes continuously and an edit made in
+    /// another window shouldn't leave this one stale.
+    fn view(&self) -> Result<(Store, Vec<Trip>)> {
         let scan = store::scan(
             self.reservations_dir.as_deref(),
             self.tickets_dir.as_deref(),
@@ -104,15 +125,44 @@ impl AppState {
         for (path, reason) in &scan.failures {
             warn!(path = %path.display(), reason, "skipped unreadable artifact");
         }
-        Ok(trip::group(&scan, &self.grouping))
+        let store = self.store()?;
+        let trips = trip::group_with(&scan, &self.grouping, &store);
+        Ok((store, trips))
+    }
+
+    fn store(&self) -> Result<Store> {
+        let Some(dir) = self.trips_dir.as_deref() else {
+            return Ok(Store::default());
+        };
+        let store = Store::load(dir)?;
+        for (path, reason) in &store.failures {
+            warn!(path = %path.display(), reason, "skipped unreadable trip");
+        }
+        Ok(store)
+    }
+
+    /// Whether editing is available. Without a store directory the
+    /// operations have nowhere to write, so the UI shouldn't offer
+    /// buttons that can only fail.
+    fn editable(&self) -> bool {
+        self.trips_dir.is_some()
     }
 }
 
 pub fn router(state: AppState) -> Router {
+    // Editing is POST-only: a GET that changes state would be
+    // followed by anything that prefetches links.
     Router::new()
         .route("/", get(index))
         .route("/trip/:id", get(show_trip))
         .route("/ticket/:slug", get(ticket))
+        .route("/trip/:id/update", post(update_trip))
+        .route("/trip/:id/store", post(store_trip))
+        .route("/trip/:id/delete", post(delete_trip))
+        .route("/trip/:id/split", post(split_trip))
+        .route("/move", post(move_reservation))
+        .route("/merge", post(merge_trips))
+        .route("/create", post(create_trip))
         .with_state(Arc::new(state))
 }
 
@@ -202,8 +252,16 @@ impl IntoResponse for Error {
 
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
-        warn!(error = format!("{e:#}"), "request failed");
-        Error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+        let message = format!("{e:#}");
+        warn!(error = message, "request failed");
+        // Naming a trip or booking that doesn't exist is the caller's
+        // mistake, not a server fault - a stale bookmark or a form
+        // submitted after the trip was deleted in another window.
+        let status = match message.contains("no such trip") {
+            true => StatusCode::NOT_FOUND,
+            false => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Error(status, message)
     }
 }
 
@@ -227,6 +285,22 @@ async fn index(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error
     if !past.is_empty() {
         body.push_str("<h2>Past</h2>");
         body.push_str(&trip_list(&past, &state));
+    }
+    if state.editable() {
+        let _ = write!(
+            body,
+            "<h2>New trip</h2><div class=edit>\
+             <form method=post action=\"{action}\" class=fields>\
+             <p class=note>An empty trip to fill in later. Bookings are moved into \
+             it from their own pages.</p>\
+             <label>Id<input name=id required placeholder=\"2027-01-japan\"></label>\
+             <label>Name<input name=name></label>\
+             <label>Destinations<input name=destinations placeholder=\"comma separated\"></label>\
+             <label>Start<input name=start type=date required></label>\
+             <label>End<input name=end type=date required></label>\
+             <button type=submit>Create</button></form></div>",
+            action = esc(&state.url("/create")),
+        );
     }
     Ok(Html(page("Trips", &body)))
 }
@@ -276,7 +350,7 @@ async fn show_trip(
 ) -> Result<Html<String>, Error> {
     let trips = state.trips()?;
     let trip = trips
-        .into_iter()
+        .iter()
         .find(|t| t.id == id)
         .ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
 
@@ -284,10 +358,14 @@ async fn show_trip(
     let _ = write!(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
-         <h1>{title}</h1><p class=subtitle>{dates}</p>",
+         <h1>{title}</h1><p class=subtitle>{dates}{stored}</p>",
         home = esc(&state.url("/")),
         title = esc(&trip.title()),
         dates = esc(&date_range(trip.start_date(), trip.end_date())),
+        stored = match trip.is_stored() {
+            true => " &middot; stored",
+            false => "",
+        },
     );
 
     body.push_str("<ol class=timeline>");
@@ -298,11 +376,14 @@ async fn show_trip(
             esc(&date.format("%A %-d %B %Y").to_string())
         );
         for segment in segments {
-            body.push_str(&segment_entry(segment, &trip, &state));
+            body.push_str(&segment_entry(segment, trip, &state, &trips));
         }
         body.push_str("</ul></li>");
     }
     body.push_str("</ol>");
+    if state.editable() {
+        body.push_str(&edit_controls(trip, &trips, &state));
+    }
 
     // Tickets whose booking reference matches no segment on this trip
     // still belong to it, and would otherwise be invisible.
@@ -326,7 +407,105 @@ async fn show_trip(
     Ok(Html(page(&trip.title(), &body)))
 }
 
-fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState) -> String {
+/// The edit panel: rename, merge into another trip, and delete.
+///
+/// Everything is a plain form. The page has no JavaScript, and a POST
+/// with a redirect afterwards means a reload can't repeat an edit.
+fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
+    let mut out = String::from("<h2>Edit</h2><div class=edit>");
+
+    if !trip.is_stored() {
+        // An inferred trip has to be stored before anything about it
+        // can be kept, so say that rather than silently doing it.
+        let _ = write!(
+            out,
+            "<form method=post action=\"{action}\"><p class=note>This trip is grouped \
+             automatically. Storing it keeps your changes and stops it being regrouped.</p>\
+             <button type=submit>Store this trip</button></form>",
+            action = esc(&state.url(&format!("/trip/{}/store", trip.id))),
+        );
+    }
+
+    let _ = write!(
+        out,
+        "<form method=post action=\"{action}\" class=fields>\
+         <label>Name<input name=name value=\"{name}\" placeholder=\"{placeholder}\"></label>\
+         <label>Destinations<input name=destinations value=\"{destinations}\" \
+         placeholder=\"comma separated\"></label>\
+         <label>Start<input name=start type=date value=\"{start}\"></label>\
+         <label>End<input name=end type=date value=\"{end}\"></label>\
+         <button type=submit>Save</button></form>",
+        action = esc(&state.url(&format!("/trip/{}/update", trip.id))),
+        name = esc(trip
+            .stored
+            .as_ref()
+            .and_then(|t| t.name.as_deref())
+            .unwrap_or("")),
+        placeholder = esc(&trip.title()),
+        destinations = esc(&trip.destinations().join(", ")),
+        start = esc(&trip.start_date().to_string()),
+        end = esc(&trip.end_date().to_string()),
+    );
+
+    // Merge is offered against every other trip; nearby ones first,
+    // since those are the ones usually worth combining.
+    let others = neighbours(trip, trips);
+    if !others.is_empty() {
+        let _ = write!(
+            out,
+            "<form method=post action=\"{action}\" class=fields>\
+             <input type=hidden name=into value=\"{into}\">\
+             <label>Merge in<select name=from>{options}</select></label>\
+             <button type=submit>Merge</button></form>",
+            action = esc(&state.url("/merge")),
+            into = esc(&trip.id),
+            options = trip_options(&others),
+        );
+    }
+
+    if trip.is_stored() {
+        let _ = write!(
+            out,
+            "<form method=post action=\"{action}\" class=danger>\
+             <p class=note>Forgetting a trip returns its bookings to automatic \
+             grouping. Nothing in the mail archive is touched.</p>\
+             <button type=submit>Forget this trip</button></form>",
+            action = esc(&state.url(&format!("/trip/{}/delete", trip.id))),
+        );
+    }
+
+    out.push_str("</div>");
+    out
+}
+
+/// Other trips, closest in time first: a trip you want to merge with
+/// or move a booking to is almost always one of the nearby ones.
+fn neighbours<'a>(trip: &Trip, trips: &'a [Trip]) -> Vec<&'a Trip> {
+    let mut others: Vec<&Trip> = trips.iter().filter(|t| t.id != trip.id).collect();
+    let anchor = trip.start();
+    others.sort_by_key(|t| (t.start() - anchor).abs());
+    others.truncate(25);
+    others
+}
+
+fn trip_options(trips: &[&Trip]) -> String {
+    let mut out = String::new();
+    for trip in trips {
+        let _ = write!(
+            out,
+            "<option value=\"{id}\">{label}</option>",
+            id = esc(&trip.id),
+            label = esc(&format!(
+                "{} - {}",
+                date_range(trip.start_date(), trip.end_date()),
+                trip.title()
+            )),
+        );
+    }
+    out
+}
+
+fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
     let mut out = format!(
         "<li class=\"segment {kind}\"><span class=time>{time}</span>\
          <div class=detail><span class=summary>{summary}</span>",
@@ -375,6 +554,38 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState) -> String {
         }
         out.push_str("</ul>");
     }
+    // Moving a booking to another trip is the fix for the grouper
+    // having put it in the wrong one, so it belongs on the booking
+    // itself rather than in a separate panel.
+    if state.editable() {
+        let others = neighbours(trip, trips);
+        if !others.is_empty() {
+            let _ = write!(
+                out,
+                "<form method=post action=\"{action}\" class=inline>\
+                 <input type=hidden name=reservation value=\"{reservation}\">\
+                 <select name=to><option value=\"\">Move to...</option>{options}</select>\
+                 <button type=submit>Move</button></form>",
+                action = esc(&state.url("/move")),
+                reservation = esc(&segment.source),
+                options = trip_options(&others),
+            );
+        }
+        // Splitting is the same intent as moving, for when the trip
+        // to move to doesn't exist yet.
+        if trip.segments.len() > 1 {
+            let _ = write!(
+                out,
+                "<form method=post action=\"{action}\" class=inline>\
+                 <input type=hidden name=reservation value=\"{reservation}\">\
+                 <input name=id required placeholder=\"new trip id\">\
+                 <button type=submit>Split out</button></form>",
+                action = esc(&state.url(&format!("/trip/{}/split", trip.id))),
+                reservation = esc(&segment.source),
+            );
+        }
+    }
+
     out.push_str("</div></li>");
     out
 }
@@ -554,6 +765,20 @@ background:var(--card);border:1px solid var(--line);border-left:3px solid var(--
 .segment.food{border-left-color:#bf5d76}\
 .tickets{margin-top:.35rem;font-size:.85rem}\
 .tickets li{margin-top:.15rem}\
+.edit{display:flex;flex-direction:column;gap:.75rem}\
+.edit form{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.85rem 1rem}\
+.edit .fields{display:flex;flex-wrap:wrap;gap:.6rem;align-items:flex-end}\
+.edit label{display:flex;flex-direction:column;gap:.2rem;font-size:.8rem;color:var(--dim)}\
+.edit .note{margin:0 0 .6rem;color:var(--dim);font-size:.85rem}\
+.edit .danger{border-color:#a5544a}\
+input,select{font:inherit;padding:.3rem .4rem;border:1px solid var(--line);border-radius:4px;\
+background:var(--bg);color:var(--fg)}\
+button{font:inherit;padding:.35rem .8rem;border:1px solid var(--line);border-radius:4px;\
+background:var(--bg);color:var(--fg);cursor:pointer}\
+button:hover{border-color:var(--accent)}\
+.danger button{border-color:#a5544a;color:#c06a5e}\
+form.inline{display:flex;gap:.35rem;margin-top:.4rem;padding:0;border:0;background:none}\
+form.inline select,form.inline button{font-size:.8rem;padding:.15rem .4rem}\
 ";
 
 /// Referenced so the kind classes above stay tied to the enum: adding
@@ -587,4 +812,248 @@ mod tests {
         ));
         assert!(Listen::parse("not-an-address").is_err());
     }
+}
+
+/// Where to send the browser after an edit.
+///
+/// POST-then-redirect, so a reload doesn't repeat the operation and
+/// the back button behaves.
+fn redirect(state: &AppState, to: &str) -> Response {
+    (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, state.url(to))],
+        (),
+    )
+        .into_response()
+}
+
+/// Refuse an edit when there is nowhere to store it.
+fn require_store(state: &AppState) -> Result<(), Error> {
+    match state.editable() {
+        true => Ok(()),
+        false => Err(Error(
+            StatusCode::FORBIDDEN,
+            "editing needs a trips_dir; set one in the config".to_string(),
+        )),
+    }
+}
+
+/// Run an edit against a freshly built view and write it through.
+fn with_store<F>(state: &AppState, f: F) -> Result<(), Error>
+where
+    F: FnOnce(&mut Store, &[Trip]) -> Result<()>,
+{
+    require_store(state)?;
+    let (mut store, trips) = state.view()?;
+    f(&mut store, &trips)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct TripForm {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    destinations: Option<String>,
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    end: Option<String>,
+}
+
+/// Split a comma-separated destinations field into entries.
+fn destinations_of(raw: Option<&str>) -> Vec<String> {
+    raw.map(|d| {
+        d.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Parse an optional `YYYY-MM-DD` form field.
+fn date_of(raw: Option<&str>) -> Result<Option<NaiveDate>, Error> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .map(Some)
+        .map_err(|e| Error(StatusCode::BAD_REQUEST, format!("bad date {raw:?}: {e}")))
+}
+
+async fn update_trip(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Form(form): Form<TripForm>,
+) -> Result<Response, Error> {
+    let destinations = destinations_of(form.destinations.as_deref());
+    let start = date_of(form.start.as_deref())?;
+    let end = date_of(form.end.as_deref())?;
+    with_store(&state, |store, trips| {
+        edit::update(
+            store,
+            trips,
+            &id,
+            &Fields {
+                id: None,
+                name: form.name.as_deref(),
+                destinations: &destinations,
+                start,
+                end,
+            },
+        )
+    })?;
+    Ok(redirect(&state, &format!("/trip/{id}")))
+}
+
+/// Freeze an inferred trip so it can be edited.
+async fn store_trip(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, Error> {
+    with_store(&state, |store, trips| {
+        edit::create(store, trips, Some(&id), &Fields::default()).map(|_| ())
+    })?;
+    Ok(redirect(&state, &format!("/trip/{id}")))
+}
+
+async fn delete_trip(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, Error> {
+    with_store(&state, |store, _| edit::delete(store, &id))?;
+    Ok(redirect(&state, "/"))
+}
+
+#[derive(Deserialize)]
+struct MoveForm {
+    reservation: String,
+    to: String,
+}
+
+async fn move_reservation(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<MoveForm>,
+) -> Result<Response, Error> {
+    // The select carries a blank placeholder option; submitting it
+    // means no trip was chosen.
+    if form.to.trim().is_empty() {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "pick a trip to move the booking to".to_string(),
+        ));
+    }
+    let to = form.to.clone();
+    with_store(&state, |store, trips| {
+        edit::move_reservations(
+            store,
+            trips,
+            std::slice::from_ref(&form.reservation),
+            &form.to,
+        )
+    })?;
+    Ok(redirect(&state, &format!("/trip/{to}")))
+}
+
+#[derive(Deserialize)]
+struct MergeForm {
+    into: String,
+    from: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn merge_trips(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<MergeForm>,
+) -> Result<Response, Error> {
+    let into = form.into.clone();
+    with_store(&state, |store, trips| {
+        edit::merge(
+            store,
+            trips,
+            &[form.into.clone(), form.from.clone()],
+            form.name.as_deref(),
+        )
+        .map(|_| ())
+    })?;
+    Ok(redirect(&state, &format!("/trip/{into}")))
+}
+
+#[derive(Deserialize)]
+struct SplitForm {
+    reservation: String,
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn split_trip(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Form(form): Form<SplitForm>,
+) -> Result<Response, Error> {
+    let new_id = form.id.trim().to_string();
+    if new_id.is_empty() {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "the new trip needs an id".to_string(),
+        ));
+    }
+    with_store(&state, |store, trips| {
+        edit::split(
+            store,
+            trips,
+            &id,
+            std::slice::from_ref(&form.reservation),
+            &new_id,
+            form.name.as_deref(),
+        )
+    })?;
+    Ok(redirect(&state, &format!("/trip/{new_id}")))
+}
+
+#[derive(Deserialize)]
+struct CreateForm {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    destinations: Option<String>,
+    start: String,
+    end: String,
+}
+
+async fn create_trip(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<CreateForm>,
+) -> Result<Response, Error> {
+    let id = form.id.trim().to_string();
+    if id.is_empty() {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "a trip needs an id".to_string(),
+        ));
+    }
+    let destinations = destinations_of(form.destinations.as_deref());
+    let start = date_of(Some(&form.start))?;
+    let end = date_of(Some(&form.end))?;
+    with_store(&state, |store, trips| {
+        edit::create(
+            store,
+            trips,
+            None,
+            &Fields {
+                id: Some(&id),
+                name: form.name.as_deref(),
+                destinations: &destinations,
+                start,
+                end,
+            },
+        )
+        .map(|_| ())
+    })?;
+    Ok(redirect(&state, &format!("/trip/{id}")))
 }
