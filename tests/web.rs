@@ -113,7 +113,7 @@ async fn index_lists_the_trip() {
     assert!(body.contains("Trip to Lisbon"), "{body}");
     assert!(body.contains("14 - 17 May 2026"), "{body}");
     assert!(body.contains("3 nights"), "{body}");
-    assert!(body.contains("/trip/2026-05-14-lisbon"), "{body}");
+    assert!(body.contains("/trip/2026-05-lisbon"), "{body}");
 }
 
 #[tokio::test]
@@ -121,7 +121,7 @@ async fn trip_page_shows_every_segment_on_its_day() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
-    let (status, body) = get_text(tmp.path(), "/trip/2026-05-14-lisbon").await;
+    let (status, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Thursday 14 May 2026"), "{body}");
     assert!(body.contains("Sunday 17 May 2026"), "{body}");
@@ -139,7 +139,7 @@ async fn the_boarding_pass_appears_once() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
-    let (_, body) = get_text(tmp.path(), "/trip/2026-05-14-lisbon").await;
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
     assert_eq!(
         body.matches("/ticket/klm-kl1023-2026-05-14").count(),
         1,
@@ -202,7 +202,7 @@ async fn venue_names_are_escaped() {
               "startDate":"2026-05-15T20:00:00"}}"#,
     );
 
-    let (_, body) = get_text(tmp.path(), "/trip/2026-05-14-lisbon").await;
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
     assert!(!body.contains("<script>alert(1)</script>"), "{body}");
     assert!(
         body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
@@ -217,7 +217,7 @@ async fn a_date_only_stay_shows_no_invented_time() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
-    let (_, body) = get_text(tmp.path(), "/trip/2026-05-14-lisbon").await;
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
     assert!(body.contains("all day - 17 May"), "{body}");
     assert!(!body.contains("00:00"), "{body}");
 }
@@ -234,15 +234,12 @@ async fn links_carry_the_base_path() {
     assert_eq!(status, StatusCode::OK);
     let body = String::from_utf8(body).unwrap();
     assert!(
-        body.contains(r#"href="/tripmate/trip/2026-05-14-lisbon""#),
+        body.contains(r#"href="/tripmate/trip/2026-05-lisbon""#),
         "{body}"
     );
 
-    let (status, body, _) = get_with(
-        app_based(tmp.path(), "/tripmate"),
-        "/trip/2026-05-14-lisbon",
-    )
-    .await;
+    let (status, body, _) =
+        get_with(app_based(tmp.path(), "/tripmate"), "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
     let body = String::from_utf8(body).unwrap();
     assert!(body.contains(r#"href="/tripmate/""#), "{body}");
@@ -259,5 +256,5 @@ async fn links_are_bare_without_a_base_path() {
     fixture(tmp.path());
 
     let (_, body) = get_text(tmp.path(), "/").await;
-    assert!(body.contains(r#"href="/trip/2026-05-14-lisbon""#), "{body}");
+    assert!(body.contains(r#"href="/trip/2026-05-lisbon""#), "{body}");
 }

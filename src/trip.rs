@@ -387,15 +387,30 @@ fn collect_tickets(segments: &[Segment], index: &mut HashMap<String, Vec<Ticket>
     out
 }
 
-/// Give each trip a URL-safe identifier. Start date plus destination
-/// is stable across rescans; a numeric suffix disambiguates the rare
-/// case of two trips to the same place on the same day.
+/// Give each trip a URL-safe identifier: month and destination, as in
+/// `2026-04-rotterdam`.
+///
+/// Month rather than full date, because the day is the part most
+/// likely to move. Adding an earlier flight to a trip shifts its start
+/// date and would rewrite a day-precise id, invalidating any link or
+/// stored reference to it; the month survives all but the trips that
+/// straddle a month boundary.
+///
+/// Collisions are rare - two of 73 trips in a real archive - and take
+/// a numeric suffix in date order, so the earlier trip keeps the bare
+/// id.
 fn assign_ids(trips: &mut [Trip]) {
+    // Assign in chronological order so the suffixes don't reshuffle
+    // when a later trip appears. `trips` arrives newest-first.
+    let mut order: Vec<usize> = (0..trips.len()).collect();
+    order.sort_by_key(|&i| trips[i].start());
+
     let mut seen: HashMap<String, usize> = HashMap::new();
-    for trip in trips.iter_mut() {
+    for i in order {
+        let trip = &mut trips[i];
         let base = format!(
             "{}-{}",
-            trip.start_date().format("%Y-%m-%d"),
+            trip.start_date().format("%Y-%m"),
             slug(trip.destination().unwrap_or("trip"))
         );
         let count = seen.entry(base.clone()).or_insert(0);
@@ -563,7 +578,7 @@ mod tests {
         assert_eq!(trips[0].segments.len(), 3);
         assert_eq!(trips[0].title(), "Trip to LIS");
         assert_eq!(trips[0].nights(), 4);
-        assert_eq!(trips[0].id, "2026-05-14-lis");
+        assert_eq!(trips[0].id, "2026-05-lis");
     }
 
     #[test]
@@ -747,8 +762,42 @@ mod tests {
         assert_eq!(days[1].1.len(), 1);
     }
 
+    /// The id is what a stored edit or a bookmarked URL refers to,
+    /// so adding an earlier leg to a trip must not rewrite it. A
+    /// day-precise id would change here; a month-precise one holds.
     #[test]
-    fn two_trips_to_one_place_on_one_day_get_distinct_ids() {
+    fn an_earlier_leg_does_not_change_the_id() {
+        let later = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let scan = scan_of(vec![later.clone()], Vec::new());
+        let before = group(&scan, &Grouper::default())[0].id.clone();
+
+        // An earlier leg joins the same trip. It arrives at the same
+        // destination, so only the trip's start date moves - which is
+        // exactly the part a day-precise id would bake in.
+        let earlier = travel(
+            "A",
+            "BER",
+            "LIS",
+            "2026-05-12T07:00:00Z",
+            "2026-05-12T09:00:00Z",
+        );
+        let scan = scan_of(vec![earlier, later], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        assert_eq!(trips.len(), 1, "expected one trip");
+        assert_eq!(trips[0].id, before);
+    }
+
+    /// Two trips to the same place in one month share a base id, so
+    /// the later one takes a suffix. Chronological order means the
+    /// earlier trip keeps the bare id however they are listed.
+    #[test]
+    fn two_trips_to_one_place_in_a_month_get_distinct_ids() {
         let mut a = travel(
             "A",
             "AMS",
@@ -776,8 +825,10 @@ mod tests {
         };
         let trips = group(&scan, &opts);
         assert_eq!(trips.len(), 2);
-        assert_eq!(trips[0].id, "2026-05-14-lis");
-        assert_eq!(trips[1].id, "2026-05-14-lis-2");
+        // trips is newest-first, so trips[1] is the earlier one and
+        // keeps the bare id.
+        assert_eq!(trips[1].id, "2026-05-lis");
+        assert_eq!(trips[0].id, "2026-05-lis-2");
     }
 
     #[test]
