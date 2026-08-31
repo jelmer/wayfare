@@ -7,7 +7,7 @@ use std::path::Path;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
-use tripmate::trip::Grouping;
+use tripmate::trip::Grouper;
 use tripmate::web::{AppState, router};
 
 fn write(root: &Path, rel: &str, body: &[u8]) {
@@ -72,7 +72,7 @@ fn app_based(root: &Path, base_path: &str) -> axum::Router {
     router(AppState {
         reservations_dir: Some(root.join("reservations")),
         tickets_dir: Some(root.join("tickets")),
-        grouping: Grouping::default(),
+        grouping: Grouper::default(),
         base_path: base_path.to_string(),
     })
 }

@@ -20,6 +20,66 @@ pub struct Config {
     /// mailsift's `tickets_dir`.
     #[serde(default)]
     pub tickets_dir: Option<PathBuf>,
+    /// Where you live. Used to tell a trip from the journey home;
+    /// without it, trips are inferred from timing alone.
+    #[serde(default)]
+    pub home: Home,
+}
+
+/// The places that count as home.
+///
+/// Matching is deliberately loose. One city reaches the archive under
+/// many names - this data has "London" under 17 spellings, from
+/// "London St Pancras Int'l" to a bare "London" - so a `location` is
+/// matched as a substring of a place's name, locality or code. That
+/// one entry catches every spelling that mentions the town.
+///
+/// `codes` covers what substrings can't: an airport or station whose
+/// name mentions neither the town nor the city, like `LGW` for London
+/// or `SVQ` for Seville. Those are compared whole, case-insensitively,
+/// against a place's code and name, since a two- or three-letter
+/// substring would match far too much.
+#[derive(Debug, Default, Deserialize, Clone)]
+pub struct Home {
+    #[serde(default)]
+    pub locations: Vec<String>,
+    #[serde(default)]
+    pub codes: Vec<String>,
+}
+
+impl Home {
+    pub fn is_empty(&self) -> bool {
+        self.locations.is_empty() && self.codes.is_empty()
+    }
+
+    /// Whether a place is one of the configured home locations.
+    pub fn matches(&self, place: &crate::model::Place) -> bool {
+        let fields: Vec<&str> = [
+            place.name.as_deref(),
+            place.locality.as_deref(),
+            place.code.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        // Substring, so "London" catches "London St Pancras Int'l".
+        if self.locations.iter().any(|loc| {
+            let loc = loc.trim().to_lowercase();
+            !loc.is_empty()
+                && fields
+                    .iter()
+                    .any(|f| f.to_lowercase().contains(loc.as_str()))
+        }) {
+            return true;
+        }
+
+        // Whole-value, since "LGW" as a substring would match noise.
+        self.codes.iter().any(|code| {
+            let code = code.trim();
+            !code.is_empty() && fields.iter().any(|f| f.trim().eq_ignore_ascii_case(code))
+        })
+    }
 }
 
 impl Config {

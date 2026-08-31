@@ -178,6 +178,17 @@ pub struct Place {
 }
 
 impl Place {
+    /// Human-readable name for a trip title: the town when known,
+    /// else the place's own name. Prefers the locality because a
+    /// station name ("London St Pancras Int'l") reads worse than the
+    /// city it is in.
+    pub fn describe(&self) -> &str {
+        self.locality
+            .as_deref()
+            .or(self.name.as_deref())
+            .unwrap_or_else(|| self.label())
+    }
+
     /// Shortest unambiguous label: the code when there is one (`AMS`),
     /// otherwise the name.
     pub fn label(&self) -> &str {

@@ -27,7 +27,7 @@ use tracing::warn;
 
 use crate::model::{Segment, SegmentKind};
 use crate::store::{self, Ticket};
-use crate::trip::{self, Grouping, Trip};
+use crate::trip::{self, Grouper, Trip};
 
 /// How the server should listen. Mirrors mailsift's
 /// `--listen unix:/path` / `host:port` convention so the two are
@@ -74,7 +74,7 @@ pub const DEFAULT_SOCKET_MODE: u32 = 0o666;
 pub struct AppState {
     pub reservations_dir: Option<PathBuf>,
     pub tickets_dir: Option<PathBuf>,
-    pub grouping: Grouping,
+    pub grouping: Grouper,
     /// URL prefix this app is mounted under, without a trailing
     /// slash; empty when served at the root. The reverse proxy strips
     /// the prefix before forwarding, so every generated link has to
@@ -104,7 +104,7 @@ impl AppState {
         for (path, reason) in &scan.failures {
             warn!(path = %path.display(), reason, "skipped unreadable artifact");
         }
-        Ok(trip::group(&scan, self.grouping))
+        Ok(trip::group(&scan, &self.grouping))
     }
 }
 

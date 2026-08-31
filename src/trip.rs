@@ -1,16 +1,24 @@
 //! Grouping segments into trips.
 //!
 //! mailsift files each booking on its own; nothing on disk says which
-//! flight belongs with which hotel. Trips are inferred here, from the
-//! one signal that is always present: time.
+//! flight belongs with which hotel. Trips are inferred here, from two
+//! signals.
 //!
-//! Segments are sorted by start and split wherever the gap between
-//! consecutive segments exceeds [`Grouping::max_gap`]. Two bookings a
-//! few days apart are one trip; two bookings three weeks apart are
-//! two. The gap is measured from the running end of the group so far,
-//! not from the previous segment's start, so a fortnight's hotel
-//! booking holds the trip open for its whole duration rather than
-//! splitting on the day after check-in.
+//! **Time** always applies. Segments are sorted by start and split
+//! wherever the gap between consecutive ones exceeds
+//! [`Grouping::max_gap`]. The gap is measured from the running end of
+//! the group so far, not from the previous segment's start, so a
+//! fortnight's hotel booking holds the trip open for its whole
+//! duration rather than splitting on the day after check-in.
+//!
+//! **Home** applies when [`Home`] locations are configured, and is the
+//! better signal: a trip is the span between leaving home and getting
+//! back. Timing alone can't tell two trips in one week apart, and
+//! can't tell which end of a journey was the point of it - so without
+//! home a return leg is as likely to name the trip as the outbound
+//! one. Departing home starts a trip and arriving home ends it,
+//! regardless of the gap, which is what keeps a fortnight abroad as
+//! one trip rather than an outbound trip plus a stray flight back.
 //!
 //! A trip made only of stationary segments (a restaurant booking, a
 //! concert at home) isn't travel, so by default those are left out
@@ -20,7 +28,8 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
-use crate::model::{Segment, SegmentKind};
+use crate::config::Home;
+use crate::model::{Place, Segment, SegmentKind};
 use crate::store::{Scan, Ticket};
 
 /// Knobs for [`group`].
@@ -44,6 +53,14 @@ impl Default for Grouping {
     }
 }
 
+/// Grouping plus the home locations that turn "some segments close
+/// together" into "a trip away and back".
+#[derive(Debug, Clone, Default)]
+pub struct Grouper {
+    pub grouping: Grouping,
+    pub home: Home,
+}
+
 /// A group of segments that happen together, with the tickets that
 /// belong to them.
 #[derive(Debug)]
@@ -53,6 +70,9 @@ pub struct Trip {
     pub id: String,
     pub segments: Vec<Segment>,
     pub tickets: Vec<Ticket>,
+    /// Home locations, so the trip can avoid naming itself after the
+    /// place you left from or came back to.
+    home: Home,
 }
 
 impl Trip {
@@ -88,22 +108,61 @@ impl Trip {
             .expect("a trip is never built empty")
     }
 
-    /// Where the trip is to. Uses the destination of the first travel
-    /// segment that leaves somewhere for somewhere else; failing that,
-    /// wherever the trip's segments happen.
+    /// Where the trip is to.
+    ///
+    /// Prefers where you slept: a hotel names the trip better than a
+    /// transit port does, which is what turns a ferry crossing from
+    /// "Trip to Harwich International" into the place it was actually
+    /// going. Failing that, the last non-home place the trip travels
+    /// to - the last, because the outbound leg of a multi-hop journey
+    /// is usually the connection rather than the destination.
+    ///
+    /// Home locations are skipped throughout: the leg that brings you
+    /// back is not what the trip was about. With no home configured
+    /// nothing is skipped, and this falls back to the first
+    /// destination as before.
     pub fn destination(&self) -> Option<&str> {
-        let outbound = self
+        // Only the town, never the hotel's own name: "Trip to Hotel
+        // Alegria" says less than "Trip to Lisbon", and the hotel is
+        // already on the timeline.
+        let lodging = self
+            .segments
+            .iter()
+            .filter(|s| s.kind == SegmentKind::Lodging)
+            .filter_map(|s| s.origin.as_ref())
+            .filter(|p| !self.is_home(p))
+            .find_map(|p| p.locality.as_deref());
+        if lodging.is_some() {
+            return lodging;
+        }
+
+        let mut arrivals = self
             .segments
             .iter()
             .filter(|s| s.kind.is_travel())
-            .find_map(|s| s.destination.as_ref())
-            .map(|p| {
-                p.locality
-                    .as_deref()
-                    .or(p.name.as_deref())
-                    .unwrap_or(p.label())
-            });
-        outbound.or_else(|| self.segments.iter().find_map(Segment::locality))
+            .filter_map(|s| s.destination.as_ref())
+            .filter(|p| !self.is_home(p))
+            .peekable();
+        // With home known, the last arrival is the destination: the
+        // return leg has already been filtered out, so what remains
+        // is the far end of the journey rather than a connection.
+        // Without it, every arrival looks equally plausible and the
+        // first one at least names where you set out for.
+        let pick = match self.home.is_empty() {
+            true => arrivals.peek().copied(),
+            false => arrivals.last(),
+        };
+        if let Some(place) = pick {
+            return Some(place.describe());
+        }
+
+        // Nothing but home, or no travel at all: fall back to
+        // wherever the trip's segments happen.
+        self.segments.iter().find_map(Segment::locality)
+    }
+
+    fn is_home(&self, place: &Place) -> bool {
+        !self.home.is_empty() && self.home.matches(place)
     }
 
     /// Human-readable name: where you went, or what you did if the
@@ -194,30 +253,63 @@ fn discriminate<'a>(slug: &str, candidates: &[&'a Segment]) -> Option<&'a Segmen
 }
 
 /// Group a scan's segments into trips, newest first.
-pub fn group(scan: &Scan, opts: Grouping) -> Vec<Trip> {
+///
+/// Two signals decide where one trip ends and the next begins. Timing
+/// always applies: a gap longer than [`Grouping::max_gap`] splits.
+/// When home locations are configured, arriving home also closes a
+/// trip, which is the signal that actually matches how people think
+/// about trips - you are away, and then you are back.
+///
+/// Without the home signal, two separate trips in one week merge into
+/// one, and a trip is as likely to be named after the journey home as
+/// after where it went.
+pub fn group(scan: &Scan, ctx: &Grouper) -> Vec<Trip> {
     let mut segments: Vec<Segment> = scan.segments().cloned().collect();
     // Sort by start, then by end: a multi-night stay beginning on the
     // same day as a flight should follow the flight that got you
     // there rather than interleave arbitrarily.
     segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
 
+    let opts = ctx.grouping;
+    let home = &ctx.home;
     let mut groups: Vec<Vec<Segment>> = Vec::new();
     // End of the group being built, so a long stay keeps the trip open
     // for its whole duration.
     let mut open_until: Option<DateTime<Utc>> = None;
+    // Set once a segment has arrived home: the trip is over, and the
+    // next segment starts a new one however soon it follows.
+    let mut closed = false;
+
     for segment in segments {
         let start = segment.start.instant();
         let segment_end = segment.end.unwrap_or(segment.start).instant().max(start);
-        match open_until {
-            Some(end) if start - end <= opts.max_gap => {
-                groups.last_mut().expect("open group exists").push(segment);
-                open_until = Some(end.max(segment_end));
-            }
-            _ => {
-                groups.push(vec![segment]);
-                open_until = Some(segment_end);
-            }
+        let within_gap = open_until.is_some_and(|end| start - end <= opts.max_gap);
+
+        // A leg coming home belongs to the trip it ends, however long
+        // it has been away: a fortnight abroad is one trip, not an
+        // outbound trip and a stray flight back. Departing home is the
+        // mirror image - it starts a new trip even if the last one
+        // only ended yesterday.
+        let continues = if closed {
+            false
+        } else if returns_home(&segment, home) && !leaves_home(&segment, home) {
+            !groups.is_empty()
+        } else if leaves_home(&segment, home) {
+            false
+        } else {
+            within_gap
+        };
+
+        if !continues {
+            groups.push(Vec::new());
         }
+        let group = groups.last_mut().expect("group exists");
+        closed = returns_home(&segment, home);
+        group.push(segment);
+        open_until = Some(match (continues, open_until) {
+            (true, Some(end)) => end.max(segment_end),
+            _ => segment_end,
+        });
     }
 
     let mut tickets = tickets_by_number(&scan.tickets);
@@ -230,6 +322,7 @@ pub fn group(scan: &Scan, opts: Grouping) -> Vec<Trip> {
                 id: String::new(),
                 segments,
                 tickets,
+                home: home.clone(),
             }
         })
         .collect();
@@ -238,6 +331,29 @@ pub fn group(scan: &Scan, opts: Grouping) -> Vec<Trip> {
     trips.sort_by_key(|t| std::cmp::Reverse(t.start()));
     assign_ids(&mut trips);
     trips
+}
+
+/// Whether this segment ends the trip by bringing you home.
+///
+/// Only travel counts: a hotel or a dinner in your own city doesn't
+/// end anything, and a trip that starts at home would otherwise close
+/// on its own first leg.
+fn returns_home(segment: &Segment, home: &Home) -> bool {
+    if home.is_empty() || !segment.kind.is_travel() {
+        return false;
+    }
+    segment
+        .destination
+        .as_ref()
+        .is_some_and(|p| home.matches(p))
+}
+
+/// Whether this segment sets out from home, which starts a trip.
+fn leaves_home(segment: &Segment, home: &Home) -> bool {
+    if home.is_empty() || !segment.kind.is_travel() {
+        return false;
+    }
+    segment.origin.as_ref().is_some_and(|p| home.matches(p))
 }
 
 /// Index tickets by the booking reference in their sidecar. Tickets
@@ -340,6 +456,7 @@ pub fn kind_counts(trip: &Trip) -> Vec<(SegmentKind, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Home;
     use crate::model::{Place, Timestamp, parse_timestamp};
     use crate::store::Reservation;
 
@@ -441,7 +558,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let trips = group(&scan, Grouping::default());
+        let trips = group(&scan, &Grouper::default());
         assert_eq!(trips.len(), 1);
         assert_eq!(trips[0].segments.len(), 3);
         assert_eq!(trips[0].title(), "Trip to LIS");
@@ -470,7 +587,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let trips = group(&scan, Grouping::default());
+        let trips = group(&scan, &Grouper::default());
         assert_eq!(trips.len(), 2);
         // Newest first.
         assert_eq!(trips[0].title(), "Trip to BER");
@@ -502,7 +619,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let trips = group(&scan, Grouping::default());
+        let trips = group(&scan, &Grouper::default());
         assert_eq!(trips.len(), 1);
         assert_eq!(trips[0].segments.len(), 3);
         assert_eq!(trips[0].nights(), 19);
@@ -513,13 +630,16 @@ mod tests {
         let mut dinner = stay("D", "Taberna", "2026-05-15T19:30:00", "2026-05-15T21:30:00");
         dinner.kind = SegmentKind::Food;
         let scan = scan_of(vec![dinner], Vec::new());
-        assert_eq!(group(&scan, Grouping::default()).len(), 0);
+        assert_eq!(group(&scan, &Grouper::default()).len(), 0);
 
-        let opts = Grouping {
-            include_stationary: true,
-            ..Grouping::default()
+        let opts = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            ..Grouper::default()
         };
-        assert_eq!(group(&scan, opts).len(), 1);
+        assert_eq!(group(&scan, &opts).len(), 1);
     }
 
     /// Both legs of a return booking carry one reference, so a
@@ -545,7 +665,7 @@ mod tests {
         back.code = Some("1698".to_string());
 
         let scan = scan_of(vec![out, back], vec![ticket("klm-kl1023-2026-05-14", "A")]);
-        let trips = group(&scan, Grouping::default());
+        let trips = group(&scan, &Grouper::default());
         let trip = &trips[0];
         assert_eq!(trip.tickets_for(&trip.segments[0]).len(), 1);
         assert_eq!(trip.tickets_for(&trip.segments[1]).len(), 0);
@@ -574,7 +694,7 @@ mod tests {
             ],
             vec![ticket("boarding-pass", "A")],
         );
-        let trips = group(&scan, Grouping::default());
+        let trips = group(&scan, &Grouper::default());
         let trip = &trips[0];
         assert_eq!(trip.tickets_for(&trip.segments[0]).len(), 1);
         assert_eq!(trip.tickets_for(&trip.segments[1]).len(), 1);
@@ -592,7 +712,7 @@ mod tests {
             )],
             vec![ticket("other", "SOMETHING-ELSE")],
         );
-        let trips = group(&scan, Grouping::default());
+        let trips = group(&scan, &Grouper::default());
         assert_eq!(trips[0].tickets_for(&trips[0].segments[0]).len(), 0);
     }
 
@@ -618,7 +738,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let trips = group(&scan, Grouping::default());
+        let trips = group(&scan, &Grouper::default());
         let days = trips[0].by_day();
         assert_eq!(days.len(), 2);
         assert_eq!(days[0].0, NaiveDate::from_ymd_opt(2026, 5, 14).unwrap());
@@ -647,11 +767,14 @@ mod tests {
         b.reservation_number = Some("B".into());
         // Force separate groups by using a gap shorter than the day.
         let scan = scan_of(vec![a, b], Vec::new());
-        let opts = Grouping {
-            max_gap: Duration::hours(1),
-            ..Grouping::default()
+        let opts = Grouper {
+            grouping: Grouping {
+                max_gap: Duration::hours(1),
+                ..Grouping::default()
+            },
+            ..Grouper::default()
         };
-        let trips = group(&scan, opts);
+        let trips = group(&scan, &opts);
         assert_eq!(trips.len(), 2);
         assert_eq!(trips[0].id, "2026-05-14-lis");
         assert_eq!(trips[1].id, "2026-05-14-lis-2");
@@ -678,13 +801,286 @@ mod tests {
             ],
             Vec::new(),
         );
-        let trips = group(&scan, Grouping::default());
+        let trips = group(&scan, &Grouper::default());
         let now = ts("2026-07-01T00:00:00Z").instant();
         let (upcoming, past) = partition(trips, now);
         assert_eq!(upcoming.len(), 1);
         assert_eq!(upcoming[0].title(), "Trip to BER");
         assert_eq!(past.len(), 1);
         assert_eq!(past[0].title(), "Trip to LIS");
+    }
+
+    fn home_of(locations: &[&str], codes: &[&str]) -> Grouper {
+        Grouper {
+            home: Home {
+                locations: locations.iter().map(|s| s.to_string()).collect(),
+                codes: codes.iter().map(|s| s.to_string()).collect(),
+            },
+            ..Grouper::default()
+        }
+    }
+
+    /// Two separate trips a day apart merge under time-only
+    /// grouping; arriving home is what tells them apart.
+    #[test]
+    fn arriving_home_ends_a_trip() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "A",
+                    "AMS",
+                    "LIS",
+                    "2026-05-14T07:00:00Z",
+                    "2026-05-14T09:00:00Z",
+                ),
+                travel(
+                    "A",
+                    "LIS",
+                    "AMS",
+                    "2026-05-15T18:00:00Z",
+                    "2026-05-15T20:00:00Z",
+                ),
+                travel(
+                    "B",
+                    "AMS",
+                    "BER",
+                    "2026-05-16T08:00:00Z",
+                    "2026-05-16T10:00:00Z",
+                ),
+                travel(
+                    "B",
+                    "BER",
+                    "AMS",
+                    "2026-05-17T18:00:00Z",
+                    "2026-05-17T20:00:00Z",
+                ),
+            ],
+            Vec::new(),
+        );
+        // Without home these are one four-day run.
+        assert_eq!(group(&scan, &Grouper::default()).len(), 1);
+
+        let trips = group(&scan, &home_of(&["AMS"], &[]));
+        assert_eq!(trips.len(), 2);
+        assert_eq!(trips[0].title(), "Trip to BER");
+        assert_eq!(trips[1].title(), "Trip to LIS");
+    }
+
+    /// The return leg must not name the trip.
+    #[test]
+    fn a_trip_is_named_after_the_far_end() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "A",
+                    "AMS",
+                    "LIS",
+                    "2026-05-14T07:00:00Z",
+                    "2026-05-14T09:00:00Z",
+                ),
+                travel(
+                    "A",
+                    "LIS",
+                    "AMS",
+                    "2026-05-17T18:00:00Z",
+                    "2026-05-17T20:00:00Z",
+                ),
+            ],
+            Vec::new(),
+        );
+        let trips = group(&scan, &home_of(&["AMS"], &[]));
+        assert_eq!(trips.len(), 1);
+        assert_eq!(trips[0].title(), "Trip to LIS");
+    }
+
+    /// A connection shouldn't name the trip either: with home known,
+    /// the far end wins over the port you changed at.
+    #[test]
+    fn a_connection_does_not_name_the_trip() {
+        let mut leg1 = travel(
+            "A",
+            "LDN",
+            "HARWICH",
+            "2026-05-10T18:00:00Z",
+            "2026-05-10T19:30:00Z",
+        );
+        leg1.kind = SegmentKind::Train;
+        let mut leg2 = travel(
+            "A",
+            "HARWICH",
+            "HOEK",
+            "2026-05-10T23:00:00Z",
+            "2026-05-11T07:00:00Z",
+        );
+        leg2.kind = SegmentKind::Boat;
+        let scan = scan_of(vec![leg1, leg2], Vec::new());
+
+        let trips = group(&scan, &home_of(&["LDN"], &[]));
+        assert_eq!(trips[0].title(), "Trip to HOEK");
+    }
+
+    /// One city reaches the data under many names, so a home location
+    /// matches as a substring.
+    #[test]
+    fn home_matches_any_spelling_of_the_town() {
+        let home = Home {
+            locations: vec!["London".to_string()],
+            codes: Vec::new(),
+        };
+        for spelling in [
+            "London St Pancras Int'l",
+            "London Kings Cross",
+            "london victoria",
+            "London",
+        ] {
+            let place = Place {
+                name: Some(spelling.to_string()),
+                ..Default::default()
+            };
+            assert!(home.matches(&place), "should match {spelling:?}");
+        }
+        let away = Place {
+            name: Some("Paris Nord".to_string()),
+            ..Default::default()
+        };
+        assert!(!home.matches(&away));
+    }
+
+    /// A code is matched whole: as a substring "LGW" would hit
+    /// unrelated names.
+    #[test]
+    fn home_codes_match_whole_values_only() {
+        let home = Home {
+            locations: Vec::new(),
+            codes: vec!["LGW".to_string()],
+        };
+        let gatwick = Place {
+            code: Some("LGW".to_string()),
+            ..Default::default()
+        };
+        assert!(home.matches(&gatwick));
+
+        let other = Place {
+            name: Some("LGWX Terminal".to_string()),
+            ..Default::default()
+        };
+        assert!(!home.matches(&other));
+    }
+
+    /// A hotel or dinner in your own city doesn't end a trip - only
+    /// travelling home does.
+    #[test]
+    fn a_stay_at_home_does_not_end_a_trip() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "A",
+                    "AMS",
+                    "LIS",
+                    "2026-05-14T07:00:00Z",
+                    "2026-05-14T09:00:00Z",
+                ),
+                stay("H", "AMS", "2026-05-15T15:00:00", "2026-05-16T11:00:00"),
+                travel(
+                    "A",
+                    "LIS",
+                    "AMS",
+                    "2026-05-17T18:00:00Z",
+                    "2026-05-17T20:00:00Z",
+                ),
+            ],
+            Vec::new(),
+        );
+        let trips = group(&scan, &home_of(&["AMS"], &[]));
+        assert_eq!(trips.len(), 1);
+        assert_eq!(trips[0].segments.len(), 3);
+    }
+
+    /// A one-way trip out never arrives home, so timing still has to
+    /// close it.
+    #[test]
+    fn a_gap_still_splits_when_no_leg_comes_home() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "A",
+                    "AMS",
+                    "LIS",
+                    "2026-05-14T07:00:00Z",
+                    "2026-05-14T09:00:00Z",
+                ),
+                travel(
+                    "B",
+                    "LIS",
+                    "BER",
+                    "2026-06-20T08:00:00Z",
+                    "2026-06-20T10:00:00Z",
+                ),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(group(&scan, &home_of(&["AMS"], &[])).len(), 2);
+    }
+
+    /// A long stay abroad puts the flight home well beyond the gap,
+    /// but it still belongs to the trip it ends rather than becoming
+    /// a trip of its own named after home.
+    #[test]
+    fn a_late_return_leg_rejoins_its_trip() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "A",
+                    "LDN",
+                    "LIS",
+                    "2026-05-01T07:00:00Z",
+                    "2026-05-01T09:00:00Z",
+                ),
+                travel(
+                    "A",
+                    "LIS",
+                    "LDN",
+                    "2026-05-20T18:00:00Z",
+                    "2026-05-20T20:00:00Z",
+                ),
+            ],
+            Vec::new(),
+        );
+        // Nineteen days apart: timing alone makes these two trips.
+        assert_eq!(group(&scan, &Grouper::default()).len(), 2);
+
+        let trips = group(&scan, &home_of(&["LDN"], &[]));
+        assert_eq!(trips.len(), 1);
+        assert_eq!(trips[0].segments.len(), 2);
+        assert_eq!(trips[0].title(), "Trip to LIS");
+    }
+
+    /// Leaving home starts a trip even when the previous one only
+    /// just ended.
+    #[test]
+    fn departing_home_starts_a_new_trip() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "A",
+                    "LIS",
+                    "LDN",
+                    "2026-05-10T18:00:00Z",
+                    "2026-05-10T20:00:00Z",
+                ),
+                travel(
+                    "B",
+                    "LDN",
+                    "BER",
+                    "2026-05-11T08:00:00Z",
+                    "2026-05-11T10:00:00Z",
+                ),
+            ],
+            Vec::new(),
+        );
+        let trips = group(&scan, &home_of(&["LDN"], &[]));
+        assert_eq!(trips.len(), 2);
+        assert_eq!(trips[0].title(), "Trip to BER");
     }
 
     #[test]
@@ -709,7 +1105,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let trips = group(&scan, Grouping::default());
+        let trips = group(&scan, &Grouper::default());
         assert_eq!(
             kind_counts(&trips[0]),
             vec![(SegmentKind::Flight, 2), (SegmentKind::Lodging, 1)]

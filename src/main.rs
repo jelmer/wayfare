@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 use tripmate::config::Config;
 use tripmate::model::Segment;
 use tripmate::store;
-use tripmate::trip::{self, Grouping, Trip};
+use tripmate::trip::{self, Grouper, Grouping, Trip};
 use tripmate::web::{AppState, Listen, normalise_base_path, serve};
 
 #[derive(Parser)]
@@ -33,6 +33,16 @@ struct Cli {
     /// or a concert at home.
     #[arg(long)]
     include_stationary: bool,
+    /// Where you live, matched as a substring of a place's name,
+    /// locality or code, so `London` catches every London station.
+    /// Repeatable; overrides `[home] locations` in the config.
+    #[arg(long = "home", value_name = "LOCATION")]
+    home_locations: Vec<String>,
+    /// Airport or station code that counts as home, for places whose
+    /// name doesn't mention the town (`LGW`). Matched whole.
+    /// Repeatable; overrides `[home] codes` in the config.
+    #[arg(long = "home-code", value_name = "CODE")]
+    home_codes: Vec<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -83,9 +93,22 @@ fn main() -> Result<()> {
     }
     config.validate()?;
 
-    let grouping = Grouping {
-        max_gap: Duration::days(cli.max_gap_days),
-        include_stationary: cli.include_stationary,
+    // Flags win over the config file, each list independently: naming
+    // a home location on the command line shouldn't silently discard
+    // the configured codes.
+    let mut home = config.home.clone();
+    if !cli.home_locations.is_empty() {
+        home.locations = cli.home_locations.clone();
+    }
+    if !cli.home_codes.is_empty() {
+        home.codes = cli.home_codes.clone();
+    }
+    let grouping = Grouper {
+        grouping: Grouping {
+            max_gap: Duration::days(cli.max_gap_days),
+            include_stationary: cli.include_stationary,
+        },
+        home,
     };
 
     match cli.command.unwrap_or(Command::Web {
@@ -93,7 +116,7 @@ fn main() -> Result<()> {
         base_path: String::new(),
         socket_mode: None,
     }) {
-        Command::List { upcoming } => list(&config, grouping, upcoming),
+        Command::List { upcoming } => list(&config, &grouping, upcoming),
         Command::Web {
             listen,
             base_path,
@@ -122,7 +145,7 @@ fn main() -> Result<()> {
 /// trips, so filtering to the upcoming ones would leave the common
 /// case - pointing this at a directory to see what's in it - printing
 /// almost nothing.
-fn list(config: &Config, grouping: Grouping, upcoming_only: bool) -> Result<()> {
+fn list(config: &Config, grouping: &Grouper, upcoming_only: bool) -> Result<()> {
     let scan = store::scan(
         config.reservations_dir.as_deref(),
         config.tickets_dir.as_deref(),

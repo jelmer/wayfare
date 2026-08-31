@@ -11,15 +11,39 @@ inferring it is what tripmate does.
 
 ## How trips are inferred
 
-Segments are sorted by start time and split wherever the gap between
-consecutive ones is longer than four days (`--max-gap-days`). Two
-bookings a few days apart are one trip; two bookings three weeks apart
-are two.
+Two signals decide where one trip ends and the next begins.
 
-The gap is measured from the running end of the trip so far, not from
-the previous segment's start, so a fortnight in one hotel holds the
-trip open for its whole duration rather than splitting on the day after
-check-in.
+**Time** always applies. Segments are sorted by start and split
+wherever the gap between consecutive ones is longer than four days
+(`--max-gap-days`). The gap is measured from the running end of the
+trip so far, not from the previous segment's start, so a fortnight in
+one hotel holds the trip open for its whole duration rather than
+splitting on the day after check-in.
+
+**Home** applies once you say where you live, and is the better
+signal: a trip is the span between leaving home and getting back.
+Departing home starts a trip and arriving home ends it, whatever the
+gap, so a fortnight abroad stays one trip instead of becoming an
+outbound trip plus a stray flight home. It also keeps the return leg
+from naming the trip - without it you get "Trip to London St Pancras"
+for a journey that was really about Rotterdam.
+
+```toml
+[home]
+locations = ["London"]
+codes = ["LGW", "LHR"]
+```
+
+`locations` are matched as substrings of a place's name, locality or
+code, because one city reaches the archive under many names: this
+data has London under 17 spellings, from `London St Pancras Int'l` to
+a bare `London`. The single entry above catches all of them.
+
+`codes` cover what substrings can't - an airport whose name mentions
+neither the town nor the city. They're matched whole, since a
+three-letter substring would match far too much.
+
+Both are overridable per-run with `--home` and `--home-code`.
 
 A group with no travel in it - a restaurant booking, a concert at home -
 isn't a trip, and is left out unless `--include-stationary` says
