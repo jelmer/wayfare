@@ -57,10 +57,9 @@ is shown only against that leg.
 
 ## Storing and editing trips
 
-Inference gets it right most of the time and can't get it right
-always: only you know that a conference and the week tacked onto the
-end are one trip, or two. `tripmate create` freezes a trip's
-membership, after which it is a file you own:
+Every trip is a file. Trips are worked out from the reservations and
+written the first time they are seen, so there is no "save this"
+step - what you see is what is on disk:
 
 ```yaml
 id: 2026-04-rotterdam
@@ -93,15 +92,14 @@ tripmate move 2026/x.json --to 2026-04-rotterdam
 tripmate delete 2026-04-rotterdam
 ```
 
-Stored trips are taken as given: their reservations are removed from
-the pool before anything is inferred, so a decision you recorded is
-never re-litigated. Everything else still groups automatically, which
-is what keeps new mail landing in the right place without being told.
-Deleting a stored trip just returns its reservations to the grouper -
-the mail archive is never touched.
+The automation only ever **adds**. A booking that arrives later joins
+the trip whose dates it falls inside - the hotel confirmed weeks after
+the flight - but a reservation already filed is never moved between
+trips by tripmate. Only you move those, and that decision then stands.
 
-Taking a reservation out of an *inferred* trip stores that trip first,
-since otherwise the grouper would put it straight back.
+Deleting a trip discards the name and dates you set; its bookings
+regroup, so a trip like it reappears. The mail archive is never
+touched.
 
 The same operations are in the web UI: rename, merge and forget on a
 trip's page, move or split out on each booking, and a form to create

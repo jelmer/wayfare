@@ -54,15 +54,16 @@ fn find<'a>(trips: &'a [Trip], id: &str) -> Result<&'a Trip> {
         .with_context(|| format!("no such trip: {id}"))
 }
 
-/// The stored form of a trip, storing it first if it was inferred.
+/// The stored form of a trip.
+///
+/// Trips are filed as they are worked out, so the store normally has
+/// one already; deriving it from the trip covers the gap between a
+/// trip being grouped and the write landing.
 fn as_stored(store: &Store, trip: &Trip) -> StoredTrip {
-    match trip.is_stored() {
-        true => store
-            .get(&trip.id)
-            .cloned()
-            .unwrap_or_else(|| to_stored(trip)),
-        false => to_stored(trip),
-    }
+    store
+        .get(&trip.id)
+        .cloned()
+        .unwrap_or_else(|| to_stored(trip))
 }
 
 /// What a caller wants to set when creating or updating a trip.
@@ -75,10 +76,7 @@ pub struct Fields<'a> {
     pub end: Option<NaiveDate>,
 }
 
-/// Store an inferred trip, or create an empty one.
-///
-/// Storing freezes the trip's membership: from here the grouper
-/// leaves it alone and it is yours to edit.
+/// Create an empty trip, or re-file an existing one under new fields.
 pub fn create(
     store: &mut Store,
     trips: &[Trip],
@@ -86,13 +84,7 @@ pub fn create(
     fields: &Fields<'_>,
 ) -> Result<String> {
     let mut stored = match trip_id {
-        Some(wanted) => {
-            let trip = find(trips, wanted)?;
-            if trip.is_stored() {
-                bail!("{wanted} is already stored; edit it with move, merge or split");
-            }
-            to_stored(trip)
-        }
+        Some(wanted) => as_stored(store, find(trips, wanted)?),
         // An empty trip to fill in later has no segments to take its
         // dates from, so it has to be told them.
         None => StoredTrip {
@@ -180,9 +172,7 @@ pub fn move_reservations(
         else {
             continue;
         };
-        if !source.is_stored() {
-            store.save(to_stored(source))?;
-        }
+        store.save(as_stored(store, source))?;
     }
 
     for reservation in reservations {
@@ -235,7 +225,10 @@ pub fn merge(
                 target.destinations.push(d.to_string());
             }
         }
-        if trip.is_stored() {
+        // Normally filed already; skip the delete when a trip was
+        // grouped but not yet written, since there is no file to
+        // remove and its reservations are moving anyway.
+        if store.get(&trip.id).is_some() {
             store.delete(&trip.id)?;
         }
     }

@@ -407,10 +407,10 @@ fn open_store() -> Result<Store> {
     Ok(store)
 }
 
-/// Load the current view of trips: stored ones plus whatever the
-/// grouper infers from what's left.
+/// Load the current view of trips, filing any the grouper has just
+/// worked out.
 fn current(config: &Config, grouping: &Grouper) -> Result<(Store, Vec<Trip>)> {
-    let store = open_store()?;
+    let mut store = open_store()?;
     let scan = store::scan(
         config.reservations_dir.as_deref(),
         config.tickets_dir.as_deref(),
@@ -418,7 +418,7 @@ fn current(config: &Config, grouping: &Grouper) -> Result<(Store, Vec<Trip>)> {
     for (path, reason) in &scan.failures {
         eprintln!("skipped {}: {reason}", path.display());
     }
-    let trips = trip::group_with(&scan, grouping, &store);
+    let trips = trip::persist(&scan, grouping, &mut store)?;
     Ok((store, trips))
 }
 

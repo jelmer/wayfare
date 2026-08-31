@@ -130,8 +130,15 @@ impl AppState {
         for (path, reason) in &scan.failures {
             warn!(path = %path.display(), reason, "skipped unreadable artifact");
         }
-        let store = self.store()?;
-        let trips = trip::group_with(&scan, &self.grouping, &store);
+        let mut store = self.store()?;
+        // Trips are filed as they are worked out, so a booking that
+        // has just arrived joins its trip without anyone asking. With
+        // nowhere to write, this still renders - it just can't keep
+        // what it found.
+        let trips = match self.trips_dir.is_some() {
+            true => trip::persist(&scan, &self.grouping, &mut store)?,
+            false => trip::group_with(&scan, &self.grouping, &store),
+        };
         Ok((store, trips))
     }
 
@@ -170,7 +177,6 @@ pub fn router(state: AppState) -> Router {
         .route("/trip/:id", get(show_trip))
         .route("/ticket/:slug", get(ticket))
         .route("/trip/:id/update", post(update_trip))
-        .route("/trip/:id/store", post(store_trip))
         .route("/trip/:id/delete", post(delete_trip))
         .route("/trip/:id/split", post(split_trip))
         .route("/move", post(move_reservation))
@@ -372,14 +378,10 @@ async fn show_trip(
     let _ = write!(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
-         <h1>{title}</h1><p class=subtitle>{dates}{stored}</p>",
+         <h1>{title}</h1><p class=subtitle>{dates}</p>",
         home = esc(&state.url("/")),
         title = esc(&trip.title()),
         dates = esc(&date_range(trip.start_date(), trip.end_date())),
-        stored = match trip.is_stored() {
-            true => " &middot; stored",
-            false => "",
-        },
     );
 
     body.push_str("<ol class=timeline>");
@@ -428,19 +430,6 @@ async fn show_trip(
 fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
     let mut out = String::from("<h2>Edit</h2><div class=edit>");
 
-    if !trip.is_stored() {
-        // An inferred trip has to be stored before anything about it
-        // can be kept, so say that rather than silently doing it.
-        let _ = write!(
-            out,
-            "<form method=post action=\"{action}\">{csrf}<p class=note>This trip is grouped \
-             automatically. Storing it keeps your changes and stops it being regrouped.</p>\
-             <button type=submit>Store this trip</button></form>",
-            action = esc(&state.url(&format!("/trip/{}/store", trip.id))),
-            csrf = state.csrf_field(),
-        );
-    }
-
     let _ = write!(
         out,
         "<form method=post action=\"{action}\" class=fields>{csrf}\
@@ -480,17 +469,16 @@ fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
         );
     }
 
-    if trip.is_stored() {
-        let _ = write!(
-            out,
-            "<form method=post action=\"{action}\" class=danger>{csrf}\
-             <p class=note>Forgetting a trip returns its bookings to automatic \
-             grouping. Nothing in the mail archive is touched.</p>\
-             <button type=submit>Forget this trip</button></form>",
-            action = esc(&state.url(&format!("/trip/{}/delete", trip.id))),
-            csrf = state.csrf_field(),
-        );
-    }
+    let _ = write!(
+        out,
+        "<form method=post action=\"{action}\" class=danger>{csrf}\
+         <p class=note>Deleting discards the name and dates set here. The bookings \
+         are regrouped from scratch, so a trip like this one will reappear. Nothing \
+         in the mail archive is touched.</p>\
+         <button type=submit>Delete this trip</button></form>",
+        action = esc(&state.url(&format!("/trip/{}/delete", trip.id))),
+        csrf = state.csrf_field(),
+    );
 
     out.push_str("</div>");
     out
@@ -961,20 +949,6 @@ async fn update_trip(
                 end,
             },
         )
-    })?;
-    Ok(redirect(&state, &format!("/trip/{id}")))
-}
-
-/// Freeze an inferred trip so it can be edited.
-async fn store_trip(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    headers: HeaderMap,
-    Form(form): Form<Csrf>,
-) -> Result<Response, Error> {
-    check_csrf(&state, &headers, &form.csrf)?;
-    with_store(&state, |store, trips| {
-        edit::create(store, trips, Some(&id), &Fields::default()).map(|_| ())
     })?;
     Ok(redirect(&state, &format!("/trip/{id}")))
 }

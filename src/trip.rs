@@ -24,8 +24,9 @@
 //! concert at home) isn't travel, so by default those are left out
 //! unless some travel segment pulls them into a trip.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
+use anyhow::Result;
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 
 use crate::config::Home;
@@ -304,11 +305,11 @@ pub fn group(scan: &Scan, ctx: &Grouper) -> Vec<Trip> {
 
 /// Group, honouring the stored trips.
 ///
-/// A stored trip is taken as given: its reservations are removed from
-/// the pool before anything is inferred, so a decision you recorded is
-/// never re-litigated by the grouper. Whatever is left over groups
-/// automatically as before, which is what keeps new mail landing in
-/// the right place without being told.
+/// Every trip is stored; this is the read side. Stored membership is
+/// taken as given - the grouper never moves a reservation between
+/// trips, only [`reconcile`] ever adds one - and anything not yet
+/// claimed is grouped automatically so it can be shown before it has
+/// been written.
 pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
     let mut tickets = tickets_by_number(&scan.tickets);
     let claimed = store.claimed();
@@ -344,6 +345,136 @@ pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
     trips.sort_by_key(|t| std::cmp::Reverse(t.start()));
     assign_ids(&mut trips);
     trips
+}
+
+/// Bring the store up to date with what the grouper sees, and return
+/// the trips.
+///
+/// Every trip is stored, so a trip the grouper has just worked out
+/// gets written the first time it is seen, and a reservation that
+/// arrives later is added to the trip it belongs with. What this never
+/// does is move a reservation that is already filed: once a booking
+/// sits in a trip, only you move it. That rule is what makes the
+/// automation safe to run on every page load - it can add, never
+/// rearrange.
+///
+/// Writes only happen when something actually changed, so the ordinary
+/// case of nothing new touches no files.
+pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip>> {
+    // A booking that falls inside an existing trip joins it, even
+    // when it wouldn't make a trip by itself - a hotel arriving days
+    // after the flight it belongs with.
+    let claimed: BTreeSet<&str> = store.claimed();
+    let mut additions: HashMap<String, Vec<String>> = HashMap::new();
+    for (segment, id) in strays(scan, store, &claimed) {
+        additions
+            .entry(id)
+            .or_default()
+            .push(segment.source.clone());
+    }
+    for (id, sources) in additions {
+        let mut stored = store.get(&id).cloned().expect("id came from the store");
+        stored.reservations.extend(sources);
+        store.save(stored)?;
+    }
+
+    let trips = group_with(scan, ctx, store);
+
+    for trip in &trips {
+        // A trip read from the store is already filed and, by the
+        // add-only rule, nothing here may change its membership.
+        if trip.stored.is_some() {
+            continue;
+        }
+
+        let sources = sources_of(trip);
+        // This trip was grouped from reservations nothing has claimed
+        // yet. Either it belongs to a trip already on file - the
+        // hotel that arrives days after the flight - or it is a trip
+        // in its own right.
+        match absorbing_trip(store, trip) {
+            Some(id) => {
+                let mut updated = store.get(&id).cloned().expect("id came from the store");
+                updated.reservations.extend(sources);
+                updated.start = updated.start.min(trip.start_date());
+                updated.end = updated.end.max(trip.end_date());
+                store.save(updated)?;
+            }
+            None => store.save(StoredTrip {
+                id: trip.id.clone(),
+                name: None,
+                destinations: trip
+                    .destination()
+                    .map(|d| vec![d.to_string()])
+                    .unwrap_or_default(),
+                start: trip.start_date(),
+                end: trip.end_date(),
+                reservations: sources,
+            })?,
+        }
+    }
+
+    // Re-read so callers see one coherent view rather than a mix of
+    // filed and not-yet-filed trips.
+    Ok(group_with(scan, ctx, store))
+}
+
+/// The stored trip a newly grouped one belongs to, if any.
+///
+/// Overlapping dates are the test: a booking for days a trip already
+/// covers is part of that trip, which is what makes a hotel booked
+/// weeks after the flight land in the right place. Merely adjacent
+/// trips are left alone - deciding that two neighbouring trips are
+/// really one is the user's call, not the automation's.
+fn absorbing_trip(store: &Store, trip: &Trip) -> Option<String> {
+    let (start, end) = (trip.start_date(), trip.end_date());
+    store
+        .trips()
+        .iter()
+        .find(|stored| stored.start <= end && start <= stored.end)
+        .map(|stored| stored.id.clone())
+}
+
+/// The reservation files a trip's segments came from, deduplicated:
+/// several segments can share one file.
+fn sources_of(trip: &Trip) -> Vec<String> {
+    let mut out: Vec<String> = trip.segments.iter().map(|s| s.source.clone()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Reservations that group into nothing on their own, but fall inside
+/// a stored trip's dates.
+///
+/// A hotel booked weeks after the flight arrives alone, and a lone
+/// stay isn't travel, so the grouper discards it. That is right when
+/// there is no trip to attach it to and wrong when there is - the
+/// booking would simply vanish. Collected separately so [`persist`]
+/// can fold them into the trip whose days they fall in.
+fn strays<'a>(
+    scan: &'a Scan,
+    store: &Store,
+    claimed: &BTreeSet<&str>,
+) -> Vec<(&'a Segment, String)> {
+    let mut out = Vec::new();
+    for segment in scan.segments() {
+        if claimed.contains(segment.source.as_str()) {
+            continue;
+        }
+        let (start, end) = (
+            segment.start.date(),
+            segment.end.unwrap_or(segment.start).date(),
+        );
+        if let Some(stored) = store
+            .trips()
+            .iter()
+            .find(|t| t.start <= end && start <= t.end)
+        {
+            out.push((segment, stored.id.clone()));
+        }
+    }
+    out
 }
 
 /// Infer trips from the reservations no stored trip has claimed.
@@ -1401,6 +1532,118 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"2026-05-lis"), "stored id kept: {ids:?}");
         assert!(ids.contains(&"2026-05-lis-2"), "inferred suffixed: {ids:?}");
+    }
+
+    /// The point of storing on read: a booking that arrives later
+    /// joins the trip it belongs with, without anyone asking.
+    #[test]
+    fn a_new_reservation_joins_its_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+
+        let flight = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let scan = scan_of(vec![flight.clone()], Vec::new());
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 1);
+        let id = trips[0].id.clone();
+        assert_eq!(store.get(&id).unwrap().reservations.len(), 1);
+
+        // The hotel for the same trip arrives in a later mail.
+        let hotel = stay("H", "Hotel", "2026-05-14T15:00:00", "2026-05-16T11:00:00");
+        let scan = scan_of(vec![flight, hotel], Vec::new());
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+
+        assert_eq!(trips.len(), 1, "should still be one trip");
+        assert_eq!(trips[0].id, id, "and keep its id");
+        assert_eq!(store.get(&id).unwrap().reservations.len(), 2);
+    }
+
+    /// Automation only ever adds. A booking moved out of a trip by
+    /// hand must not be swept back in on the next run.
+    #[test]
+    fn automation_never_moves_an_existing_reservation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+
+        let a = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let b = travel(
+            "B",
+            "LIS",
+            "OPO",
+            "2026-05-15T07:00:00Z",
+            "2026-05-15T09:00:00Z",
+        );
+        let (a_source, b_source) = (a.source.clone(), b.source.clone());
+        let scan = scan_of(vec![a, b], Vec::new());
+
+        // Both group into one trip to begin with.
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 1);
+        let first = trips[0].id.clone();
+
+        // Split the second booking out by hand.
+        let mut moved = store.get(&first).cloned().unwrap();
+        moved.reservations.retain(|r| r != &b_source);
+        store.save(moved).unwrap();
+        store
+            .save(StoredTrip {
+                id: "side-trip".to_string(),
+                name: None,
+                destinations: Vec::new(),
+                start: NaiveDate::from_ymd_opt(2026, 5, 15).unwrap(),
+                end: NaiveDate::from_ymd_opt(2026, 5, 15).unwrap(),
+                reservations: vec![b_source.clone()],
+            })
+            .unwrap();
+
+        // Running again must leave that decision alone.
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 2, "the split must survive: {trips:?}");
+        assert_eq!(store.get(&first).unwrap().reservations, vec![a_source]);
+        assert_eq!(store.get("side-trip").unwrap().reservations, vec![b_source]);
+    }
+
+    /// Nothing new means nothing written, so an ordinary page load
+    /// doesn't churn the store.
+    #[test]
+    fn an_unchanged_store_is_not_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let scan = scan_of(
+            vec![travel(
+                "A",
+                "AMS",
+                "LIS",
+                "2026-05-14T07:00:00Z",
+                "2026-05-14T09:00:00Z",
+            )],
+            Vec::new(),
+        );
+        persist(&scan, &Grouper::default(), &mut store).unwrap();
+
+        let path = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        persist(&scan, &Grouper::default(), &mut store).unwrap();
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(before, after, "an unchanged trip should not be rewritten");
     }
 
     #[test]

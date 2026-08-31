@@ -336,7 +336,7 @@ async fn storing_a_trip_writes_it_to_disk() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
-    let (status, location) = post(tmp.path(), "/trip/2026-05-lisbon/store", "").await;
+    let (status, location) = post(tmp.path(), "/trip/2026-05-lisbon/update", "").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location.as_deref(), Some("/trip/2026-05-lisbon"));
 
@@ -353,7 +353,7 @@ async fn a_stored_name_shows_on_the_trip_list() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
-    post(tmp.path(), "/trip/2026-05-lisbon/store", "").await;
+    post(tmp.path(), "/trip/2026-05-lisbon/update", "").await;
     let (status, _) = post(
         tmp.path(),
         "/trip/2026-05-lisbon/update",
@@ -366,14 +366,14 @@ async fn a_stored_name_shows_on_the_trip_list() {
     assert!(body.contains("Holiday"), "{body}");
 }
 
-/// Deleting returns the bookings to automatic grouping rather than
-/// hiding them.
+/// Deleting discards the name and dates; the bookings regroup, so a
+/// trip like it reappears under its generated title.
 #[tokio::test]
-async fn deleting_a_trip_returns_it_to_inference() {
+async fn deleting_a_trip_discards_its_edits() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
-    post(tmp.path(), "/trip/2026-05-lisbon/store", "").await;
+    post(tmp.path(), "/trip/2026-05-lisbon/update", "").await;
     post(
         tmp.path(),
         "/trip/2026-05-lisbon/update",
@@ -422,7 +422,7 @@ async fn a_malformed_date_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
-    post(tmp.path(), "/trip/2026-05-lisbon/store", "").await;
+    post(tmp.path(), "/trip/2026-05-lisbon/update", "").await;
     let (status, _) = post(
         tmp.path(),
         "/trip/2026-05-lisbon/update",
@@ -441,7 +441,7 @@ async fn edit_routes_reject_get() {
 
     for uri in [
         "/trip/2026-05-lisbon/delete",
-        "/trip/2026-05-lisbon/store",
+        "/trip/2026-05-lisbon/update",
         "/merge",
         "/create",
     ] {
@@ -486,7 +486,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/trip/2026-05-lisbon/store")
+                .uri("/trip/2026-05-lisbon/update")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::empty())
                 .unwrap(),
@@ -503,7 +503,7 @@ async fn a_post_without_a_token_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
-    let (status, _) = post_raw(tmp.path(), "/trip/2026-05-lisbon/store", "").await;
+    let (status, _) = post_raw(tmp.path(), "/trip/2026-05-lisbon/update", "").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(!tmp.path().join("trips/2026-05-lisbon.yaml").exists());
 }
@@ -532,7 +532,7 @@ async fn a_token_from_another_instance_is_refused() {
     let stolen = token_from(&session(tmp.path()), "/").await;
     let (status, _) = post_raw(
         tmp.path(),
-        "/trip/2026-05-lisbon/store",
+        "/trip/2026-05-lisbon/update",
         &format!("csrf={stolen}"),
     )
     .await;
@@ -552,7 +552,7 @@ async fn a_cross_site_origin_is_refused() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/trip/2026-05-lisbon/store")
+                .uri("/trip/2026-05-lisbon/update")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .header(header::HOST, "rinze.eu")
                 .header(header::ORIGIN, "https://evil.example")
@@ -576,7 +576,7 @@ async fn a_same_site_origin_is_accepted() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/trip/2026-05-lisbon/store")
+                .uri("/trip/2026-05-lisbon/update")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .header(header::HOST, "rinze.eu")
                 .header("x-forwarded-proto", "https")
