@@ -87,7 +87,7 @@ pub fn scan(reservations_dir: Option<&Path>, tickets_dir: Option<&Path>) -> Resu
     let mut out = Scan::default();
     if let Some(dir) = reservations_dir {
         for path in json_files(dir, &mut out.failures)? {
-            match load_reservation(&path) {
+            match load_reservation(&path, dir) {
                 Ok(r) => out.reservations.push(r),
                 Err(e) => out.failures.push((path, format!("{e:#}"))),
             }
@@ -159,13 +159,25 @@ fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn load_reservation(path: &Path) -> Result<Reservation> {
+fn load_reservation(path: &Path, root: &Path) -> Result<Reservation> {
     let body = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let doc: serde_json::Value =
         serde_json::from_str(&body).with_context(|| format!("parsing {}", path.display()))?;
+
+    // The id a stored trip refers to: the path below the reservations
+    // directory, so it survives the directory being moved.
+    let source = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned();
+    let mut segments = parse(&doc);
+    for segment in &mut segments {
+        segment.source = source.clone();
+    }
     Ok(Reservation {
         path: path.to_path_buf(),
-        segments: parse(&doc),
+        segments,
     })
 }
 

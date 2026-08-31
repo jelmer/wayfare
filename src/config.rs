@@ -24,6 +24,20 @@ pub struct Config {
     /// without it, trips are inferred from timing alone.
     #[serde(default)]
     pub home: Home,
+    /// Where to keep the stored trips, one YAML file each. Defaults
+    /// to `$XDG_DATA_HOME/tripmate/trips`. This is the only directory
+    /// tripmate writes to; mailsift's stay read-only.
+    #[serde(default)]
+    pub trips_dir: Option<PathBuf>,
+}
+
+/// Default location for the trip store.
+pub fn default_trips_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|d| d.join("tripmate/trips"))
 }
 
 /// The places that count as home.

@@ -55,6 +55,51 @@ carry the same reference, so when a ticket's slug names exactly one of
 them - which the `<what-it-is>-<date>` naming convention gives you - it
 is shown only against that leg.
 
+## Storing and editing trips
+
+Inference gets it right most of the time and can't get it right
+always: only you know that a conference and the week tacked onto the
+end are one trip, or two. `tripmate create` freezes a trip's
+membership, after which it is a file you own:
+
+```yaml
+id: 2026-04-rotterdam
+name: RustWeek
+destinations:
+  - Netherlands
+start: 2026-04-24
+end: 2026-04-30
+reservations:
+  - 2026/eurostar-m2grpc-outbound.json
+  - 2026/eurostar-m2grpc-return.json
+```
+
+One file per trip, under `trips_dir` (default
+`$XDG_DATA_HOME/tripmate/trips`). They merge and diff cleanly, a
+corrupt file costs one trip rather than all of them, and editing one
+by hand is obvious. A reservation is named by its path below
+`reservations_dir`, including the year - mailsift's filenames are
+unique within a year but not across them.
+
+```sh
+tripmate create 2026-04-rotterdam --name RustWeek   # freeze an inferred trip
+tripmate create --id 2027-01-japan --start 2027-01-10 --end 2027-01-24
+tripmate merge 2026-04-rotterdam 2026-05-lisbon     # first absorbs the rest
+tripmate split 2026-04-rotterdam --reservation 2026/x.json --id 2026-05-side
+tripmate move 2026/x.json --to 2026-04-rotterdam
+tripmate delete 2026-04-rotterdam
+```
+
+Stored trips are taken as given: their reservations are removed from
+the pool before anything is inferred, so a decision you recorded is
+never re-litigated. Everything else still groups automatically, which
+is what keeps new mail landing in the right place without being told.
+Deleting a stored trip just returns its reservations to the grouper -
+the mail archive is never touched.
+
+Taking a reservation out of an *inferred* trip stores that trip first,
+since otherwise the grouper would put it straight back.
+
 ## Setup
 
 tripmate reads two of mailsift's output directories:
@@ -62,7 +107,11 @@ tripmate reads two of mailsift's output directories:
 ```toml
 reservations_dir = "/home/jelmer/Documents/reservations"
 tickets_dir      = "/home/jelmer/Documents/tickets"
+trips_dir        = "/home/jelmer/.local/share/tripmate/trips"
 ```
+
+`trips_dir` is the only directory tripmate writes to; mailsift's stay
+read-only.
 
 The keys match mailsift's own, so `~/.config/mailsift/config.toml`
 works as-is and there's one place to change a path. tripmate looks for

@@ -26,11 +26,12 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 
 use crate::config::Home;
 use crate::model::{Place, Segment, SegmentKind};
 use crate::store::{Scan, Ticket};
+use crate::trips::{Store, StoredTrip};
 
 /// Knobs for [`group`].
 #[derive(Debug, Clone, Copy)]
@@ -73,15 +74,27 @@ pub struct Trip {
     /// Home locations, so the trip can avoid naming itself after the
     /// place you left from or came back to.
     home: Home,
+    /// The stored record this trip came from, when it was read from
+    /// the store rather than inferred. Its name and destinations
+    /// override what would otherwise be guessed.
+    pub stored: Option<StoredTrip>,
 }
 
 impl Trip {
+    /// The instant the trip starts, for ordering.
+    ///
+    /// An inferred trip always has segments. A stored one may not -
+    /// its reservations can be deleted from the archive, or it can be
+    /// created empty and filled in later - so the dates recorded in
+    /// the file stand in. Every accessor here follows that rule, which
+    /// is what lets an empty stored trip still be listed and edited
+    /// rather than panicking.
     pub fn start(&self) -> DateTime<Utc> {
         self.segments
             .iter()
             .map(|s| s.start.instant())
             .min()
-            .expect("a trip is never built empty")
+            .unwrap_or_else(|| self.start_date().and_time(NaiveTime::MIN).and_utc())
     }
 
     pub fn end(&self) -> DateTime<Utc> {
@@ -89,7 +102,7 @@ impl Trip {
             .iter()
             .map(|s| s.end.unwrap_or(s.start).instant())
             .max()
-            .expect("a trip is never built empty")
+            .unwrap_or_else(|| self.end_date().and_time(NaiveTime::MIN).and_utc())
     }
 
     pub fn start_date(&self) -> NaiveDate {
@@ -97,7 +110,8 @@ impl Trip {
             .iter()
             .min_by_key(|s| s.start.instant())
             .map(|s| s.start.date())
-            .expect("a trip is never built empty")
+            .or_else(|| self.stored.as_ref().map(|t| t.start))
+            .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch date"))
     }
 
     pub fn end_date(&self) -> NaiveDate {
@@ -105,7 +119,8 @@ impl Trip {
             .iter()
             .map(|s| s.end.unwrap_or(s.start).date())
             .max()
-            .expect("a trip is never built empty")
+            .or_else(|| self.stored.as_ref().map(|t| t.end))
+            .unwrap_or_else(|| self.start_date())
     }
 
     /// Where the trip is to.
@@ -165,9 +180,29 @@ impl Trip {
         !self.home.is_empty() && self.home.matches(place)
     }
 
+    /// Whether this trip was read from the store rather than inferred.
+    pub fn is_stored(&self) -> bool {
+        self.stored.is_some()
+    }
+
+    /// Where the trip went, as recorded. Falls back to the inferred
+    /// destination when the store has nothing to say.
+    pub fn destinations(&self) -> Vec<&str> {
+        match self.stored.as_ref().filter(|t| !t.destinations.is_empty()) {
+            Some(t) => t.destinations.iter().map(String::as_str).collect(),
+            None => self.destination().into_iter().collect(),
+        }
+    }
+
     /// Human-readable name: where you went, or what you did if the
     /// trip has no identifiable destination.
     pub fn title(&self) -> String {
+        // A name you chose beats one inferred from the itinerary.
+        if let Some(name) = self.stored.as_ref().and_then(|t| t.name.as_deref())
+            && !name.trim().is_empty()
+        {
+            return name.to_string();
+        }
         match self.destination() {
             Some(d) => format!("Trip to {d}"),
             None => self
@@ -264,7 +299,65 @@ fn discriminate<'a>(slug: &str, candidates: &[&'a Segment]) -> Option<&'a Segmen
 /// one, and a trip is as likely to be named after the journey home as
 /// after where it went.
 pub fn group(scan: &Scan, ctx: &Grouper) -> Vec<Trip> {
-    let mut segments: Vec<Segment> = scan.segments().cloned().collect();
+    group_with(scan, ctx, &Store::default())
+}
+
+/// Group, honouring the stored trips.
+///
+/// A stored trip is taken as given: its reservations are removed from
+/// the pool before anything is inferred, so a decision you recorded is
+/// never re-litigated by the grouper. Whatever is left over groups
+/// automatically as before, which is what keeps new mail landing in
+/// the right place without being told.
+pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
+    let mut tickets = tickets_by_number(&scan.tickets);
+    let claimed = store.claimed();
+
+    // Stored trips first, so their reservations don't also get
+    // inferred into some other trip.
+    let mut trips: Vec<Trip> = Vec::new();
+    for stored in store.trips() {
+        let mut segments: Vec<Segment> = scan
+            .segments()
+            .filter(|s| stored.reservations.iter().any(|r| r == &s.source))
+            .cloned()
+            .collect();
+        // A stored trip whose reservations have all disappeared from
+        // the archive has nothing left to show. Keep it rather than
+        // dropping it silently - it is a record you made, and the
+        // dates and name in the file still say what it was.
+        segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
+        let trip_tickets = collect_tickets(&segments, &mut tickets);
+        trips.push(Trip {
+            id: stored.id.clone(),
+            segments,
+            tickets: trip_tickets,
+            home: ctx.home.clone(),
+            stored: Some(stored.clone()),
+        });
+    }
+
+    let mut inferred = infer(scan, ctx, &claimed, &mut tickets);
+    trips.append(&mut inferred);
+
+    // Newest first: the trip you care about is usually the next one.
+    trips.sort_by_key(|t| std::cmp::Reverse(t.start()));
+    assign_ids(&mut trips);
+    trips
+}
+
+/// Infer trips from the reservations no stored trip has claimed.
+fn infer(
+    scan: &Scan,
+    ctx: &Grouper,
+    claimed: &std::collections::BTreeSet<&str>,
+    tickets: &mut HashMap<String, Vec<Ticket>>,
+) -> Vec<Trip> {
+    let mut segments: Vec<Segment> = scan
+        .segments()
+        .filter(|s| !claimed.contains(s.source.as_str()))
+        .cloned()
+        .collect();
     // Sort by start, then by end: a multi-night stay beginning on the
     // same day as a flight should follow the flight that got you
     // there rather than interleave arbitrarily.
@@ -312,25 +405,20 @@ pub fn group(scan: &Scan, ctx: &Grouper) -> Vec<Trip> {
         });
     }
 
-    let mut tickets = tickets_by_number(&scan.tickets);
-    let mut trips: Vec<Trip> = groups
+    groups
         .into_iter()
         .filter(|g| opts.include_stationary || g.iter().any(|s| s.kind.is_travel()))
         .map(|segments| {
-            let tickets = collect_tickets(&segments, &mut tickets);
+            let trip_tickets = collect_tickets(&segments, tickets);
             Trip {
                 id: String::new(),
                 segments,
-                tickets,
+                tickets: trip_tickets,
                 home: home.clone(),
+                stored: None,
             }
         })
-        .collect();
-
-    // Newest first: the trip you care about is usually the next one.
-    trips.sort_by_key(|t| std::cmp::Reverse(t.start()));
-    assign_ids(&mut trips);
-    trips
+        .collect()
 }
 
 /// Whether this segment ends the trip by bringing you home.
@@ -406,7 +494,19 @@ fn assign_ids(trips: &mut [Trip]) {
     order.sort_by_key(|&i| trips[i].start());
 
     let mut seen: HashMap<String, usize> = HashMap::new();
+    // A stored trip's id is fixed - it names the file and is what any
+    // link or edit refers to - so reserve it before generating any,
+    // and an inferred trip that would collide takes a suffix instead.
+    for trip in trips.iter() {
+        if trip.is_stored() {
+            *seen.entry(trip.id.clone()).or_insert(0) += 1;
+        }
+    }
+
     for i in order {
+        if trips[i].is_stored() {
+            continue;
+        }
         let trip = &mut trips[i];
         let base = format!(
             "{}-{}",
@@ -474,6 +574,7 @@ mod tests {
     use crate::config::Home;
     use crate::model::{Place, Timestamp, parse_timestamp};
     use crate::store::Reservation;
+    use crate::trips::{Store, StoredTrip};
 
     fn ts(s: &str) -> Timestamp {
         parse_timestamp(s).expect("valid timestamp")
@@ -481,6 +582,7 @@ mod tests {
 
     fn travel(number: &str, from: &str, to: &str, start: &str, end: &str) -> Segment {
         Segment {
+            source: format!("2026/{number}-{start}.json"),
             kind: SegmentKind::Flight,
             reservation_number: Some(number.to_string()),
             provider: Some("KLM".to_string()),
@@ -506,6 +608,7 @@ mod tests {
 
     fn stay(number: &str, name: &str, start: &str, end: &str) -> Segment {
         Segment {
+            source: format!("2026/{number}-{start}.json"),
             kind: SegmentKind::Lodging,
             reservation_number: Some(number.to_string()),
             provider: Some(name.to_string()),
@@ -1132,6 +1235,172 @@ mod tests {
         let trips = group(&scan, &home_of(&["LDN"], &[]));
         assert_eq!(trips.len(), 2);
         assert_eq!(trips[0].title(), "Trip to BER");
+    }
+
+    fn stored_trip(id: &str, reservations: &[&str]) -> StoredTrip {
+        StoredTrip {
+            id: id.to_string(),
+            name: None,
+            destinations: Vec::new(),
+            start: NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
+            end: NaiveDate::from_ymd_opt(2026, 5, 17).unwrap(),
+            reservations: reservations.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn store_of(trips: Vec<StoredTrip>) -> (tempfile::TempDir, Store) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        for t in trips {
+            store.save(t).unwrap();
+        }
+        (tmp, store)
+    }
+
+    /// A stored trip overrides the grouper: two segments the timing
+    /// would split are held together because that decision was
+    /// recorded.
+    #[test]
+    fn a_stored_trip_overrides_the_grouping() {
+        let a = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let b = travel(
+            "B",
+            "AMS",
+            "BER",
+            "2026-06-20T08:00:00Z",
+            "2026-06-20T10:00:00Z",
+        );
+        let (sources, scan) = (
+            vec![a.source.clone(), b.source.clone()],
+            scan_of(vec![a, b], Vec::new()),
+        );
+        // Six weeks apart: inference makes these two trips.
+        assert_eq!(group(&scan, &Grouper::default()).len(), 2);
+
+        let (_tmp, store) = store_of(vec![stored_trip(
+            "my-trip",
+            &[sources[0].as_str(), sources[1].as_str()],
+        )]);
+        let trips = group_with(&scan, &Grouper::default(), &store);
+        assert_eq!(trips.len(), 1);
+        assert_eq!(trips[0].id, "my-trip");
+        assert_eq!(trips[0].segments.len(), 2);
+        assert!(trips[0].is_stored());
+    }
+
+    /// Reservations no stored trip claims still group automatically,
+    /// which is what keeps new mail landing in the right place.
+    #[test]
+    fn unclaimed_reservations_still_infer() {
+        let a = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let b = travel(
+            "B",
+            "AMS",
+            "BER",
+            "2026-06-20T08:00:00Z",
+            "2026-06-20T10:00:00Z",
+        );
+        let claimed = a.source.clone();
+        let scan = scan_of(vec![a, b], Vec::new());
+
+        let (_tmp, store) = store_of(vec![stored_trip("kept", &[claimed.as_str()])]);
+        let trips = group_with(&scan, &Grouper::default(), &store);
+        assert_eq!(trips.len(), 2);
+        assert_eq!(trips.iter().filter(|t| t.is_stored()).count(), 1);
+        assert_eq!(trips.iter().filter(|t| !t.is_stored()).count(), 1);
+    }
+
+    /// A claimed reservation must not also appear in an inferred
+    /// trip, or it would show up twice.
+    #[test]
+    fn a_claimed_reservation_is_not_also_inferred() {
+        let a = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let source = a.source.clone();
+        let scan = scan_of(vec![a], Vec::new());
+
+        let (_tmp, store) = store_of(vec![stored_trip("kept", &[source.as_str()])]);
+        let trips = group_with(&scan, &Grouper::default(), &store);
+        assert_eq!(trips.len(), 1);
+        assert_eq!(trips[0].segments.len(), 1);
+    }
+
+    #[test]
+    fn a_stored_name_beats_the_inferred_title() {
+        let a = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let source = a.source.clone();
+        let scan = scan_of(vec![a], Vec::new());
+
+        let mut stored = stored_trip("kept", &[source.as_str()]);
+        stored.name = Some("Conference".to_string());
+        stored.destinations = vec!["Portugal".to_string()];
+        let (_tmp, store) = store_of(vec![stored]);
+
+        let trips = group_with(&scan, &Grouper::default(), &store);
+        assert_eq!(trips[0].title(), "Conference");
+        assert_eq!(trips[0].destinations(), vec!["Portugal"]);
+    }
+
+    /// A stored trip whose reservations have vanished from the
+    /// archive is still listed, using the dates in its own file.
+    #[test]
+    fn an_empty_stored_trip_survives() {
+        let scan = scan_of(Vec::new(), Vec::new());
+        let (_tmp, store) = store_of(vec![stored_trip("orphan", &["2026/gone.json"])]);
+
+        let trips = group_with(&scan, &Grouper::default(), &store);
+        assert_eq!(trips.len(), 1);
+        assert_eq!(trips[0].segments.len(), 0);
+        assert_eq!(
+            trips[0].start_date(),
+            NaiveDate::from_ymd_opt(2026, 5, 14).unwrap()
+        );
+        assert_eq!(trips[0].nights(), 3);
+    }
+
+    /// An inferred trip must not take a stored trip's id.
+    #[test]
+    fn an_inferred_trip_yields_a_stored_id() {
+        let a = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let scan = scan_of(vec![a], Vec::new());
+        // Store a trip that claims nothing, but owns the id the
+        // inferred trip would otherwise generate.
+        let (_tmp, store) = store_of(vec![stored_trip("2026-05-lis", &[])]);
+
+        let trips = group_with(&scan, &Grouper::default(), &store);
+        let ids: Vec<&str> = trips.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"2026-05-lis"), "stored id kept: {ids:?}");
+        assert!(ids.contains(&"2026-05-lis-2"), "inferred suffixed: {ids:?}");
     }
 
     #[test]

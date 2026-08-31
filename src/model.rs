@@ -71,6 +71,11 @@ impl SegmentKind {
 /// reservation record.
 #[derive(Debug, Clone)]
 pub struct Segment {
+    /// Which reservation file this came from, relative to the
+    /// reservations directory (`2026/eurostar-m2grpc-outbound.json`).
+    /// This is the id a stored trip lists, and it carries the year
+    /// because mailsift's filenames repeat across years.
+    pub source: String,
     pub kind: SegmentKind,
     /// Booking reference, when the record carried one. Tickets are
     /// matched back to segments through this.
@@ -738,6 +743,8 @@ fn segment_from(r: Record) -> Option<Segment> {
     };
 
     Some(Segment {
+        // Filled in by the store, which is what knows the path.
+        source: String::new(),
         kind,
         reservation_number: first([
             &r.reservation_number,

@@ -1,0 +1,407 @@
+//! The stored trips: one YAML file per trip.
+//!
+//! Grouping ([`crate::trip`]) infers trips from timing and home
+//! locations, which gets it right most of the time and can't get it
+//! right always - only you know that a conference and the holiday
+//! tacked onto the end are one trip, or two. This module is where
+//! that judgement is recorded.
+//!
+//! Each trip is a file under the store directory, named for its id:
+//!
+//! ```yaml
+//! id: 2026-04-rotterdam
+//! name: RustWeek
+//! destinations:
+//!   - Netherlands
+//! start: 2026-04-24
+//! end: 2026-04-30
+//! reservations:
+//!   - 2026/eurostar-m2grpc-outbound.json
+//!   - 2026/eurostar-m2grpc-return.json
+//! ```
+//!
+//! One file per trip rather than one big index: they merge and diff
+//! cleanly, a corrupt file costs you one trip rather than all of
+//! them, and editing one by hand is obvious.
+//!
+//! A reservation is named by its path relative to the reservations
+//! directory, including the year (`2026/...json`). The year matters:
+//! mailsift's filenames are unique within a year but not across them,
+//! and this archive already has one collision.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+/// One stored trip.
+///
+/// Everything except `id` and `reservations` is denormalised from the
+/// reservations it holds. That's deliberate: the file should be
+/// readable and correctable on its own, without tripmate to interpret
+/// it, and a name you chose must survive a rescan that would infer a
+/// different one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredTrip {
+    pub id: String,
+    /// What to call it. Falls back to the inferred title when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Where the trip went. Usually one entry - a country, unless
+    /// that's the home country, in which case somewhere more useful.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<String>,
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+    /// Reservation paths relative to the reservations directory.
+    /// Sorted, so a rewrite produces a stable diff.
+    #[serde(default)]
+    pub reservations: Vec<String>,
+}
+
+impl StoredTrip {
+    /// Filename this trip is stored under.
+    fn file_name(&self) -> String {
+        format!("{}.yaml", self.id)
+    }
+}
+
+/// Every trip on disk, keyed by id.
+#[derive(Debug, Default)]
+pub struct Store {
+    dir: PathBuf,
+    trips: Vec<StoredTrip>,
+    /// Files that couldn't be read or parsed, as `(path, reason)`.
+    /// Reported rather than swallowed: a trip silently vanishing
+    /// because of a typo would be worse than a loud complaint.
+    pub failures: Vec<(PathBuf, String)>,
+}
+
+impl Store {
+    /// Read every trip under `dir`. A missing directory is an empty
+    /// store: nothing has been saved yet.
+    pub fn load(dir: &Path) -> Result<Self> {
+        let mut store = Store {
+            dir: dir.to_path_buf(),
+            ..Default::default()
+        };
+
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+        };
+
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|e| e == "yaml" || e == "yml") {
+                paths.push(path);
+            }
+        }
+        // Sorted so a listing is reproducible.
+        paths.sort();
+
+        for path in paths {
+            match load_one(&path) {
+                Ok(trip) => store.trips.push(trip),
+                Err(e) => store.failures.push((path, format!("{e:#}"))),
+            }
+        }
+        Ok(store)
+    }
+
+    pub fn trips(&self) -> &[StoredTrip] {
+        &self.trips
+    }
+
+    pub fn get(&self, id: &str) -> Option<&StoredTrip> {
+        self.trips.iter().find(|t| t.id == id)
+    }
+
+    /// Which stored trip claims this reservation, if any.
+    pub fn trip_for(&self, reservation: &str) -> Option<&StoredTrip> {
+        self.trips
+            .iter()
+            .find(|t| t.reservations.iter().any(|r| r == reservation))
+    }
+
+    /// Every reservation claimed by some stored trip.
+    pub fn claimed(&self) -> BTreeSet<&str> {
+        self.trips
+            .iter()
+            .flat_map(|t| t.reservations.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// Write a trip, replacing any existing one with the same id.
+    pub fn save(&mut self, mut trip: StoredTrip) -> Result<()> {
+        if trip.id.trim().is_empty() {
+            bail!("a trip needs an id");
+        }
+        // Reject an id that would escape the store directory or
+        // collide with a dotfile; ids are generated, but a
+        // hand-edited file can carry anything.
+        if !trip
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            bail!(
+                "trip id {:?} must be ASCII alphanumeric, dashes or underscores",
+                trip.id
+            );
+        }
+        trip.reservations.sort();
+        trip.reservations.dedup();
+
+        let path = self.dir.join(trip.file_name());
+        let body = serde_norway::to_string(&trip)
+            .with_context(|| format!("serialising trip {}", trip.id))?;
+        write_atomic(&path, body.as_bytes())?;
+
+        match self.trips.iter_mut().find(|t| t.id == trip.id) {
+            Some(existing) => *existing = trip,
+            None => self.trips.push(trip),
+        }
+        Ok(())
+    }
+
+    /// Delete a trip. Its reservations go back to being grouped
+    /// automatically; nothing in the mailsift archive is touched.
+    pub fn delete(&mut self, id: &str) -> Result<()> {
+        let Some(index) = self.trips.iter().position(|t| t.id == id) else {
+            bail!("no such trip: {id}");
+        };
+        let path = self.dir.join(self.trips[index].file_name());
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            // Already gone on disk: drop it from memory rather than
+            // failing, so the store converges on what's actually there.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+        self.trips.remove(index);
+        Ok(())
+    }
+}
+
+fn load_one(path: &Path) -> Result<StoredTrip> {
+    let body = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let trip: StoredTrip =
+        serde_norway::from_str(&body).with_context(|| format!("parsing {}", path.display()))?;
+    if trip.id.trim().is_empty() {
+        bail!("{}: trip has no id", path.display());
+    }
+    Ok(trip)
+}
+
+/// Write via a temporary file and rename, so an interrupted write
+/// can't leave a half-written trip behind. Mirrors what mailsift does
+/// for its own artifacts.
+fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+
+    let tmp = parent.join(format!(
+        ".{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("trip")
+    ));
+    fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trip(id: &str, reservations: &[&str]) -> StoredTrip {
+        StoredTrip {
+            id: id.to_string(),
+            name: None,
+            destinations: Vec::new(),
+            start: NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
+            end: NaiveDate::from_ymd_opt(2026, 5, 17).unwrap(),
+            reservations: reservations.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_saved_trip_reads_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        assert_eq!(store.trips().len(), 0);
+
+        let mut t = trip("2026-05-lisbon", &["2026/klm-a.json"]);
+        t.name = Some("Holiday".to_string());
+        t.destinations = vec!["Portugal".to_string()];
+        store.save(t.clone()).unwrap();
+
+        let reloaded = Store::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.failures.len(), 0);
+        assert_eq!(reloaded.trips(), &[t]);
+    }
+
+    /// The file is meant to be read and corrected by hand, so its
+    /// shape is part of the contract.
+    #[test]
+    fn the_yaml_is_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let mut t = trip("2026-05-lisbon", &["2026/klm-a.json"]);
+        t.name = Some("Holiday".to_string());
+        t.destinations = vec!["Portugal".to_string()];
+        store.save(t).unwrap();
+
+        let body = fs::read_to_string(tmp.path().join("2026-05-lisbon.yaml")).unwrap();
+        assert_eq!(
+            body,
+            "id: 2026-05-lisbon\n\
+             name: Holiday\n\
+             destinations:\n\
+             - Portugal\n\
+             start: 2026-05-14\n\
+             end: 2026-05-17\n\
+             reservations:\n\
+             - 2026/klm-a.json\n"
+        );
+    }
+
+    #[test]
+    fn saving_the_same_id_replaces_rather_than_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.save(trip("t1", &["2026/a.json"])).unwrap();
+        store.save(trip("t1", &["2026/b.json"])).unwrap();
+
+        assert_eq!(store.trips().len(), 1);
+        assert_eq!(store.trips()[0].reservations, vec!["2026/b.json"]);
+        let reloaded = Store::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.trips().len(), 1);
+    }
+
+    #[test]
+    fn reservations_are_sorted_and_deduped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store
+            .save(trip("t1", &["2026/b.json", "2026/a.json", "2026/b.json"]))
+            .unwrap();
+        assert_eq!(
+            store.trips()[0].reservations,
+            vec!["2026/a.json", "2026/b.json"]
+        );
+    }
+
+    #[test]
+    fn deleting_removes_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.save(trip("t1", &["2026/a.json"])).unwrap();
+        assert!(tmp.path().join("t1.yaml").exists());
+
+        store.delete("t1").unwrap();
+        assert!(!tmp.path().join("t1.yaml").exists());
+        assert_eq!(store.trips().len(), 0);
+        assert!(store.delete("t1").is_err(), "deleting twice should fail");
+    }
+
+    #[test]
+    fn trip_for_finds_the_claimant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.save(trip("t1", &["2026/a.json"])).unwrap();
+        store.save(trip("t2", &["2026/b.json"])).unwrap();
+
+        assert_eq!(
+            store.trip_for("2026/a.json").map(|t| t.id.as_str()),
+            Some("t1")
+        );
+        assert_eq!(
+            store.trip_for("2026/b.json").map(|t| t.id.as_str()),
+            Some("t2")
+        );
+        assert_eq!(store.trip_for("2026/c.json"), None);
+        assert_eq!(
+            store.claimed().into_iter().collect::<Vec<_>>(),
+            vec!["2026/a.json", "2026/b.json"]
+        );
+    }
+
+    /// An id names a file, so it must not be able to escape the store
+    /// directory - these files are hand-editable.
+    #[test]
+    fn a_traversing_id_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        for bad in ["../escape", "a/b", "", "  "] {
+            assert!(
+                store.save(trip(bad, &[])).is_err(),
+                "should refuse id {bad:?}"
+            );
+        }
+    }
+
+    /// One unparseable file must not hide every other trip, but it
+    /// must be reported.
+    #[test]
+    fn a_broken_file_is_reported_not_swallowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("broken.yaml"), "id: [this is not a string").unwrap();
+        fs::write(
+            tmp.path().join("good.yaml"),
+            "id: good\nstart: 2026-05-14\nend: 2026-05-17\nreservations: []\n",
+        )
+        .unwrap();
+
+        let store = Store::load(tmp.path()).unwrap();
+        assert_eq!(store.trips().len(), 1);
+        assert_eq!(store.trips()[0].id, "good");
+        assert_eq!(store.failures.len(), 1);
+        assert!(store.failures[0].0.ends_with("broken.yaml"));
+    }
+
+    /// Deleting a trip must not disturb the others.
+    #[test]
+    fn deleting_leaves_other_trips_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.save(trip("t1", &["2026/a.json"])).unwrap();
+        store.save(trip("t2", &["2026/b.json"])).unwrap();
+
+        store.delete("t1").unwrap();
+        let reloaded = Store::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.trips().len(), 1);
+        assert_eq!(reloaded.trips()[0].id, "t2");
+    }
+
+    /// A half-written file would be worse than no write at all, so
+    /// the temporary file must not be left behind or picked up.
+    #[test]
+    fn writing_leaves_no_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.save(trip("t1", &["2026/a.json"])).unwrap();
+
+        let names: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["t1.yaml".to_string()]);
+    }
+
+    #[test]
+    fn a_missing_directory_is_an_empty_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::load(&tmp.path().join("nope")).unwrap();
+        assert_eq!(store.trips().len(), 0);
+        assert_eq!(store.failures.len(), 0);
+    }
+}
