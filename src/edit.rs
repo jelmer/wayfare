@@ -15,7 +15,7 @@ use chrono::{NaiveDate, Utc};
 
 use crate::model::Segment;
 use crate::trip::Trip;
-use crate::trips::{Store, StoredTrip};
+use crate::trips::{Field, Store, StoredTrip};
 
 /// Turn a trip - stored or inferred - into a stored record.
 pub fn to_stored(trip: &Trip) -> StoredTrip {
@@ -35,6 +35,7 @@ pub fn to_stored(trip: &Trip) -> StoredTrip {
         start: trip.start_date(),
         end: trip.end_date(),
         reservations: sources_of(trip),
+        pinned: Default::default(),
     }
 }
 
@@ -101,6 +102,7 @@ pub fn create(
                 .end
                 .context("an end date is required when creating an empty trip")?,
             reservations: Vec::new(),
+            pinned: Default::default(),
         },
     };
 
@@ -118,26 +120,40 @@ pub fn update(store: &mut Store, trips: &[Trip], id: &str, fields: &Fields<'_>) 
     store.save(stored)
 }
 
+/// Apply the fields a caller set, pinning each one it touches.
+///
+/// Pinning is what stops the automation re-deriving over a decision:
+/// once you name a trip or fix its dates, later bookings extend the
+/// trip without rewriting what you chose.
 fn apply(stored: &mut StoredTrip, fields: &Fields<'_>) {
     if let Some(id) = fields.id {
         stored.id = id.to_string();
     }
     if let Some(name) = fields.name {
-        // An empty name means "go back to the inferred title" rather
-        // than a trip literally called "".
-        stored.name = match name.trim().is_empty() {
-            true => None,
-            false => Some(name.trim().to_string()),
-        };
+        match name.trim().is_empty() {
+            // Clearing the name hands it back to the automation,
+            // which is the only way to unpin a field.
+            true => {
+                stored.name = None;
+                stored.pinned.remove(&Field::Name);
+            }
+            false => {
+                stored.name = Some(name.trim().to_string());
+                stored.pin(Field::Name);
+            }
+        }
     }
     if !fields.destinations.is_empty() {
         stored.destinations = fields.destinations.to_vec();
+        stored.pin(Field::Destinations);
     }
     if let Some(start) = fields.start {
         stored.start = start;
+        stored.pin(Field::Start);
     }
     if let Some(end) = fields.end {
         stored.end = end;
+        stored.pin(Field::End);
     }
 }
 
@@ -287,6 +303,7 @@ pub fn split(
         start: new_start,
         end: new_end,
         reservations: reservations.to_vec(),
+        pinned: Default::default(),
     };
 
     stored.reservations.retain(|r| !reservations.contains(r));

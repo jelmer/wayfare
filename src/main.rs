@@ -300,10 +300,9 @@ fn print_trip(trip: &Trip) {
         n => format!("{n} {}", plural(n as usize, "night", "nights")),
     };
     println!(
-        "\n  {}  {}  ({nights}){}",
+        "\n  {}  {}  ({nights})",
         date_range(trip.start_date(), trip.end_date()),
         trip.title(),
-        if trip.is_stored() { "  [stored]" } else { "" },
     );
     println!("  id: {}", trip.id);
     let destinations = trip.destinations();

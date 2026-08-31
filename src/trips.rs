@@ -44,7 +44,10 @@ use serde::{Deserialize, Serialize};
 /// readable and correctable on its own, without tripmate to interpret
 /// it, and a name you chose must survive a rescan that would infer a
 /// different one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+// `default` so a hand-written file can omit a field; `load_one`
+// still rejects one without an id.
+#[serde(default)]
 pub struct StoredTrip {
     pub id: String,
     /// What to call it. Falls back to the inferred title when unset.
@@ -60,12 +63,44 @@ pub struct StoredTrip {
     /// Sorted, so a rewrite produces a stable diff.
     #[serde(default)]
     pub reservations: Vec<String>,
+    /// Fields set by hand, which the automation must not overwrite.
+    ///
+    /// Everything else is re-derived when a trip's bookings change:
+    /// adding a flight home should extend the end date and may change
+    /// where the trip was to. A name or date you chose is a decision,
+    /// though, and re-deriving over it would quietly undo your work -
+    /// so those are listed here and left alone.
+    ///
+    /// Written last and omitted when empty, so an untouched trip's
+    /// file stays as plain as it was.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pinned: BTreeSet<Field>,
+}
+
+/// A field of a trip that can be pinned by editing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Field {
+    Name,
+    Destinations,
+    Start,
+    End,
 }
 
 impl StoredTrip {
     /// Filename this trip is stored under.
     fn file_name(&self) -> String {
         format!("{}.yaml", self.id)
+    }
+
+    /// Whether a field was set by hand and must be preserved.
+    pub fn is_pinned(&self, field: Field) -> bool {
+        self.pinned.contains(&field)
+    }
+
+    /// Mark a field as set by hand.
+    pub fn pin(&mut self, field: Field) {
+        self.pinned.insert(field);
     }
 }
 
@@ -230,6 +265,7 @@ mod tests {
             start: NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
             end: NaiveDate::from_ymd_opt(2026, 5, 17).unwrap(),
             reservations: reservations.iter().map(|s| s.to_string()).collect(),
+            pinned: Default::default(),
         }
     }
 

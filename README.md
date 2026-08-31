@@ -93,9 +93,23 @@ tripmate delete 2026-04-rotterdam
 ```
 
 The automation only ever **adds**. A booking that arrives later joins
-the trip whose dates it falls inside - the hotel confirmed weeks after
-the flight - but a reservation already filed is never moved between
-trips by tripmate. Only you move those, and that decision then stands.
+the trip it falls within - the hotel confirmed weeks after the flight -
+but a reservation already filed is never moved between trips by
+tripmate. Only you move those, and that decision then stands.
+
+When bookings join a trip, its name, dates and destinations are
+re-derived: a flight home extends the trip, a hotel names it better.
+Anything you set by hand is left alone, and the file records which
+fields those are:
+
+```yaml
+name: RustWeek
+pinned:
+  - name
+  - destinations
+```
+
+Clearing a field in the UI hands it back to the automation.
 
 Deleting a trip discards the name and dates you set; its bookings
 regroup, so a trip like it reappears. The mail archive is never

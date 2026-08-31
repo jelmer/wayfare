@@ -32,7 +32,7 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use crate::config::Home;
 use crate::model::{Place, Segment, SegmentKind};
 use crate::store::{Scan, Ticket};
-use crate::trips::{Store, StoredTrip};
+use crate::trips::{Field, Store, StoredTrip};
 
 /// Knobs for [`group`].
 #[derive(Debug, Clone, Copy)]
@@ -366,7 +366,7 @@ pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip
     // after the flight it belongs with.
     let claimed: BTreeSet<&str> = store.claimed();
     let mut additions: HashMap<String, Vec<String>> = HashMap::new();
-    for (segment, id) in strays(scan, store, &claimed) {
+    for (segment, id) in strays(scan, store, ctx, &claimed) {
         additions
             .entry(id)
             .or_default()
@@ -376,6 +376,38 @@ pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip
         let mut stored = store.get(&id).cloned().expect("id came from the store");
         stored.reservations.extend(sources);
         store.save(stored)?;
+    }
+
+    // Adding bookings can change what a trip is: a flight home
+    // extends it, a hotel names it better. Re-derive from the trip as
+    // it now stands, leaving alone whatever was set by hand.
+    let regrouped = group_with(scan, ctx, store);
+    for trip in &regrouped {
+        let Some(stored) = &trip.stored else { continue };
+        let mut updated = stored.clone();
+        let mut changed = false;
+
+        if !updated.is_pinned(Field::Start) && updated.start != trip.start_date() {
+            updated.start = trip.start_date();
+            changed = true;
+        }
+        if !updated.is_pinned(Field::End) && updated.end != trip.end_date() {
+            updated.end = trip.end_date();
+            changed = true;
+        }
+        if !updated.is_pinned(Field::Destinations) {
+            let derived: Vec<String> = trip
+                .destination()
+                .map(|d| vec![d.to_string()])
+                .unwrap_or_default();
+            if derived != updated.destinations {
+                updated.destinations = derived;
+                changed = true;
+            }
+        }
+        if changed {
+            store.save(updated)?;
+        }
     }
 
     let trips = group_with(scan, ctx, store);
@@ -410,6 +442,7 @@ pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip
                 start: trip.start_date(),
                 end: trip.end_date(),
                 reservations: sources,
+                pinned: Default::default(),
             })?,
         }
     }
@@ -455,8 +488,13 @@ fn sources_of(trip: &Trip) -> Vec<String> {
 fn strays<'a>(
     scan: &'a Scan,
     store: &Store,
+    ctx: &Grouper,
     claimed: &BTreeSet<&str>,
 ) -> Vec<(&'a Segment, String)> {
+    // The same tolerance the grouper uses, so a booking joins a
+    // stored trip exactly when it would have grouped with it had both
+    // arrived together.
+    let slack = ctx.grouping.max_gap;
     let mut out = Vec::new();
     for segment in scan.segments() {
         if claimed.contains(segment.source.as_str()) {
@@ -469,7 +507,7 @@ fn strays<'a>(
         if let Some(stored) = store
             .trips()
             .iter()
-            .find(|t| t.start <= end && start <= t.end)
+            .find(|t| t.start - slack <= end && start <= t.end + slack)
         {
             out.push((segment, stored.id.clone()));
         }
@@ -705,7 +743,7 @@ mod tests {
     use crate::config::Home;
     use crate::model::{Place, Timestamp, parse_timestamp};
     use crate::store::Reservation;
-    use crate::trips::{Store, StoredTrip};
+    use crate::trips::{Field, Store, StoredTrip};
 
     fn ts(s: &str) -> Timestamp {
         parse_timestamp(s).expect("valid timestamp")
@@ -1376,6 +1414,7 @@ mod tests {
             start: NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
             end: NaiveDate::from_ymd_opt(2026, 5, 17).unwrap(),
             reservations: reservations.iter().map(|s| s.to_string()).collect(),
+            pinned: Default::default(),
         }
     }
 
@@ -1422,13 +1461,12 @@ mod tests {
         assert_eq!(trips.len(), 1);
         assert_eq!(trips[0].id, "my-trip");
         assert_eq!(trips[0].segments.len(), 2);
-        assert!(trips[0].is_stored());
     }
 
-    /// Reservations no stored trip claims still group automatically,
-    /// which is what keeps new mail landing in the right place.
+    /// Reservations no trip has claimed yet still group, which is
+    /// what lets a new booking be shown before it has been filed.
     #[test]
-    fn unclaimed_reservations_still_infer() {
+    fn unclaimed_reservations_still_group() {
         let a = travel(
             "A",
             "AMS",
@@ -1449,8 +1487,10 @@ mod tests {
         let (_tmp, store) = store_of(vec![stored_trip("kept", &[claimed.as_str()])]);
         let trips = group_with(&scan, &Grouper::default(), &store);
         assert_eq!(trips.len(), 2);
-        assert_eq!(trips.iter().filter(|t| t.is_stored()).count(), 1);
-        assert_eq!(trips.iter().filter(|t| !t.is_stored()).count(), 1);
+        // The claimed one keeps the id it was filed under; the other
+        // gets a generated one.
+        assert!(trips.iter().any(|t| t.id == "kept"));
+        assert!(trips.iter().any(|t| t.id != "kept"));
     }
 
     /// A claimed reservation must not also appear in an inferred
@@ -1605,6 +1645,7 @@ mod tests {
                 start: NaiveDate::from_ymd_opt(2026, 5, 15).unwrap(),
                 end: NaiveDate::from_ymd_opt(2026, 5, 15).unwrap(),
                 reservations: vec![b_source.clone()],
+                pinned: Default::default(),
             })
             .unwrap();
 
@@ -1644,6 +1685,139 @@ mod tests {
         persist(&scan, &Grouper::default(), &mut store).unwrap();
         let after = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(before, after, "an unchanged trip should not be rewritten");
+    }
+
+    /// Adding a booking changes what the trip is, so its dates and
+    /// destination follow along.
+    #[test]
+    fn adding_a_booking_re_derives_the_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+
+        let out = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let scan = scan_of(vec![out.clone()], Vec::new());
+        let id = persist(&scan, &Grouper::default(), &mut store).unwrap()[0]
+            .id
+            .clone();
+        assert_eq!(
+            store.get(&id).unwrap().end,
+            NaiveDate::from_ymd_opt(2026, 5, 14).unwrap()
+        );
+
+        // The flight home arrives later and extends the trip.
+        let back = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-05-17T18:00:00Z",
+            "2026-05-17T20:00:00Z",
+        );
+        let scan = scan_of(vec![out, back], Vec::new());
+        persist(&scan, &Grouper::default(), &mut store).unwrap();
+
+        assert_eq!(
+            store.get(&id).unwrap().end,
+            NaiveDate::from_ymd_opt(2026, 5, 17).unwrap(),
+            "the end date should follow the new booking"
+        );
+    }
+
+    /// A name or date you set is a decision; re-deriving over it
+    /// would quietly undo your work.
+    #[test]
+    fn a_field_set_by_hand_is_not_re_derived() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+
+        let out = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let scan = scan_of(vec![out.clone()], Vec::new());
+        let id = persist(&scan, &Grouper::default(), &mut store).unwrap()[0]
+            .id
+            .clone();
+
+        // Name it and fix its end date by hand.
+        let mut edited = store.get(&id).cloned().unwrap();
+        edited.name = Some("Conference".to_string());
+        edited.pin(Field::Name);
+        edited.end = NaiveDate::from_ymd_opt(2026, 5, 20).unwrap();
+        edited.pin(Field::End);
+        edited.destinations = vec!["Portugal".to_string()];
+        edited.pin(Field::Destinations);
+        store.save(edited).unwrap();
+
+        // A later booking must not overwrite any of it.
+        let back = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-05-17T18:00:00Z",
+            "2026-05-17T20:00:00Z",
+        );
+        let scan = scan_of(vec![out, back], Vec::new());
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+
+        let stored = store.get(&id).unwrap();
+        assert_eq!(stored.name.as_deref(), Some("Conference"));
+        assert_eq!(stored.end, NaiveDate::from_ymd_opt(2026, 5, 20).unwrap());
+        assert_eq!(stored.destinations, vec!["Portugal".to_string()]);
+        assert_eq!(trips[0].title(), "Conference");
+        // The booking still joined, even though the fields held.
+        assert_eq!(stored.reservations.len(), 2);
+    }
+
+    /// Pinning is per field: naming a trip shouldn't freeze its dates
+    /// too.
+    #[test]
+    fn pinning_one_field_leaves_the_others_derived() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+
+        let out = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let scan = scan_of(vec![out.clone()], Vec::new());
+        let id = persist(&scan, &Grouper::default(), &mut store).unwrap()[0]
+            .id
+            .clone();
+
+        let mut edited = store.get(&id).cloned().unwrap();
+        edited.name = Some("Conference".to_string());
+        edited.pin(Field::Name);
+        store.save(edited).unwrap();
+
+        let back = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-05-17T18:00:00Z",
+            "2026-05-17T20:00:00Z",
+        );
+        let scan = scan_of(vec![out, back], Vec::new());
+        persist(&scan, &Grouper::default(), &mut store).unwrap();
+
+        let stored = store.get(&id).unwrap();
+        assert_eq!(stored.name.as_deref(), Some("Conference"), "name held");
+        assert_eq!(
+            stored.end,
+            NaiveDate::from_ymd_opt(2026, 5, 17).unwrap(),
+            "but the end date still followed"
+        );
     }
 
     #[test]
