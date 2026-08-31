@@ -74,8 +74,11 @@ reservations:
   - 2026/eurostar-m2grpc-return.json
 ```
 
-One file per trip, under `trips_dir` (default
-`$XDG_DATA_HOME/tripmate/trips`). They merge and diff cleanly, a
+One file per trip, under `$XDG_DATA_HOME/tripmate/trips` (typically
+`~/.local/share/tripmate/trips`). That isn't configurable: the XDG
+spec exists so state lands somewhere predictable, and it is the only
+directory tripmate writes to - mailsift's stay read-only. They merge
+and diff cleanly, a
 corrupt file costs one trip rather than all of them, and editing one
 by hand is obvious. A reservation is named by its path below
 `reservations_dir`, including the year - mailsift's filenames are
@@ -118,11 +121,7 @@ tripmate reads two of mailsift's output directories:
 ```toml
 reservations_dir = "/home/jelmer/Documents/reservations"
 tickets_dir      = "/home/jelmer/Documents/tickets"
-trips_dir        = "/home/jelmer/.local/share/tripmate/trips"
 ```
-
-`trips_dir` is the only directory tripmate writes to; mailsift's stay
-read-only.
 
 The keys match mailsift's own, so `~/.config/mailsift/config.toml`
 works as-is and there's one place to change a path. tripmate looks for

@@ -86,8 +86,9 @@ pub const DEFAULT_SOCKET_MODE: u32 = 0o666;
 pub struct AppState {
     pub reservations_dir: Option<PathBuf>,
     pub tickets_dir: Option<PathBuf>,
-    /// Where stored trips live. Editing is offered only when this is
-    /// set: without somewhere to write, the buttons would be a lie.
+    /// Where stored trips live, from [`crate::config::trips_dir`].
+    /// Editing is offered only when this is set: without somewhere to
+    /// write, the buttons would be a lie.
     pub trips_dir: Option<PathBuf>,
     pub grouping: Grouper,
     /// URL prefix this app is mounted under, without a trailing
@@ -852,7 +853,7 @@ fn require_store(state: &AppState) -> Result<(), Error> {
         true => Ok(()),
         false => Err(Error(
             StatusCode::FORBIDDEN,
-            "editing needs a trips_dir; set one in the config".to_string(),
+            "nowhere to store trips: neither XDG_DATA_HOME nor HOME is set".to_string(),
         )),
     }
 }

@@ -24,20 +24,24 @@ pub struct Config {
     /// without it, trips are inferred from timing alone.
     #[serde(default)]
     pub home: Home,
-    /// Where to keep the stored trips, one YAML file each. Defaults
-    /// to `$XDG_DATA_HOME/tripmate/trips`. This is the only directory
-    /// tripmate writes to; mailsift's stay read-only.
-    #[serde(default)]
-    pub trips_dir: Option<PathBuf>,
 }
 
-/// Default location for the trip store.
-pub fn default_trips_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .map(|d| d.join("tripmate/trips"))
+/// Where the stored trips live: one YAML file each, under
+/// `$XDG_DATA_HOME/tripmate/trips` (typically
+/// `~/.local/share/tripmate/trips`).
+///
+/// Not configurable. The XDG spec exists so that state lands
+/// somewhere predictable, and a setting would only invite it to end
+/// up somewhere else. This is the one directory tripmate writes to;
+/// mailsift's stay read-only.
+///
+/// `None` only when no home directory can be determined at all - the
+/// `xdg` crate falls back to the OS user database when `HOME` is
+/// unset, so this is rare.
+pub fn trips_dir() -> Option<PathBuf> {
+    xdg::BaseDirectories::with_prefix("tripmate")
+        .get_data_home()
+        .map(|d| d.join("trips"))
 }
 
 /// The places that count as home.
@@ -135,15 +139,11 @@ impl Config {
     }
 }
 
-fn config_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-}
-
+/// Config files to try, in order: tripmate's own, then mailsift's.
+/// Falling back to mailsift's means an existing setup needs no new
+/// file, since the artifact-directory keys are the same.
 fn default_paths() -> Vec<PathBuf> {
-    let Some(home) = config_home() else {
+    let Some(home) = xdg::BaseDirectories::new().get_config_home() else {
         return Vec::new();
     };
     vec![

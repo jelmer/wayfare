@@ -190,7 +190,7 @@ fn main() -> Result<()> {
             start,
             end,
         ),
-        Command::Delete { trip } => delete(&config, &trip),
+        Command::Delete { trip } => delete(&trip),
         Command::Move { reservations, to } => {
             move_reservations(&config, &grouping, &reservations, &to)
         }
@@ -214,10 +214,7 @@ fn main() -> Result<()> {
             socket_mode,
         } => {
             let state = AppState {
-                trips_dir: config
-                    .trips_dir
-                    .clone()
-                    .or_else(tripmate::config::default_trips_dir),
+                trips_dir: tripmate::config::trips_dir(),
                 reservations_dir: config.reservations_dir,
                 tickets_dir: config.tickets_dir,
                 grouping,
@@ -400,23 +397,20 @@ fn parse_octal(s: &str) -> Result<u32, String> {
 }
 
 /// Open the trip store the config points at.
-fn open_store(config: &Config) -> Result<(PathBuf, Store)> {
-    let dir = config
-        .trips_dir
-        .clone()
-        .or_else(tripmate::config::default_trips_dir)
-        .context("no trips_dir configured and no HOME to derive one from")?;
+fn open_store() -> Result<Store> {
+    let dir = tripmate::config::trips_dir()
+        .context("neither XDG_DATA_HOME nor HOME is set, so there is nowhere to store trips")?;
     let store = Store::load(&dir)?;
     for (path, reason) in &store.failures {
         eprintln!("skipped {}: {reason}", path.display());
     }
-    Ok((dir, store))
+    Ok(store)
 }
 
 /// Load the current view of trips: stored ones plus whatever the
 /// grouper infers from what's left.
 fn current(config: &Config, grouping: &Grouper) -> Result<(Store, Vec<Trip>)> {
-    let (_dir, store) = open_store(config)?;
+    let store = open_store()?;
     let scan = store::scan(
         config.reservations_dir.as_deref(),
         config.tickets_dir.as_deref(),
@@ -452,8 +446,8 @@ fn create(
     Ok(())
 }
 
-fn delete(config: &Config, id: &str) -> Result<()> {
-    let (_dir, mut store) = open_store(config)?;
+fn delete(id: &str) -> Result<()> {
+    let mut store = open_store()?;
     edit::delete(&mut store, id)?;
     println!("deleted {id}");
     Ok(())
