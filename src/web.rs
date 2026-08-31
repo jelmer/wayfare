@@ -27,13 +27,14 @@ use anyhow::{Context, Result};
 use axum::Form;
 use axum::Router;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use tracing::warn;
 
+use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
 use crate::model::{Segment, SegmentKind};
 use crate::store::{self, Ticket};
@@ -94,6 +95,9 @@ pub struct AppState {
     /// the prefix before forwarding, so every generated link has to
     /// re-add it or the browser navigates out of the mount point.
     pub base_path: String,
+    /// Secret the edit forms' CSRF tokens are derived from. Generated
+    /// per process, so tokens don't outlive a restart.
+    pub csrf: Secret,
 }
 
 impl AppState {
@@ -146,6 +150,14 @@ impl AppState {
     /// buttons that can only fail.
     fn editable(&self) -> bool {
         self.trips_dir.is_some()
+    }
+
+    /// The hidden CSRF field every edit form carries.
+    fn csrf_field(&self) -> String {
+        format!(
+            "<input type=hidden name=csrf value=\"{}\">",
+            esc(&self.csrf.token())
+        )
     }
 }
 
@@ -290,7 +302,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error
         let _ = write!(
             body,
             "<h2>New trip</h2><div class=edit>\
-             <form method=post action=\"{action}\" class=fields>\
+             <form method=post action=\"{action}\" class=fields>{csrf}\
              <p class=note>An empty trip to fill in later. Bookings are moved into \
              it from their own pages.</p>\
              <label>Id<input name=id required placeholder=\"2027-01-japan\"></label>\
@@ -300,6 +312,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error
              <label>End<input name=end type=date required></label>\
              <button type=submit>Create</button></form></div>",
             action = esc(&state.url("/create")),
+            csrf = state.csrf_field(),
         );
     }
     Ok(Html(page("Trips", &body)))
@@ -419,16 +432,17 @@ fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
         // can be kept, so say that rather than silently doing it.
         let _ = write!(
             out,
-            "<form method=post action=\"{action}\"><p class=note>This trip is grouped \
+            "<form method=post action=\"{action}\">{csrf}<p class=note>This trip is grouped \
              automatically. Storing it keeps your changes and stops it being regrouped.</p>\
              <button type=submit>Store this trip</button></form>",
             action = esc(&state.url(&format!("/trip/{}/store", trip.id))),
+            csrf = state.csrf_field(),
         );
     }
 
     let _ = write!(
         out,
-        "<form method=post action=\"{action}\" class=fields>\
+        "<form method=post action=\"{action}\" class=fields>{csrf}\
          <label>Name<input name=name value=\"{name}\" placeholder=\"{placeholder}\"></label>\
          <label>Destinations<input name=destinations value=\"{destinations}\" \
          placeholder=\"comma separated\"></label>\
@@ -436,6 +450,7 @@ fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
          <label>End<input name=end type=date value=\"{end}\"></label>\
          <button type=submit>Save</button></form>",
         action = esc(&state.url(&format!("/trip/{}/update", trip.id))),
+        csrf = state.csrf_field(),
         name = esc(trip
             .stored
             .as_ref()
@@ -453,11 +468,12 @@ fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
     if !others.is_empty() {
         let _ = write!(
             out,
-            "<form method=post action=\"{action}\" class=fields>\
+            "<form method=post action=\"{action}\" class=fields>{csrf}\
              <input type=hidden name=into value=\"{into}\">\
              <label>Merge in<select name=from>{options}</select></label>\
              <button type=submit>Merge</button></form>",
             action = esc(&state.url("/merge")),
+            csrf = state.csrf_field(),
             into = esc(&trip.id),
             options = trip_options(&others),
         );
@@ -466,11 +482,12 @@ fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
     if trip.is_stored() {
         let _ = write!(
             out,
-            "<form method=post action=\"{action}\" class=danger>\
+            "<form method=post action=\"{action}\" class=danger>{csrf}\
              <p class=note>Forgetting a trip returns its bookings to automatic \
              grouping. Nothing in the mail archive is touched.</p>\
              <button type=submit>Forget this trip</button></form>",
             action = esc(&state.url(&format!("/trip/{}/delete", trip.id))),
+            csrf = state.csrf_field(),
         );
     }
 
@@ -562,11 +579,12 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
         if !others.is_empty() {
             let _ = write!(
                 out,
-                "<form method=post action=\"{action}\" class=inline>\
+                "<form method=post action=\"{action}\" class=inline>{csrf}\
                  <input type=hidden name=reservation value=\"{reservation}\">\
                  <select name=to><option value=\"\">Move to...</option>{options}</select>\
                  <button type=submit>Move</button></form>",
                 action = esc(&state.url("/move")),
+                csrf = state.csrf_field(),
                 reservation = esc(&segment.source),
                 options = trip_options(&others),
             );
@@ -576,11 +594,12 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
         if trip.segments.len() > 1 {
             let _ = write!(
                 out,
-                "<form method=post action=\"{action}\" class=inline>\
+                "<form method=post action=\"{action}\" class=inline>{csrf}\
                  <input type=hidden name=reservation value=\"{reservation}\">\
                  <input name=id required placeholder=\"new trip id\">\
                  <button type=submit>Split out</button></form>",
                 action = esc(&state.url(&format!("/trip/{}/split", trip.id))),
+                csrf = state.csrf_field(),
                 reservation = esc(&segment.source),
             );
         }
@@ -849,8 +868,43 @@ where
     Ok(())
 }
 
+/// The CSRF token every edit form carries. Flattened into each form
+/// struct so no handler can forget to accept it.
+#[derive(Deserialize)]
+struct Csrf {
+    #[serde(default)]
+    csrf: String,
+}
+
+/// Reject a request whose token or origin doesn't check out.
+///
+/// Called at the top of every handler that writes. The origin check
+/// runs first because it is the cheaper of the two and catches the
+/// ordinary cross-site form post outright.
+fn check_csrf(state: &AppState, headers: &HeaderMap, token: &str) -> Result<(), Error> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    // Behind a TLS-terminating proxy the connection here is plain
+    // HTTP, so the scheme the browser used comes from the proxy.
+    let scheme = header("x-forwarded-proto").unwrap_or("http");
+    if !csrf::origin_allowed(header("origin"), header("host"), scheme) {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "request came from another site".to_string(),
+        ));
+    }
+    if !state.csrf.verify(token) {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "this form has expired; reload the page and try again".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct TripForm {
+    #[serde(flatten)]
+    csrf: Csrf,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -886,8 +940,10 @@ fn date_of(raw: Option<&str>) -> Result<Option<NaiveDate>, Error> {
 async fn update_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
     Form(form): Form<TripForm>,
 ) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
     let destinations = destinations_of(form.destinations.as_deref());
     let start = date_of(form.start.as_deref())?;
     let end = date_of(form.end.as_deref())?;
@@ -912,7 +968,10 @@ async fn update_trip(
 async fn store_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Form(form): Form<Csrf>,
 ) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf)?;
     with_store(&state, |store, trips| {
         edit::create(store, trips, Some(&id), &Fields::default()).map(|_| ())
     })?;
@@ -922,21 +981,28 @@ async fn store_trip(
 async fn delete_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Form(form): Form<Csrf>,
 ) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf)?;
     with_store(&state, |store, _| edit::delete(store, &id))?;
     Ok(redirect(&state, "/"))
 }
 
 #[derive(Deserialize)]
 struct MoveForm {
+    #[serde(flatten)]
+    csrf: Csrf,
     reservation: String,
     to: String,
 }
 
 async fn move_reservation(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<MoveForm>,
 ) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
     // The select carries a blank placeholder option; submitting it
     // means no trip was chosen.
     if form.to.trim().is_empty() {
@@ -959,6 +1025,8 @@ async fn move_reservation(
 
 #[derive(Deserialize)]
 struct MergeForm {
+    #[serde(flatten)]
+    csrf: Csrf,
     into: String,
     from: String,
     #[serde(default)]
@@ -967,8 +1035,10 @@ struct MergeForm {
 
 async fn merge_trips(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<MergeForm>,
 ) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
     let into = form.into.clone();
     with_store(&state, |store, trips| {
         edit::merge(
@@ -984,6 +1054,8 @@ async fn merge_trips(
 
 #[derive(Deserialize)]
 struct SplitForm {
+    #[serde(flatten)]
+    csrf: Csrf,
     reservation: String,
     id: String,
     #[serde(default)]
@@ -993,8 +1065,10 @@ struct SplitForm {
 async fn split_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
     Form(form): Form<SplitForm>,
 ) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
     let new_id = form.id.trim().to_string();
     if new_id.is_empty() {
         return Err(Error(
@@ -1017,6 +1091,8 @@ async fn split_trip(
 
 #[derive(Deserialize)]
 struct CreateForm {
+    #[serde(flatten)]
+    csrf: Csrf,
     id: String,
     #[serde(default)]
     name: Option<String>,
@@ -1028,8 +1104,10 @@ struct CreateForm {
 
 async fn create_trip(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<CreateForm>,
 ) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
     let id = form.id.trim().to_string();
     if id.is_empty() {
         return Err(Error(

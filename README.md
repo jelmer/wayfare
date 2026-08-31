@@ -106,6 +106,11 @@ an empty trip on the front page. Edits are POST-only and redirect
 afterwards, so a reload can't repeat one. They appear only when
 `trips_dir` is set.
 
+Each form carries a CSRF token, and a cross-site `Origin` is refused
+even with a valid one. The token is derived from a secret generated at
+startup, so a form left open across a restart has to be reloaded -
+worth it to avoid needing a session store for a single-user tool.
+
 ## Setup
 
 tripmate reads two of mailsift's output directories:

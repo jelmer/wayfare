@@ -68,6 +68,14 @@ fn app(root: &Path) -> axum::Router {
     app_based(root, "")
 }
 
+/// One app whose CSRF secret stays put across several requests, which
+/// is what lets a test fetch a token and then use it. A fresh `app()`
+/// per call would generate a new secret each time and reject its own
+/// token.
+fn session(root: &Path) -> axum::Router {
+    app_based(root, "")
+}
+
 fn app_based(root: &Path, base_path: &str) -> axum::Router {
     router(AppState {
         trips_dir: Some(root.join("trips")),
@@ -75,6 +83,7 @@ fn app_based(root: &Path, base_path: &str) -> axum::Router {
         tickets_dir: Some(root.join("tickets")),
         grouping: Grouper::default(),
         base_path: base_path.to_string(),
+        csrf: Default::default(),
     })
 }
 
@@ -260,9 +269,48 @@ async fn links_are_bare_without_a_base_path() {
     assert!(body.contains(r#"href="/trip/2026-05-lisbon""#), "{body}");
 }
 
-/// POST a urlencoded form, returning the status and any Location.
+/// The CSRF token a rendered page carries, so a test can post the way
+/// a browser would.
+fn token_of(body: &str) -> String {
+    let marker = "name=csrf value=\"";
+    let start = body.find(marker).expect("a page with an edit form") + marker.len();
+    let end = body[start..].find('"').expect("terminated value") + start;
+    body[start..end].to_string()
+}
+
+/// A token from the app's own state, fetched the way a browser gets
+/// one: by loading a page that has a form on it.
+async fn token_from(app: &axum::Router, uri: &str) -> String {
+    let (_, body, _) = get_with(app.clone(), uri).await;
+    token_of(&String::from_utf8(body).unwrap())
+}
+
+/// POST a urlencoded form with a valid token, as a browser would:
+/// load a page, take its token, submit it back to the same app.
 async fn post(root: &Path, uri: &str, body: &str) -> (StatusCode, Option<String>) {
-    let response = app(root)
+    let app = session(root);
+    post_on(&app, uri, body).await
+}
+
+/// As `post`, but against an app the caller keeps, so several edits
+/// can share one CSRF secret.
+async fn post_on(app: &axum::Router, uri: &str, body: &str) -> (StatusCode, Option<String>) {
+    let token = token_from(app, "/").await;
+    let body = match body.is_empty() {
+        true => format!("csrf={token}"),
+        false => format!("{body}&csrf={token}"),
+    };
+    post_raw_on(app, uri, &body).await
+}
+
+/// POST exactly what is given, without adding a token.
+async fn post_raw(root: &Path, uri: &str, body: &str) -> (StatusCode, Option<String>) {
+    post_raw_on(&session(root), uri, body).await
+}
+
+async fn post_raw_on(app: &axum::Router, uri: &str, body: &str) -> (StatusCode, Option<String>) {
+    let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -419,6 +467,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         tickets_dir: Some(tmp.path().join("tickets")),
         grouping: Grouper::default(),
         base_path: String::new(),
+        csrf: Default::default(),
     });
     let (status, body, _) = get_with(read_only, "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
@@ -431,6 +480,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         tickets_dir: Some(tmp.path().join("tickets")),
         grouping: Grouper::default(),
         base_path: String::new(),
+        csrf: Default::default(),
     });
     let response = read_only
         .oneshot(
@@ -444,4 +494,112 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// The whole point: a POST without a token is refused, so a form on
+/// another site can't act on the user's session.
+#[tokio::test]
+async fn a_post_without_a_token_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, _) = post_raw(tmp.path(), "/trip/2026-05-lisbon/store", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!tmp.path().join("trips/2026-05-lisbon.yaml").exists());
+}
+
+#[tokio::test]
+async fn a_post_with_a_wrong_token_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, _) = post_raw(
+        tmp.path(),
+        "/trip/2026-05-lisbon/delete",
+        "csrf=0000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// A token is only good for the process that issued it, so one
+/// lifted from another instance doesn't work here.
+#[tokio::test]
+async fn a_token_from_another_instance_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let stolen = token_from(&session(tmp.path()), "/").await;
+    let (status, _) = post_raw(
+        tmp.path(),
+        "/trip/2026-05-lisbon/store",
+        &format!("csrf={stolen}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Browsers set Origin on a cross-site form post, so a request
+/// carrying someone else's origin is refused even with a good token.
+#[tokio::test]
+async fn a_cross_site_origin_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let app = session(tmp.path());
+    let token = token_from(&app, "/").await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/trip/2026-05-lisbon/store")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::HOST, "rinze.eu")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::from(format!("csrf={token}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// A same-site post carrying a matching Origin goes through.
+#[tokio::test]
+async fn a_same_site_origin_is_accepted() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let app = session(tmp.path());
+    let token = token_from(&app, "/").await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/trip/2026-05-lisbon/store")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::HOST, "rinze.eu")
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, "https://rinze.eu")
+                .body(Body::from(format!("csrf={token}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+}
+
+/// Every edit form must carry a token, or the button silently fails.
+#[tokio::test]
+async fn every_edit_form_carries_a_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    for uri in ["/", "/trip/2026-05-lisbon"] {
+        let (_, body) = get_text(tmp.path(), uri).await;
+        let forms = body.matches("<form").count();
+        let tokens = body.matches("name=csrf").count();
+        assert!(forms > 0, "{uri} should have forms");
+        assert_eq!(forms, tokens, "{uri}: {forms} forms but {tokens} tokens");
+    }
 }

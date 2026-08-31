@@ -17,6 +17,11 @@ serde_json = "1"
 # YAML for the trip store. serde_norway is the maintained fork of
 # serde_yaml, and what mailsift uses.
 serde_norway = "0.9"
+# CSRF token: a random per-process secret and an HMAC over it.
+getrandom = "0.2"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tower-service = "0.3"
 toml = "0.8"

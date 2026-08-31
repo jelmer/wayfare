@@ -222,6 +222,7 @@ fn main() -> Result<()> {
                 tickets_dir: config.tickets_dir,
                 grouping,
                 base_path: normalise_base_path(&base_path),
+                csrf: Default::default(),
             };
             let listen = Listen::parse(&listen)?;
             tokio::runtime::Runtime::new()?.block_on(serve(state, listen, socket_mode))

@@ -8,6 +8,7 @@
 //! the trips ([`trip`]), and renders them ([`web`]).
 
 pub mod config;
+pub mod csrf;
 pub mod edit;
 pub mod model;
 pub mod store;
