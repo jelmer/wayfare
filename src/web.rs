@@ -167,6 +167,17 @@ impl AppState {
             esc(&self.csrf.token())
         )
     }
+
+    /// Load the store as the API sees it, without regrouping. Failures
+    /// on individual files are logged rather than returned.
+    pub(crate) fn store_for_api(&self) -> Result<Store> {
+        self.store()
+    }
+
+    /// The view - store plus inferred trips - as the API sees it.
+    pub(crate) fn view_for_api(&self) -> Result<(Store, Vec<Trip>)> {
+        self.view()
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -182,6 +193,7 @@ pub fn router(state: AppState) -> Router {
         .route("/move", post(move_reservation))
         .route("/merge", post(merge_trips))
         .route("/create", post(create_trip))
+        .merge(crate::api::routes())
         .with_state(Arc::new(state))
 }
 
