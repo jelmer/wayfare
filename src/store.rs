@@ -8,8 +8,12 @@
 //!   `<slug>.meta.json` sidecar naming the blob and carrying the
 //!   booking reference of the reservation it was extracted alongside.
 //!
-//! Nothing is written back: mailsift owns these directories, and
-//! tripmate is a reader.
+//! Reading is what [`scan`] does. Writing is what [`Reservations`]
+//! does, for the API upload path: mailsift is normally the only
+//! writer, but the two agree on the layout, so anything filed either
+//! way is picked up by the next scan without a special case. The
+//! tickets directory stays read-only - only mailsift produces ticket
+//! blobs.
 //!
 //! A file that doesn't parse is reported and skipped rather than
 //! failing the scan. One vendor's malformed record shouldn't hide
@@ -17,9 +21,9 @@
 //! failures come back with the results for the caller to log.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::model::{Segment, parse};
@@ -76,6 +80,97 @@ impl Scan {
     pub fn segments(&self) -> impl Iterator<Item = &Segment> {
         self.reservations.iter().flat_map(|r| r.segments.iter())
     }
+}
+
+/// The reservations directory, as a place tripmate writes to.
+///
+/// [`scan`] is the reader; this is the writer. Both agree on the same
+/// `<year>/<name>.json` layout mailsift uses, so a reservation
+/// uploaded here is picked up by the next scan without any special
+/// case.
+pub struct Reservations {
+    dir: PathBuf,
+}
+
+impl Reservations {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    /// Write a reservation under `<year>/<name>.json`. The path is
+    /// relative to the reservations directory and must stay inside
+    /// it; anything else is a caller mistake, rejected before the
+    /// filesystem is touched.
+    ///
+    /// Returns the validated relative path, so a caller that wants to
+    /// echo it back to the client doesn't have to reconstruct it.
+    pub fn save(&self, rel: &str, content: &serde_json::Value) -> Result<PathBuf> {
+        let rel = validate_reservation_path(rel)?;
+        let full = self.dir.join(&rel);
+        let body = serde_json::to_vec_pretty(content).context("serialising reservation")?;
+        write_atomic(&full, &body)?;
+        Ok(rel)
+    }
+
+    /// Remove a reservation. Missing is `no such reservation`, which
+    /// lets the caller map it to a 404 rather than a 500.
+    pub fn delete(&self, rel: &str) -> Result<()> {
+        let rel = validate_reservation_path(rel)?;
+        let full = self.dir.join(&rel);
+        match fs::remove_file(&full) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                bail!("no such reservation: {}", rel.display())
+            }
+            Err(e) => Err(e).with_context(|| format!("removing {}", full.display())),
+        }
+    }
+}
+
+/// A reservation path a caller named, checked to stay inside the
+/// reservations directory.
+///
+/// Reservations live at `<year>/<name>.json`; a path with `..`, an
+/// absolute prefix or a non-`.json` extension would land outside the
+/// layout and outside what the store references, so it is refused.
+///
+/// The distinctive `bad reservation path` prefix is what lets an
+/// HTTP layer above map this to a 4xx.
+fn validate_reservation_path(rel: &str) -> Result<PathBuf> {
+    let path = Path::new(rel);
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            _ => bail!("bad reservation path: {rel:?}"),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        bail!("bad reservation path: empty");
+    }
+    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        bail!("bad reservation path: {rel:?} must end in .json");
+    }
+    Ok(out)
+}
+
+/// Write via a temporary file and rename, so an interrupted upload
+/// can't leave a half-written reservation behind. Same idea as
+/// [`crate::trips`] uses for stored trips.
+fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let tmp = parent.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload")
+    ));
+    fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    Ok(())
 }
 
 /// Read every reservation and ticket under the given directories.
@@ -346,5 +441,67 @@ mod tests {
         let scan = scan(Some(&root.join("reservations")), None).unwrap();
         assert_eq!(scan.reservations.len(), 0);
         assert_eq!(scan.failures.len(), 0);
+    }
+
+    #[test]
+    fn a_saved_reservation_is_read_back_by_a_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("reservations");
+        let res = Reservations::new(dir.clone());
+        let content = serde_json::json!({
+            "@type": "LodgingReservation",
+            "reservationNumber": "H1",
+            "checkinDate": "2026-05-14",
+            "reservationFor": {"name": "Hotel"}
+        });
+        let rel = res.save("2026/hotel-h1.json", &content).unwrap();
+        assert_eq!(rel, PathBuf::from("2026/hotel-h1.json"));
+        assert!(dir.join("2026/hotel-h1.json").exists());
+
+        let scan = scan(Some(&dir), None).unwrap();
+        assert_eq!(scan.failures.len(), 0);
+        assert_eq!(scan.reservations.len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_reservation_removes_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("reservations");
+        let res = Reservations::new(dir.clone());
+        res.save("2026/hotel-h1.json", &serde_json::json!({}))
+            .unwrap();
+
+        res.delete("2026/hotel-h1.json").unwrap();
+        assert!(!dir.join("2026/hotel-h1.json").exists());
+    }
+
+    #[test]
+    fn deleting_a_missing_reservation_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let res = Reservations::new(tmp.path().join("reservations"));
+        let err = format!("{:#}", res.delete("2026/gone.json").unwrap_err());
+        assert!(err.contains("no such reservation"), "{err}");
+    }
+
+    /// A path that would escape the reservations directory is refused
+    /// before anything touches disk.
+    #[test]
+    fn a_traversing_path_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let res = Reservations::new(tmp.path().join("reservations"));
+        for bad in [
+            "../escape.json",
+            "/etc/passwd.json",
+            "2026/../../etc/passwd.json",
+            "",
+            "2026/no-extension",
+            "2026/wrong.yaml",
+        ] {
+            let err = format!("{:#}", res.save(bad, &serde_json::json!({})).unwrap_err());
+            assert!(
+                err.contains("bad reservation path"),
+                "should refuse {bad:?}: {err}"
+            );
+        }
     }
 }

@@ -11,12 +11,15 @@
 //! doesn't apply. Access control is the listen socket - a unix socket
 //! under $HOME, or a localhost port - the same as it is for the CLI.
 //!
+//! Handlers stay thin: request parsing, then a single call into
+//! [`crate::store::Reservations`], [`crate::trips::Store`] or
+//! [`crate::edit`]. The filesystem work lives there, not here.
+//!
 //! Errors are returned as `{ "error": "..." }` with a matching status.
 
-use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::anyhow;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path as AxumPath, State};
@@ -27,7 +30,8 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{self, Fields};
-use crate::trips::StoredTrip;
+use crate::store::Reservations;
+use crate::trips::{Store, StoredTrip};
 use crate::web::AppState;
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -37,7 +41,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/trips", get(list_trips).post(create_trip))
         .route(
             "/api/v1/trips/:id",
-            get(get_trip).put(put_trip).delete(delete_trip_route),
+            get(get_trip).put(put_trip).delete(delete_trip),
         )
         .route(
             "/api/v1/trips/:id/reservations",
@@ -59,12 +63,21 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Map an [`anyhow::Error`] to an HTTP status by looking at its
+/// message.
+///
+/// The store and reservations types both bail with distinctive
+/// prefixes exactly so this mapping stays honest: `no such ...` is a
+/// stale reference (404), `bad reservation path` and `does not hold`
+/// are caller mistakes (400), anything else is the server (500).
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         let message = format!("{e:#}");
         let status = if message.contains("no such trip") || message.contains("no such reservation")
         {
             StatusCode::NOT_FOUND
+        } else if message.contains("bad reservation path") || message.contains("does not hold") {
+            StatusCode::BAD_REQUEST
         } else {
             StatusCode::INTERNAL_SERVER_ERROR
         };
@@ -72,12 +85,8 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-fn bad_request(msg: impl Into<String>) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, msg.into())
-}
-
-fn require_reservations(state: &AppState) -> Result<&Path, ApiError> {
-    state.reservations_dir.as_deref().ok_or_else(|| {
+fn reservations(state: &AppState) -> Result<Reservations, ApiError> {
+    state.reservations().ok_or_else(|| {
         ApiError(
             StatusCode::FORBIDDEN,
             "no reservations directory configured".to_string(),
@@ -95,33 +104,6 @@ fn require_trips(state: &AppState) -> Result<(), ApiError> {
     }
 }
 
-/// A path a caller named for a reservation, checked to stay inside
-/// the reservations directory.
-///
-/// Reservations are stored as `<year>/<name>.json`; anything else
-/// would live outside the layout mailsift uses and outside what the
-/// store references. `..`, absolute paths and Windows-style prefixes
-/// are refused rather than resolved.
-fn safe_reservation_path(rel: &str) -> Result<PathBuf, ApiError> {
-    let path = Path::new(rel);
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => out.push(part),
-            _ => return Err(bad_request(format!("bad reservation path: {rel:?}"))),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        return Err(bad_request("empty reservation path"));
-    }
-    if path.extension().and_then(|e| e.to_str()) != Some("json") {
-        return Err(bad_request(format!(
-            "reservation path must end in .json: {rel:?}"
-        )));
-    }
-    Ok(out)
-}
-
 #[derive(Deserialize)]
 struct UploadReservation {
     /// Path relative to the reservations directory, e.g.
@@ -135,18 +117,7 @@ async fn upload_reservation(
     State(state): State<Arc<AppState>>,
     Json(body): Json<UploadReservation>,
 ) -> Result<Response, ApiError> {
-    let dir = require_reservations(&state)?;
-    let rel = safe_reservation_path(&body.path)?;
-    let full = dir.join(&rel);
-
-    let parent = full
-        .parent()
-        .ok_or_else(|| bad_request(format!("no parent directory for {:?}", body.path)))?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-
-    let serialised = serde_json::to_vec_pretty(&body.content).context("serialising reservation")?;
-    write_atomic(&full, &serialised)?;
-
+    let rel = reservations(&state)?.save(&body.path, &body.content)?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "path": rel.to_string_lossy() })),
@@ -158,21 +129,8 @@ async fn delete_reservation(
     State(state): State<Arc<AppState>>,
     AxumPath(path): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let dir = require_reservations(&state)?;
-    let rel = safe_reservation_path(&path)?;
-    let full = dir.join(&rel);
-
-    match std::fs::remove_file(&full) {
-        Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ApiError(
-            StatusCode::NOT_FOUND,
-            format!("no such reservation: {path}"),
-        )),
-        Err(e) => Err(ApiError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("removing {}: {e}", full.display()),
-        )),
-    }
+    reservations(&state)?.delete(&path)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// A trip as sent and received over the API. Mirrors [`StoredTrip`]
@@ -203,9 +161,13 @@ impl From<&StoredTrip> for ApiTrip {
     }
 }
 
+fn store_of(state: &AppState) -> Result<Store, ApiError> {
+    require_trips(state)?;
+    Ok(state.store()?)
+}
+
 async fn list_trips(State(state): State<Arc<AppState>>) -> Result<Json<Vec<ApiTrip>>, ApiError> {
-    require_trips(&state)?;
-    let store = state.store_for_api()?;
+    let store = store_of(&state)?;
     let out: Vec<ApiTrip> = store.trips().iter().map(ApiTrip::from).collect();
     Ok(Json(out))
 }
@@ -214,8 +176,7 @@ async fn get_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<ApiTrip>, ApiError> {
-    require_trips(&state)?;
-    let store = state.store_for_api()?;
+    let store = store_of(&state)?;
     let trip = store
         .get(&id)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
@@ -245,7 +206,7 @@ async fn create_trip(
     Json(body): Json<CreateTripBody>,
 ) -> Result<Response, ApiError> {
     require_trips(&state)?;
-    let (mut store, trips) = state.view_for_api()?;
+    let (mut store, trips) = state.view()?;
     let fields = Fields {
         id: body.id.as_deref(),
         name: body.name.as_deref(),
@@ -256,8 +217,7 @@ async fn create_trip(
     let id = edit::create(&mut store, &trips, body.trip.as_deref(), &fields)?;
     let trip = store
         .get(&id)
-        .ok_or_else(|| anyhow::anyhow!("trip vanished after create: {id}"))
-        .map_err(ApiError::from)?;
+        .ok_or_else(|| anyhow!("trip vanished after create: {id}"))?;
     Ok((StatusCode::CREATED, Json(ApiTrip::from(trip))).into_response())
 }
 
@@ -267,34 +227,30 @@ async fn create_trip(
 async fn put_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-    Json(mut body): Json<ApiTrip>,
+    Json(body): Json<ApiTrip>,
 ) -> Result<Json<ApiTrip>, ApiError> {
-    require_trips(&state)?;
-    body.id = id;
-    let mut store = state.store_for_api()?;
+    let mut store = store_of(&state)?;
     let stored = StoredTrip {
-        id: body.id.clone(),
-        name: body.name.clone(),
-        destinations: body.destinations.clone(),
+        id: id.clone(),
+        name: body.name,
+        destinations: body.destinations,
         start: body.start,
         end: body.end,
-        reservations: body.reservations.clone(),
+        reservations: body.reservations,
         pinned: Default::default(),
     };
     store.save(stored)?;
     let saved = store
-        .get(&body.id)
-        .ok_or_else(|| anyhow::anyhow!("trip vanished after save: {}", body.id))
-        .map_err(ApiError::from)?;
+        .get(&id)
+        .ok_or_else(|| anyhow!("trip vanished after save: {id}"))?;
     Ok(Json(ApiTrip::from(saved)))
 }
 
-async fn delete_trip_route(
+async fn delete_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    require_trips(&state)?;
-    let mut store = state.store_for_api()?;
+    let mut store = store_of(&state)?;
     edit::delete(&mut store, &id)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -310,7 +266,7 @@ async fn add_reservation_to_trip(
     Json(body): Json<AddReservationBody>,
 ) -> Result<StatusCode, ApiError> {
     require_trips(&state)?;
-    let (mut store, trips) = state.view_for_api()?;
+    let (mut store, trips) = state.view()?;
     edit::move_reservations(
         &mut store,
         &trips,
@@ -324,61 +280,7 @@ async fn remove_reservation_from_trip(
     State(state): State<Arc<AppState>>,
     AxumPath((id, reservation)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    require_trips(&state)?;
-    let mut store = state.store_for_api()?;
-    remove(&mut store, &id, &reservation)?;
+    let mut store = store_of(&state)?;
+    edit::remove_reservation(&mut store, &id, &reservation)?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Take a reservation off a stored trip, dropping the trip when it
-/// has nothing left. Mirrors what [`edit::move_reservations`] does to
-/// a source trip, without needing a destination.
-fn remove(store: &mut crate::trips::Store, id: &str, reservation: &str) -> Result<()> {
-    let mut trip = store
-        .get(id)
-        .cloned()
-        .with_context(|| format!("no such trip: {id}"))?;
-    let before = trip.reservations.len();
-    trip.reservations.retain(|r| r != reservation);
-    if trip.reservations.len() == before {
-        bail!("trip {id} does not hold reservation {reservation}");
-    }
-    match trip.reservations.is_empty() {
-        true => store.delete(id),
-        false => store.save(trip),
-    }
-}
-
-/// Atomic file write, so an interrupted upload can't leave a
-/// half-written file behind. Same shape as [`crate::trips`] uses.
-fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("{} has no parent directory", path.display()))?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let tmp = parent.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("upload")
-    ));
-    std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn safe_paths_stay_inside() {
-        assert!(safe_reservation_path("2026/klm-abc.json").is_ok());
-        assert!(safe_reservation_path("../etc/passwd.json").is_err());
-        assert!(safe_reservation_path("/etc/passwd.json").is_err());
-        assert!(safe_reservation_path("2026/../../etc/passwd.json").is_err());
-        assert!(safe_reservation_path("").is_err());
-        assert!(safe_reservation_path("2026/no-extension").is_err());
-        assert!(safe_reservation_path("2026/wrong.yaml").is_err());
-    }
 }
