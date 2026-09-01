@@ -37,7 +37,7 @@ use tracing::warn;
 use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
 use crate::model::{Segment, SegmentKind};
-use crate::store::{self, Ticket};
+use crate::store::{self, Reservations, Ticket};
 use crate::trip::{self, Grouper, Trip};
 use crate::trips::Store;
 
@@ -122,7 +122,7 @@ impl AppState {
     /// The store and the trips as the grouper sees them. Rebuilt per
     /// request: mailsift writes continuously and an edit made in
     /// another window shouldn't leave this one stale.
-    fn view(&self) -> Result<(Store, Vec<Trip>)> {
+    pub(crate) fn view(&self) -> Result<(Store, Vec<Trip>)> {
         let scan = store::scan(
             self.reservations_dir.as_deref(),
             self.tickets_dir.as_deref(),
@@ -142,7 +142,7 @@ impl AppState {
         Ok((store, trips))
     }
 
-    fn store(&self) -> Result<Store> {
+    pub(crate) fn store(&self) -> Result<Store> {
         let Some(dir) = self.trips_dir.as_deref() else {
             return Ok(Store::default());
         };
@@ -167,6 +167,11 @@ impl AppState {
             esc(&self.csrf.token())
         )
     }
+
+    /// The reservations directory as a writer, if one is configured.
+    pub(crate) fn reservations(&self) -> Option<Reservations> {
+        self.reservations_dir.clone().map(Reservations::new)
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -182,6 +187,7 @@ pub fn router(state: AppState) -> Router {
         .route("/move", post(move_reservation))
         .route("/merge", post(merge_trips))
         .route("/create", post(create_trip))
+        .merge(crate::api::routes())
         .with_state(Arc::new(state))
 }
 

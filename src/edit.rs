@@ -211,6 +211,25 @@ pub fn move_reservations(
     store.save(target)
 }
 
+/// Take a reservation off a stored trip. A trip that loses its last
+/// reservation is dropped rather than left as an empty record - the
+/// same rule [`move_reservations`] applies to a source trip.
+pub fn remove_reservation(store: &mut Store, trip_id: &str, reservation: &str) -> Result<()> {
+    let mut trip = store
+        .get(trip_id)
+        .cloned()
+        .with_context(|| format!("no such trip: {trip_id}"))?;
+    let before = trip.reservations.len();
+    trip.reservations.retain(|r| r != reservation);
+    if trip.reservations.len() == before {
+        bail!("trip {trip_id} does not hold reservation {reservation}");
+    }
+    match trip.reservations.is_empty() {
+        true => store.delete(trip_id),
+        false => store.save(trip),
+    }
+}
+
 /// Combine trips into the first one named, which keeps its id so any
 /// link to it still works.
 pub fn merge(

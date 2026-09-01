@@ -7,6 +7,7 @@
 //! artifacts ([`store`]), gives them a typed shape ([`model`]), infers
 //! the trips ([`trip`]), and renders them ([`web`]).
 
+pub mod api;
 pub mod config;
 pub mod csrf;
 pub mod edit;
