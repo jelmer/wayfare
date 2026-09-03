@@ -683,6 +683,39 @@ async fn a_same_site_origin_is_accepted() {
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
 }
 
+/// An upcoming trip earns a countdown next to its dates; a past one
+/// does not, so the trip list doesn't tell you a holiday last year is
+/// "underway".
+#[tokio::test]
+async fn the_trip_list_shows_a_countdown_for_upcoming_trips() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let depart = chrono::Utc::now().date_naive() + chrono::Duration::days(30);
+    let year = depart.format("%Y");
+    write(
+        tmp.path(),
+        &format!("reservations/{year}/ba-future-outbound.json"),
+        format!(
+            r#"{{"@type":"FlightReservation","reservationNumber":"F-1",
+                "reservationFor":{{"flightNumber":"178",
+                  "airline":{{"iataCode":"BA","name":"British Airways"}},
+                  "departureAirport":{{"iataCode":"LHR"}},
+                  "arrivalAirport":{{"iataCode":"FCO","address":{{"addressLocality":"Rome"}}}},
+                  "departureTime":"{depart}T08:00:00Z",
+                  "arrivalTime":"{depart}T11:00:00Z"}}}}"#,
+        )
+        .as_bytes(),
+    );
+
+    let (_, body) = get_text(tmp.path(), "/").await;
+    assert!(body.contains("Departs in 30 days"), "{body}");
+    // The past Lisbon trip must not sprout a countdown.
+    let past_start = body.find("Past").expect("a past section");
+    let past = &body[past_start..];
+    assert!(!past.contains("Departs"), "{past}");
+    assert!(!past.contains("Underway"), "{past}");
+}
+
 /// Every edit form must carry a token, or the button silently fails.
 #[tokio::test]
 async fn every_edit_form_carries_a_token() {
