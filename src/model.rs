@@ -217,13 +217,35 @@ impl Segment {
 }
 
 /// A place a segment departs from, arrives at, or happens in.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Place {
     pub name: Option<String>,
     /// Airport IATA code, or a station identifier.
     pub code: Option<String>,
     pub locality: Option<String>,
     pub address: Option<String>,
+    /// Latitude/longitude in degrees, when the reservation carries a
+    /// `geo` block. Airports get coordinates separately via
+    /// `airport-data`, so this is typically populated only for stations,
+    /// hotels and venues that spelled them out in JSON-LD.
+    pub coord: Option<Coord>,
+}
+
+/// A `(latitude, longitude)` pair in decimal degrees.
+#[derive(Debug, Clone, Copy)]
+pub struct Coord {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+impl PartialEq for Coord {
+    /// Compares by bit pattern rather than value equality so `Place`
+    /// can stay `PartialEq`. NaN coordinates would not compare equal
+    /// even to themselves; parsing rejects them so they never land
+    /// here.
+    fn eq(&self, other: &Self) -> bool {
+        self.lat.to_bits() == other.lat.to_bits() && self.lon.to_bits() == other.lon.to_bits()
+    }
 }
 
 impl Place {
@@ -253,6 +275,7 @@ impl Place {
             && self.code.is_none()
             && self.locality.is_none()
             && self.address.is_none()
+            && self.coord.is_none()
     }
 
     /// Whether two places name the same location. The code (an IATA or
@@ -664,6 +687,12 @@ struct NodeFields {
     postal_code: Option<Scalar>,
     #[serde(default)]
     location: Option<Node>,
+    #[serde(default)]
+    geo: Option<Node>,
+    #[serde(default)]
+    latitude: Option<Scalar>,
+    #[serde(default)]
+    longitude: Option<Scalar>,
 }
 
 impl Node {
@@ -723,6 +752,29 @@ impl Node {
         }
     }
 
+    /// A `(lat, lon)` pair extracted from the node's own `latitude` and
+    /// `longitude` (which is what a `GeoCoordinates` object looks like),
+    /// or from a nested `geo`, `location`, or `address` block. Missing,
+    /// non-numeric, out-of-range or NaN values yield `None`.
+    fn coord(&self) -> Option<Coord> {
+        match self {
+            Node::Object(o) => match (parse_deg(&o.latitude), parse_deg(&o.longitude)) {
+                (Some(lat), Some(lon))
+                    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) =>
+                {
+                    Some(Coord { lat, lon })
+                }
+                _ => o
+                    .geo
+                    .as_ref()
+                    .and_then(Node::coord)
+                    .or_else(|| o.location.as_ref().and_then(Node::coord))
+                    .or_else(|| o.address.as_ref().and_then(Node::coord)),
+            },
+            _ => None,
+        }
+    }
+
     /// Collapse the node into a [`Place`], following one level of
     /// nesting into `address` / `location` for the fields that
     /// commonly live there.
@@ -745,8 +797,21 @@ impl Node {
                 Node::Text(_) => None,
                 _ => self.address_line(),
             }),
+            coord: self.coord(),
         }
     }
+}
+
+/// Parse a `latitude` or `longitude` scalar as decimal degrees. Both a
+/// JSON number and a numeric string are accepted, since extractors have
+/// used both. Rejects NaN and infinities.
+fn parse_deg(s: &Option<Scalar>) -> Option<f64> {
+    let value: f64 = match s.as_ref()? {
+        Scalar::Number(n) => n.as_f64()?,
+        Scalar::Text(t) => t.trim().parse().ok()?,
+        Scalar::Other(_) => return None,
+    };
+    value.is_finite().then_some(value)
 }
 
 /// Deserialise a nested node into `For`, falling back to the empty
@@ -856,7 +921,11 @@ fn segment_from(r: Record) -> Option<Segment> {
             place.code = place.code.or(extra.code);
             place.locality = place.locality.or(extra.locality);
             place.address = place.address.or(extra.address);
+            place.coord = place.coord.or(extra.coord);
         }
+        // TODO: read `geo` directly from `reservationFor` when the For
+        // object itself is a Place (e.g. a LodgingBusiness). Would need
+        // a `geo` field on `For` and a merge into the fold above.
         (Some(place), None)
     };
 
@@ -1020,6 +1089,81 @@ mod tests {
             s.origin.unwrap().address.as_deref(),
             Some("Rua Garrett 12, Lisbon, Portugal")
         );
+    }
+
+    /// Schema.org spells coordinates as a nested `geo` object; the
+    /// station or venue reads as a Place whose coord matches.
+    #[test]
+    fn coordinates_come_through_a_geo_block() {
+        let s = one(json!({
+            "@type": "TrainReservation",
+            "reservationNumber": "ES-2200",
+            "reservationFor": {
+                "trainNumber": "9114",
+                "departureStation": {
+                    "name": "London St Pancras",
+                    "geo": {"@type": "GeoCoordinates", "latitude": 51.5322, "longitude": -0.1265}
+                },
+                "arrivalStation": {
+                    "name": "Paris Gare du Nord",
+                    "geo": {"latitude": "48.8809", "longitude": "2.3553"}
+                },
+                "departureTime": "2026-07-01T09:01:00+01:00",
+                "arrivalTime": "2026-07-01T12:20:00+02:00"
+            }
+        }));
+        let origin = s.origin.unwrap().coord.unwrap();
+        assert_eq!(origin.lat, 51.5322);
+        assert_eq!(origin.lon, -0.1265);
+        let destination = s.destination.unwrap().coord.unwrap();
+        assert_eq!(destination.lat, 48.8809);
+        assert_eq!(destination.lon, 2.3553);
+    }
+
+    /// For a hotel, `geo` sits under `location`; the compose loop
+    /// folds it into the top-level Place alongside name and address.
+    #[test]
+    fn a_hotel_geo_under_location_is_folded_in() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "reservationNumber": "H-9001",
+            "checkinDate": "2026-05-14",
+            "checkoutDate": "2026-05-18",
+            "reservationFor": {
+                "name": "Hotel Alegria",
+                "location": {
+                    "address": {"addressLocality": "Lisbon"},
+                    "geo": {"latitude": 38.7167, "longitude": -9.1393}
+                }
+            }
+        }));
+        let coord = s.origin.unwrap().coord.unwrap();
+        assert_eq!(coord.lat, 38.7167);
+        assert_eq!(coord.lon, -9.1393);
+    }
+
+    /// Nonsensical values are dropped rather than propagated: they'd
+    /// place a marker in the wrong hemisphere at best, off the map at
+    /// worst.
+    #[test]
+    fn out_of_range_or_non_numeric_coordinates_are_dropped() {
+        let s = one(json!({
+            "@type": "TrainReservation",
+            "reservationFor": {
+                "departureStation": {
+                    "name": "Nowhere",
+                    "geo": {"latitude": 200.0, "longitude": 0.0}
+                },
+                "arrivalStation": {
+                    "name": "Elsewhere",
+                    "geo": {"latitude": "N/A", "longitude": "N/A"}
+                },
+                "departureTime": "2026-07-01T09:00:00",
+                "arrivalTime": "2026-07-01T12:00:00"
+            }
+        }));
+        assert_eq!(s.origin.unwrap().coord, None);
+        assert_eq!(s.destination.unwrap().coord, None);
     }
 
     #[test]
