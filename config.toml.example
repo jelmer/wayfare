@@ -1,0 +1,48 @@
+# Example tripmate config.
+#
+# Save as ~/.config/tripmate/config.toml (or point --config at it).
+# Every section is optional; the keys shown are the defaults or, for
+# secrets and paths, a placeholder to fill in.
+
+# Where mailsift files its output. The keys deliberately match
+# mailsift's own config.toml, so pointing tripmate at that file works
+# too and there is one place to change a path.
+reservations_dir = "/home/you/Documents/reservations"
+tickets_dir      = "/home/you/Documents/tickets"
+
+# Where you live. Used to tell a trip from the journey home; without
+# it, trips are inferred from timing alone.
+#
+# `locations` are matched as substrings of a place's name, locality
+# or code, so one entry catches every spelling ("London St Pancras
+# Int'l", "London Gatwick", a bare "London", ...).
+#
+# `codes` cover airports whose name mentions neither the town nor
+# the city (LGW for London, SVQ for Seville). Matched whole.
+[home]
+locations = ["London"]
+codes     = ["LGW", "LHR"]
+
+# Who "you" are on tickets, for telling your bookings apart from
+# other travellers on the same trip. Airlines spell the same person
+# half a dozen ways (VERNOOIJ/JELMER, Vernooij Jelmer, J Vernooij);
+# one full-name entry catches all of them.
+#
+# If unset, tripmate falls back to the current OS user's GECOS
+# "real name" - so a single-user install usually needs nothing here.
+[user]
+names = ["Jelmer Vernooij"]
+
+# Live flight-status pills on the trip page. Off unless api_key is
+# set. The key comes from RapidAPI: sign up, subscribe to the
+# AeroDataBox listing (a free tier is available), then copy the key
+# from your RapidAPI app dashboard.
+#
+# Results are cached under $XDG_CACHE_HOME/tripmate/flight-status,
+# and only flights whose scheduled departure is within
+# `lookahead_hours` of now are looked up - past trips don't burn the
+# quota.
+[flight_status]
+api_key           = "your-rapidapi-key-here"
+cache_ttl_minutes = 10
+lookahead_hours   = 24

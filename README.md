@@ -187,14 +187,19 @@ cache_ttl_minutes = 10      # how long a lookup stays fresh
 lookahead_hours   = 24      # how far ahead of now to bother looking
 ```
 
-Only flights whose scheduled departure is within `lookahead_hours` of
-now are looked up, so an archive of past trips isn't churned through
-the API. Results are cached under `$XDG_CACHE_HOME/tripmate/flight-status`
-(one JSON file per flight and date), so repeated page loads don't
-burn the free-tier quota.
+The key comes from RapidAPI: sign up, subscribe to the AeroDataBox
+listing (a free tier is available), then copy the key from your
+RapidAPI app dashboard. Only flights whose scheduled departure is
+within `lookahead_hours` of now are looked up, so an archive of past
+trips isn't churned through the API. Results are cached under
+`$XDG_CACHE_HOME/tripmate/flight-status` (one JSON file per flight
+and date), so repeated page loads don't burn the free-tier quota.
 
 Without a key, no calls are made and the timeline renders as it did
 before.
+
+See [`config.toml.example`](config.toml.example) for a full sample
+config covering every section.
 
 ## Run
 
