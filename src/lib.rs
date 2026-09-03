@@ -13,6 +13,7 @@ pub mod csrf;
 pub mod edit;
 pub mod ical;
 pub mod model;
+pub mod stats;
 pub mod store;
 pub mod trip;
 pub mod trips;

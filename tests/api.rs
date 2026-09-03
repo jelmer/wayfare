@@ -420,6 +420,29 @@ async fn removing_a_reservation_the_trip_does_not_hold_is_a_client_error() {
     assert_ne!(status, StatusCode::NO_CONTENT);
 }
 
+#[tokio::test]
+async fn stats_sums_across_every_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["trips"], 1);
+    assert_eq!(value["flights"], 2);
+    assert_eq!(value["flights_unknown_route"], 0);
+    assert_eq!(value["nights"], 3);
+    // The fixture flies AMS-LIS return, whose great-circle is ~1850 km.
+    let distance = value["distance_km"].as_u64().unwrap();
+    assert!((3680..3720).contains(&distance), "distance was {distance}");
+    let countries: Vec<String> = value["countries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(countries, vec!["NL", "PT"]);
+}
+
 /// Without a trips directory the API refuses writes, the same way
 /// the HTML forms do.
 #[tokio::test]

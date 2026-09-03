@@ -10,6 +10,7 @@ use tracing_subscriber::EnvFilter;
 use tripmate::config::Config;
 use tripmate::edit;
 use tripmate::model::Segment;
+use tripmate::stats::Totals;
 use tripmate::store;
 use tripmate::trip::{self, Grouper, Grouping, Trip, format_duration};
 use tripmate::trips::Store;
@@ -73,6 +74,15 @@ enum Command {
         /// Only show trips that haven't finished yet.
         #[arg(long)]
         upcoming: bool,
+    },
+    /// Sum nights, flights, mileage and countries across the trips.
+    Stats {
+        /// Only count trips that haven't finished yet.
+        #[arg(long, conflicts_with = "past")]
+        upcoming: bool,
+        /// Only count trips that are already over.
+        #[arg(long, conflicts_with = "upcoming")]
+        past: bool,
     },
     /// Store an inferred trip so it can be edited, or create an empty
     /// one. Storing freezes its membership: it stops being regrouped.
@@ -173,6 +183,7 @@ fn main() -> Result<()> {
         socket_mode: None,
     }) {
         Command::List { upcoming } => list(&config, &grouping, upcoming),
+        Command::Stats { upcoming, past } => stats(&config, &grouping, upcoming, past),
         Command::Create {
             trip,
             id,
@@ -282,6 +293,61 @@ fn list(config: &Config, grouping: &Grouper, upcoming_only: bool) -> Result<()> 
     }
     println!("\n{summary}.");
     Ok(())
+}
+
+/// Sum nights, flights, mileage and countries across the trips.
+///
+/// Which trips: everything by default, since an archive is mostly
+/// past and the interesting question tends to be "what have I done in
+/// total". `--upcoming` or `--past` narrows it.
+fn stats(config: &Config, grouping: &Grouper, upcoming_only: bool, past_only: bool) -> Result<()> {
+    let (_store, trips) = current(config, grouping)?;
+    let (upcoming, past) = trip::partition(trips, Utc::now());
+    let selected: Vec<&Trip> = match (upcoming_only, past_only) {
+        (true, false) => upcoming.iter().collect(),
+        (false, true) => past.iter().collect(),
+        _ => upcoming.iter().chain(past.iter()).collect(),
+    };
+    let totals = Totals::of(selected.iter().copied());
+    print_totals(&totals);
+    Ok(())
+}
+
+fn print_totals(totals: &Totals) {
+    let scope = format!("{} {}", totals.trips, plural(totals.trips, "trip", "trips"));
+    println!("{scope}");
+    println!(
+        "  Nights:    {} {}",
+        totals.nights,
+        plural(totals.nights as usize, "night", "nights"),
+    );
+    let mut flights = format!(
+        "{} {}",
+        totals.flights,
+        plural(totals.flights, "flight", "flights"),
+    );
+    if totals.flights_unknown_route > 0 {
+        let _ = write!(
+            flights,
+            " ({} without a known route)",
+            totals.flights_unknown_route
+        );
+    }
+    println!("  Flights:   {flights}");
+    let distance = if totals.flights_unknown_route > 0 {
+        format!("{} km (lower bound)", totals.distance_km)
+    } else {
+        format!("{} km", totals.distance_km)
+    };
+    println!("  Distance:  {distance}");
+    let countries = match totals.countries.is_empty() {
+        true => "-".to_string(),
+        false => {
+            let list: Vec<&str> = totals.countries.iter().map(String::as_str).collect();
+            format!("{} ({})", list.len(), list.join(", "))
+        }
+    };
+    println!("  Countries: {countries}");
 }
 
 fn print_section(heading: &str, trips: &[Trip]) {
