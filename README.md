@@ -143,6 +143,12 @@ works as-is and there's one place to change a path. tripmate looks for
 converted reservations to calendar events and kept no JSON, and the
 booking reference, passenger name and price only survive on this path.
 
+The schema tripmate reads from each file is documented in
+[`README.schema.md`](README.schema.md): schema.org's `Reservation`
+subtypes, with pending.schema.org extensions where the base vocabulary
+falls short and a `tripmate:` namespace for the handful of concepts
+neither covers.
+
 ## Other travellers
 
 A trip can carry bookings for people you're travelling with - a
