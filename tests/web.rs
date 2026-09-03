@@ -685,6 +685,79 @@ async fn moving_without_a_target_is_rejected() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// Removing a booking from a stored trip drops it from the record and
+/// leaves the mail archive alone. If the trip loses its last booking,
+/// it disappears and the redirect goes home rather than to a 404.
+#[tokio::test]
+async fn removing_a_reservation_takes_it_off_the_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let app = session(tmp.path());
+    post_on(&app, "/trip/2026-05-lisbon/update", "").await;
+
+    let (status, location) = post_on(
+        &app,
+        "/trip/2026-05-lisbon/remove",
+        "reservation=2026/hotel-alegria-h-55120.json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/trip/2026-05-lisbon"));
+
+    let stored = fs::read_to_string(tmp.path().join("trips/2026-05-lisbon.yaml")).unwrap();
+    assert!(
+        !stored.contains("hotel-alegria-h-55120.json"),
+        "reservation still stored: {stored}"
+    );
+    assert!(
+        tmp.path()
+            .join("reservations/2026/hotel-alegria-h-55120.json")
+            .exists(),
+        "mail archive should be untouched"
+    );
+}
+
+/// The trip page renders one icon-only button per action rather than a
+/// full inline form: no `<select name=to>` in the timeline, no split
+/// input either. The forms still exist, just tucked into a popover.
+#[tokio::test]
+async fn segment_actions_are_icons_not_inline_forms() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // A second stored trip so the Move popover has a target to offer.
+    write(
+        tmp.path(),
+        "reservations/2026/other-2026-08-01.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"OTH",
+            "reservationFor":{"flightNumber":"1",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"CDG"},
+              "departureTime":"2026-08-01T09:00:00+02:00",
+              "arrivalTime":"2026-08-01T10:15:00+02:00"}}"#,
+    );
+    post(tmp.path(), "/trip/2026-05-lisbon/update", "").await;
+
+    let (status, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("class=actions"), "no icon row: {body}");
+    assert!(
+        body.contains("<details class=popover>"),
+        "no popover wrapper: {body}"
+    );
+    // The popover carries the Move and Remove forms; the timeline
+    // itself no longer holds a bare Move-to select.
+    assert!(body.contains("action=\"/move\""), "{body}");
+    assert!(
+        body.contains("action=\"/trip/2026-05-lisbon/remove\""),
+        "{body}"
+    );
+    // The old bare-inline form should be gone from the segments.
+    assert!(!body.contains("class=inline"), "{body}");
+    assert!(!body.contains("Move to..."), "{body}");
+}
+
 #[tokio::test]
 async fn a_malformed_date_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
@@ -710,6 +783,9 @@ async fn edit_routes_reject_get() {
     for uri in [
         "/trip/2026-05-lisbon/delete",
         "/trip/2026-05-lisbon/update",
+        "/trip/2026-05-lisbon/remove",
+        "/trip/2026-05-lisbon/split",
+        "/move",
         "/merge",
         "/create",
     ] {

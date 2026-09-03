@@ -190,6 +190,7 @@ pub fn router(state: AppState) -> Router {
         .route("/trip/:id/update", post(update_trip))
         .route("/trip/:id/delete", post(delete_trip))
         .route("/trip/:id/split", post(split_trip))
+        .route("/trip/:id/remove", post(remove_reservation))
         .route("/move", post(move_reservation))
         .route("/merge", post(merge_trips))
         .route("/create", post(create_trip))
@@ -840,13 +841,40 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
     // having put it in the wrong one, so it belongs on the booking
     // itself rather than in a separate panel.
     if state.editable() {
-        let others = neighbours(trip, trips);
-        if !others.is_empty() {
+        out.push_str(&segment_actions(segment, trip, state, trips));
+    }
+
+    out.push_str("</div></li>");
+    out
+}
+
+/// The icon row and its popup forms. Each `<details>` is the popup;
+/// its `<summary>` is the icon. This works without JavaScript (it
+/// opens inline) and JS enhances it into a floating popover so it
+/// doesn't push the timeline around.
+fn segment_actions(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
+    let others = neighbours(trip, trips);
+    let can_move = !others.is_empty();
+    let can_split = trip.segments.len() > 1;
+    let can_remove = trip.is_stored();
+    if !can_move && !can_split && !can_remove {
+        return String::new();
+    }
+
+    let mut out = String::from("<div class=actions>");
+
+    if can_move || can_split {
+        out.push_str(
+            "<details class=popover><summary class=iconbtn title=\"Move to another trip\" \
+             aria-label=\"Move\">&#x279C;</summary><div class=popup>",
+        );
+        if can_move {
             let _ = write!(
                 out,
-                "<form method=post action=\"{action}\" class=inline>{csrf}\
+                "<form method=post action=\"{action}\" class=fields>{csrf}\
                  <input type=hidden name=reservation value=\"{reservation}\">\
-                 <select name=to><option value=\"\">Move to...</option>{options}</select>\
+                 <label>Move to<select name=to required>\
+                 <option value=\"\">Pick a trip</option>{options}</select></label>\
                  <button type=submit>Move</button></form>",
                 action = esc(&state.url("/move")),
                 csrf = state.csrf_field(),
@@ -854,23 +882,40 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
                 options = trip_options(&others),
             );
         }
-        // Splitting is the same intent as moving, for when the trip
-        // to move to doesn't exist yet.
-        if trip.segments.len() > 1 {
+        if can_split {
             let _ = write!(
                 out,
-                "<form method=post action=\"{action}\" class=inline>{csrf}\
+                "<form method=post action=\"{action}\" class=fields>{csrf}\
                  <input type=hidden name=reservation value=\"{reservation}\">\
-                 <input name=id required placeholder=\"new trip id\">\
+                 <label>Or split into new trip\
+                 <input name=id required placeholder=\"new trip id\"></label>\
                  <button type=submit>Split out</button></form>",
                 action = esc(&state.url(&format!("/trip/{}/split", trip.id))),
                 csrf = state.csrf_field(),
                 reservation = esc(&segment.source),
             );
         }
+        out.push_str("</div></details>");
     }
 
-    out.push_str("</div></li>");
+    if can_remove {
+        let _ = write!(
+            out,
+            "<details class=popover><summary class=\"iconbtn danger\" \
+             title=\"Remove from this trip\" aria-label=\"Remove\">&#x2715;</summary>\
+             <div class=popup>\
+             <form method=post action=\"{action}\" class=\"fields danger\">{csrf}\
+             <input type=hidden name=reservation value=\"{reservation}\">\
+             <p class=note>Take this booking off the trip. It will stay off until you \
+             move it into one; the mail archive is untouched.</p>\
+             <button type=submit>Remove</button></form></div></details>",
+            action = esc(&state.url(&format!("/trip/{}/remove", trip.id))),
+            csrf = state.csrf_field(),
+            reservation = esc(&segment.source),
+        );
+    }
+
+    out.push_str("</div>");
     out
 }
 
@@ -1048,7 +1093,7 @@ fn page(title: &str, body: &str) -> String {
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width, initial-scale=1\">\
          <title>{title} - tripmate</title><style>{STYLE}</style></head>\
-         <body><main>{body}</main></body></html>",
+         <body><main>{body}</main><script>{SCRIPT}</script></body></html>",
         title = esc(title),
     )
 }
@@ -1127,12 +1172,45 @@ button{font:inherit;padding:.35rem .8rem;border:1px solid var(--line);border-rad
 background:var(--bg);color:var(--fg);cursor:pointer}\
 button:hover{border-color:var(--accent)}\
 .danger button{border-color:#a5544a;color:#c06a5e}\
-form.inline{display:flex;gap:.35rem;margin-top:.4rem;padding:0;border:0;background:none}\
-form.inline select,form.inline button{font-size:.8rem;padding:.15rem .4rem}\
+.actions{display:flex;gap:.25rem;margin-top:.4rem}\
+.popover{position:relative}\
+.iconbtn{display:inline-block;padding:.1rem .45rem;font-size:.9rem;line-height:1.2;color:var(--dim);background:none;border:1px solid transparent;border-radius:4px;cursor:pointer;user-select:none;list-style:none}\
+.iconbtn::-webkit-details-marker{display:none}\
+.iconbtn::marker{content:''}\
+.iconbtn:hover{color:var(--fg);border-color:var(--line);background:var(--card)}\
+.iconbtn.danger:hover{color:#c06a5e;border-color:#a5544a}\
+.popover[open]>.iconbtn{color:var(--fg);border-color:var(--line);background:var(--card)}\
+.popup{margin-top:.35rem;padding:.75rem .9rem;border:1px solid var(--line);border-radius:6px;background:var(--card)}\
+.popover.floating>.popup{position:absolute;top:100%;left:0;z-index:20;min-width:16rem;max-width:24rem;box-shadow:0 4px 14px rgba(0,0,0,.15)}\
+.popup form.fields{display:flex;flex-wrap:wrap;gap:.5rem;align-items:flex-end;margin:0}\
+.popup form.fields+form.fields{margin-top:.55rem;padding-top:.55rem;border-top:1px solid var(--line)}\
+.popup .note{margin:0 0 .55rem;color:var(--dim);font-size:.85rem}\
+.popup label{display:flex;flex-direction:column;gap:.2rem;font-size:.8rem;color:var(--dim)}\
 .search{display:flex;gap:.4rem;margin:0 0 1rem}\
 .search label{flex:1;display:flex}\
 .search input{flex:1;width:100%;padding:.4rem .6rem}\
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}\
+";
+
+/// Turns the per-segment `<details>` popovers into floating popups:
+/// only one is open at a time, and a click or Escape outside closes
+/// them. Without this the popovers still work; they just expand
+/// inline and don't auto-close.
+const SCRIPT: &str = "\
+for(let p of document.querySelectorAll('details.popover'))p.classList.add('floating');\
+document.addEventListener('click',e=>{\
+for(let p of document.querySelectorAll('details.popover[open]'))\
+if(!p.contains(e.target))p.open=false;\
+});\
+document.addEventListener('toggle',e=>{\
+if(!e.target.matches('details.popover')||!e.target.open)return;\
+for(let p of document.querySelectorAll('details.popover[open]'))\
+if(p!==e.target)p.open=false;\
+},true);\
+document.addEventListener('keydown',e=>{\
+if(e.key!=='Escape')return;\
+for(let p of document.querySelectorAll('details.popover[open]'))p.open=false;\
+});\
 ";
 
 /// Referenced so the kind classes above stay tied to the enum: adding
@@ -1308,6 +1386,35 @@ async fn delete_trip(
     check_csrf(&state, &headers, &form.csrf)?;
     with_store(&state, |store, _| edit::delete(store, &id))?;
     Ok(redirect(&state, "/"))
+}
+
+#[derive(Deserialize)]
+struct RemoveForm {
+    #[serde(flatten)]
+    csrf: Csrf,
+    reservation: String,
+}
+
+async fn remove_reservation(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Form(form): Form<RemoveForm>,
+) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
+    with_store(&state, |store, _| {
+        edit::remove_reservation(store, &id, &form.reservation)
+    })?;
+    // If the removal emptied the trip, the record is gone; the show
+    // handler will either redirect back to an inferred version or
+    // 404. Sending the browser back to the trip is the right thing
+    // either way - a 404 is honest, and an inferred trip is what the
+    // user expects to see after nudging one booking out.
+    let target = match state.trips()?.iter().any(|t| t.id == id) {
+        true => format!("/trip/{id}"),
+        false => "/".to_string(),
+    };
+    Ok(redirect(&state, &target))
 }
 
 #[derive(Deserialize)]

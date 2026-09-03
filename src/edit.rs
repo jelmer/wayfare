@@ -206,14 +206,19 @@ pub fn move_reservations(
             }
         }
         target.reservations.push(reservation.clone());
+        // A reservation being filed on purpose is no longer an orphan.
+        store.unorphan(reservation)?;
     }
 
     store.save(target)
 }
 
-/// Take a reservation off a stored trip. A trip that loses its last
-/// reservation is dropped rather than left as an empty record - the
-/// same rule [`move_reservations`] applies to a source trip.
+/// Take a reservation off a stored trip and orphan it, so the
+/// grouper won't sweep it back in on the next run.
+///
+/// A trip that loses its last reservation is dropped rather than left
+/// as an empty record - the same rule [`move_reservations`] applies
+/// to a source trip.
 pub fn remove_reservation(store: &mut Store, trip_id: &str, reservation: &str) -> Result<()> {
     let mut trip = store
         .get(trip_id)
@@ -225,9 +230,10 @@ pub fn remove_reservation(store: &mut Store, trip_id: &str, reservation: &str) -
         bail!("trip {trip_id} does not hold reservation {reservation}");
     }
     match trip.reservations.is_empty() {
-        true => store.delete(trip_id),
-        false => store.save(trip),
+        true => store.delete(trip_id)?,
+        false => store.save(trip)?,
     }
+    store.orphan(reservation)
 }
 
 /// Combine trips into the first one named, which keeps its id so any
@@ -335,7 +341,11 @@ pub fn split(
     stored.destinations.clear();
 
     store.save(stored)?;
-    store.save(new)
+    store.save(new)?;
+    for reservation in reservations {
+        store.unorphan(reservation)?;
+    }
+    Ok(())
 }
 
 /// First and last date covered by some segments.

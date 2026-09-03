@@ -529,7 +529,10 @@ pub fn group(scan: &Scan, ctx: &Grouper) -> Vec<Trip> {
 /// been written.
 pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
     let mut tickets = tickets_by_number(&scan.tickets);
-    let claimed = store.claimed();
+    // Orphaned reservations count as "already handled" for the
+    // grouper's purposes: they must not surface in an inferred trip.
+    let mut hidden = store.claimed();
+    hidden.extend(store.orphans().iter().map(String::as_str));
 
     // Stored trips first, so their reservations don't also get
     // inferred into some other trip.
@@ -555,7 +558,7 @@ pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
         });
     }
 
-    let mut inferred = infer(scan, ctx, &claimed, &mut tickets);
+    let mut inferred = infer(scan, ctx, &hidden, &mut tickets);
     trips.append(&mut inferred);
 
     // Newest first: the trip you care about is usually the next one.
@@ -580,10 +583,13 @@ pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
 pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip>> {
     // A booking that falls inside an existing trip joins it, even
     // when it wouldn't make a trip by itself - a hotel arriving days
-    // after the flight it belongs with.
-    let claimed: BTreeSet<&str> = store.claimed();
+    // after the flight it belongs with. Orphans count as handled:
+    // a reservation the user has taken off a trip must not be
+    // absorbed back into it, or the removal wouldn't stick.
+    let mut hidden: BTreeSet<&str> = store.claimed();
+    hidden.extend(store.orphans().iter().map(String::as_str));
     let mut additions: HashMap<String, Vec<String>> = HashMap::new();
-    for (segment, id) in strays(scan, store, ctx, &claimed) {
+    for (segment, id) in strays(scan, store, ctx, &hidden) {
         additions
             .entry(id)
             .or_default()
@@ -1968,6 +1974,48 @@ mod tests {
         assert_eq!(trips.len(), 2, "the split must survive: {trips:?}");
         assert_eq!(store.get(&first).unwrap().reservations, vec![a_source]);
         assert_eq!(store.get("side-trip").unwrap().reservations, vec![b_source]);
+    }
+
+    /// A reservation the user has orphaned must not be swept back into
+    /// any trip on the next run, even one whose dates would otherwise
+    /// pull it in as a stray.
+    #[test]
+    fn an_orphaned_reservation_stays_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+
+        let flight = travel(
+            "F",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let hotel = stay("H", "Hotel", "2026-05-14", "2026-05-17");
+        let hotel_source = hotel.source.clone();
+        let scan = scan_of(vec![flight, hotel], Vec::new());
+
+        // First run groups the flight and the hotel together.
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 1);
+        let id = trips[0].id.clone();
+        assert!(
+            store.get(&id).unwrap().reservations.contains(&hotel_source),
+            "hotel should have joined on first run"
+        );
+
+        // Orphan the hotel and take it off the trip.
+        let mut without_hotel = store.get(&id).cloned().unwrap();
+        without_hotel.reservations.retain(|r| r != &hotel_source);
+        store.save(without_hotel).unwrap();
+        store.orphan(&hotel_source).unwrap();
+
+        // Re-running must leave that decision alone.
+        persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert!(
+            !store.get(&id).unwrap().reservations.contains(&hotel_source),
+            "the hotel was orphaned; persist re-added it"
+        );
     }
 
     /// Nothing new means nothing written, so an ordinary page load
