@@ -88,6 +88,7 @@ fn app_based(root: &Path, base_path: &str) -> axum::Router {
         user: Default::default(),
         base_path: base_path.to_string(),
         csrf: Default::default(),
+        flight_status: None,
     })
 }
 
@@ -198,6 +199,7 @@ async fn trip_page_shows_the_party_and_the_bookings() {
         },
         base_path: String::new(),
         csrf: Default::default(),
+        flight_status: None,
     });
     let (status, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
@@ -262,6 +264,7 @@ async fn other_travellers_bookings_hide_and_reveal() {
             },
             base_path: String::new(),
             csrf: Default::default(),
+            flight_status: None,
         })
     };
 
@@ -329,6 +332,7 @@ async fn a_ticket_for_someone_else_is_labelled() {
         },
         base_path: String::new(),
         csrf: Default::default(),
+        flight_status: None,
     });
     let (_, body) = get_text_with(app, "/trip/2026-05-lisbon?others=1").await;
     assert!(
@@ -987,6 +991,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         user: Default::default(),
         base_path: String::new(),
         csrf: Default::default(),
+        flight_status: None,
     });
     let (status, body, _) = get_with(read_only, "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
@@ -1001,6 +1006,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         user: Default::default(),
         base_path: String::new(),
         csrf: Default::default(),
+        flight_status: None,
     });
     let response = read_only
         .oneshot(
@@ -1237,6 +1243,168 @@ async fn an_empty_query_returns_every_trip() {
 }
 
 /// Every edit form must carry a token, or the button silently fails.
+/// A flight in the near future gets a live-status pill on the trip
+/// page, driven by the configured provider.
+#[tokio::test]
+async fn trip_page_shows_a_flight_status_pill() {
+    use chrono::Utc;
+    use std::sync::Arc;
+    use tripmate::flight_status::{Provider, Service, State, Status};
+
+    let tmp = tempfile::tempdir().unwrap();
+    // A flight scheduled about two hours from now, so it always
+    // falls within the default 24h lookahead window regardless of
+    // when the test runs.
+    let now = Utc::now();
+    let departs = now + chrono::Duration::hours(2);
+    let arrives = departs + chrono::Duration::hours(3);
+    let date = departs.format("%Y-%m-%d").to_string();
+    write(
+        tmp.path(),
+        &format!("reservations/{}/klm-live-{}.json", departs.format("%Y"), date),
+        format!(
+            r#"{{"@type":"FlightReservation","reservationNumber":"LIVE01",
+                "reservationFor":{{"flightNumber":"1023",
+                  "airline":{{"iataCode":"KL","name":"KLM"}},
+                  "departureAirport":{{"iataCode":"AMS","address":{{"addressLocality":"Amsterdam"}}}},
+                  "arrivalAirport":{{"iataCode":"LIS","address":{{"addressLocality":"Lisbon"}}}},
+                  "departureTime":"{}",
+                  "arrivalTime":"{}"}}}}"#,
+            departs.to_rfc3339(),
+            arrives.to_rfc3339(),
+        )
+        .as_bytes(),
+    );
+
+    struct Stub {
+        response: Status,
+    }
+    #[async_trait::async_trait]
+    impl Provider for Stub {
+        async fn fetch(
+            &self,
+            _flight_number: &str,
+            _date: chrono::NaiveDate,
+            _origin_iata: Option<&str>,
+        ) -> anyhow::Result<Option<Status>> {
+            Ok(Some(self.response.clone()))
+        }
+    }
+
+    let status = Status {
+        state: State::Delayed,
+        scheduled_departure: Some(departs.with_timezone(&Utc)),
+        actual_departure: Some(departs.with_timezone(&Utc) + chrono::Duration::minutes(25)),
+        scheduled_arrival: Some(arrives.with_timezone(&Utc)),
+        actual_arrival: None,
+        departure_terminal: Some("2".to_string()),
+        departure_gate: Some("D7".to_string()),
+        arrival_terminal: None,
+        arrival_gate: None,
+        fetched_at: now,
+    };
+    let cache = tempfile::tempdir().unwrap();
+    let service = Service::with_provider(
+        Box::new(Stub { response: status }),
+        cache.path().to_path_buf(),
+        10,
+        24,
+    );
+
+    let app = router(AppState {
+        trips_dir: Some(tmp.path().join("trips")),
+        reservations_dir: Some(tmp.path().join("reservations")),
+        tickets_dir: Some(tmp.path().join("tickets")),
+        grouping: Grouper::default(),
+        user: Default::default(),
+        base_path: String::new(),
+        csrf: Default::default(),
+        flight_status: Some(Arc::new(service)),
+    });
+
+    // The trip id is derived from the flight's date, so build the
+    // URL from the same date the fixture used.
+    let month = departs.format("%Y-%m").to_string();
+    let uri = format!("/trip/{month}-lisbon");
+    let (status_code, body) = get_text_with(app, &uri).await;
+    assert_eq!(status_code, StatusCode::OK, "{body}");
+    assert!(body.contains("status-delayed"), "no pill: {body}");
+    assert!(body.contains("Delayed"), "no label: {body}");
+    assert!(body.contains("Departing 25m late"), "no delay text: {body}");
+    assert!(body.contains("Terminal 2"), "no terminal: {body}");
+    assert!(body.contains("Gate D7"), "no gate: {body}");
+}
+
+/// A flight far outside the lookahead window doesn't get a pill,
+/// even when a provider is configured: the API isn't called and the
+/// page renders as it did without the feature.
+#[tokio::test]
+async fn distant_flights_get_no_pill() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tripmate::flight_status::{Provider, Service, Status};
+
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    struct Counting {
+        calls: AtomicU32,
+    }
+    #[async_trait::async_trait]
+    impl Provider for Counting {
+        async fn fetch(
+            &self,
+            _flight_number: &str,
+            _date: chrono::NaiveDate,
+            _origin_iata: Option<&str>,
+        ) -> anyhow::Result<Option<Status>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+    let stub = Arc::new(Counting {
+        calls: AtomicU32::new(0),
+    });
+    struct Wrap(Arc<Counting>);
+    #[async_trait::async_trait]
+    impl Provider for Wrap {
+        async fn fetch(
+            &self,
+            fno: &str,
+            date: chrono::NaiveDate,
+            iata: Option<&str>,
+        ) -> anyhow::Result<Option<Status>> {
+            self.0.fetch(fno, date, iata).await
+        }
+    }
+    let cache = tempfile::tempdir().unwrap();
+    let service = Service::with_provider(
+        Box::new(Wrap(stub.clone())),
+        cache.path().to_path_buf(),
+        10,
+        24,
+    );
+
+    let app = router(AppState {
+        trips_dir: Some(tmp.path().join("trips")),
+        reservations_dir: Some(tmp.path().join("reservations")),
+        tickets_dir: Some(tmp.path().join("tickets")),
+        grouping: Grouper::default(),
+        user: Default::default(),
+        base_path: String::new(),
+        csrf: Default::default(),
+        flight_status: Some(Arc::new(service)),
+    });
+    let (code, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(!body.contains("class=\"status "), "pill leaked in: {body}");
+    assert_eq!(
+        stub.calls.load(Ordering::SeqCst),
+        0,
+        "provider called for out-of-window flights",
+    );
+}
+
 /// The read-only search form on the index is exempt: a GET form
 /// doesn't change state, so cross-site posts don't apply.
 #[tokio::test]
