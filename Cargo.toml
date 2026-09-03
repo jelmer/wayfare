@@ -30,8 +30,8 @@ hmac = "0.12"
 subtle = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tower-service = "0.3"
-# HTTP client for the flight-status feature. rustls to avoid dragging
-# in OpenSSL for what is otherwise a leaf dependency.
+# HTTP client for the flight-status and geocode features. rustls to
+# avoid dragging in OpenSSL for what is otherwise a leaf dependency.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 # async_trait for the Provider trait: async fns aren't yet stable in
 # object-safe traits without it.
