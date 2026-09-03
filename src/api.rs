@@ -323,6 +323,9 @@ struct ApiStats {
     flights_unknown_route: usize,
     distance_km: u64,
     countries: Vec<String>,
+    /// Cost per currency (ISO 4217 code -> amount). Kept separate
+    /// rather than summed at a live rate so the numbers stay stable.
+    cost: std::collections::BTreeMap<String, f64>,
 }
 
 impl From<Totals> for ApiStats {
@@ -334,6 +337,7 @@ impl From<Totals> for ApiStats {
             flights_unknown_route: t.flights_unknown_route,
             distance_km: t.distance_km,
             countries: t.countries.into_iter().collect(),
+            cost: t.cost,
         }
     }
 }

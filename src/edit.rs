@@ -206,14 +206,19 @@ pub fn move_reservations(
             }
         }
         target.reservations.push(reservation.clone());
+        // A reservation being filed on purpose is no longer an orphan.
+        store.unorphan(reservation)?;
     }
 
     store.save(target)
 }
 
-/// Take a reservation off a stored trip. A trip that loses its last
-/// reservation is dropped rather than left as an empty record - the
-/// same rule [`move_reservations`] applies to a source trip.
+/// Take a reservation off a stored trip and orphan it, so the
+/// grouper won't sweep it back in on the next run.
+///
+/// A trip that loses its last reservation is dropped rather than left
+/// as an empty record - the same rule [`move_reservations`] applies
+/// to a source trip.
 pub fn remove_reservation(store: &mut Store, trip_id: &str, reservation: &str) -> Result<()> {
     let mut trip = store
         .get(trip_id)
@@ -225,9 +230,10 @@ pub fn remove_reservation(store: &mut Store, trip_id: &str, reservation: &str) -
         bail!("trip {trip_id} does not hold reservation {reservation}");
     }
     match trip.reservations.is_empty() {
-        true => store.delete(trip_id),
-        false => store.save(trip),
+        true => store.delete(trip_id)?,
+        false => store.save(trip)?,
     }
+    store.orphan(reservation)
 }
 
 /// Combine trips into the first one named, which keeps its id so any
@@ -274,14 +280,19 @@ pub fn merge(
 }
 
 /// Split reservations out of a trip into a new one.
+///
+/// A `None` id asks for one to be generated - the same
+/// `YYYY-MM-{destination}` shape the grouper gives an inferred trip,
+/// so a split-off booking gets an id that matches the rest of the
+/// store and the caller doesn't have to invent one.
 pub fn split(
     store: &mut Store,
     trips: &[Trip],
     from: &str,
     reservations: &[String],
-    id: &str,
+    id: Option<&str>,
     name: Option<&str>,
-) -> Result<()> {
+) -> Result<String> {
     if reservations.is_empty() {
         bail!("splitting takes at least one reservation");
     }
@@ -311,9 +322,14 @@ pub fn split(
         .filter(|s| !reservations.iter().any(|r| r == &s.source))
         .collect();
 
+    let new_id = match id {
+        Some(id) => id.to_string(),
+        None => crate::trip::default_id(source, &moved, trips),
+    };
+
     let (new_start, new_end) = span(&moved);
     let new = StoredTrip {
-        id: id.to_string(),
+        id: new_id.clone(),
         name: name
             .map(str::trim)
             .filter(|n| !n.is_empty())
@@ -335,7 +351,11 @@ pub fn split(
     stored.destinations.clear();
 
     store.save(stored)?;
-    store.save(new)
+    store.save(new)?;
+    for reservation in reservations {
+        store.unorphan(reservation)?;
+    }
+    Ok(new_id)
 }
 
 /// First and last date covered by some segments.

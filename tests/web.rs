@@ -151,6 +151,36 @@ async fn trip_page_shows_every_segment_on_its_day() {
     assert!(body.contains("XK9P2R"), "{body}");
 }
 
+/// Enriched fields - seat, cabin, price, room counts - show up on
+/// the timeline and in the totals panel.
+#[tokio::test]
+async fn enriched_fields_reach_the_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/train-2026-05-14.json",
+        br#"{"@type":"TrainReservation","reservationNumber":"HZJQMT",
+            "totalPrice":{"price":108.00,"priceCurrency":"EUR"},
+            "ticketedSeat":{"seatNumber":"43","seatSection":"4","seatingType":"Standard"},
+            "reservationFor":{"@type":"TrainTrip",
+              "provider":{"@type":"Organization","name":"Eurostar"},
+              "departureStation":{"name":"London St Pancras"},
+              "arrivalStation":{"name":"Rotterdam Centraal"},
+              "departureTime":"2026-05-14T18:04:00+01:00",
+              "arrivalTime":"2026-05-14T22:32:00+02:00"}}"#,
+    );
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(body.contains("Seat 43 (Coach 4, Standard)"), "{body}");
+    assert!(body.contains("\u{20ac}108"), "no euro price: {body}");
+
+    let (_, index) = get_text(tmp.path(), "/").await;
+    // Totals panel picks up the €108, still under a Cost row.
+    assert!(index.contains("Cost"), "{index}");
+    assert!(index.contains("\u{20ac}108"), "{index}");
+}
+
 /// A booking made for a party lists every traveller once on the trip
 /// page, and gathers the shared PNR's legs under one entry.
 #[tokio::test]
@@ -669,6 +699,57 @@ async fn an_unknown_trip_is_not_found_rather_than_a_server_error() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// The move dropdown carries a "Create new trip" sentinel; picking
+/// it splits the reservation out into a freshly generated trip
+/// rather than filing it into an existing one.
+#[tokio::test]
+async fn move_to_new_trip_splits_the_reservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let app = session(tmp.path());
+    post_on(&app, "/trip/2026-05-lisbon/update", "").await;
+
+    let (status, location) = post_on(
+        &app,
+        "/move",
+        "reservation=2026/hotel-alegria-h-55120.json&to=:new",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let target = location.expect("redirect target");
+    assert!(target.starts_with("/trip/2026-05-"), "{target}");
+    let new_id = target.trim_start_matches("/trip/");
+    assert!(
+        tmp.path().join(format!("trips/{new_id}.yaml")).exists(),
+        "split trip file missing: {new_id}"
+    );
+    let stored = fs::read_to_string(tmp.path().join("trips/2026-05-lisbon.yaml")).unwrap();
+    assert!(
+        !stored.contains("hotel-alegria-h-55120.json"),
+        "hotel still on source trip: {stored}"
+    );
+}
+
+/// The move popover carries one dropdown, with a "Create new trip"
+/// option instead of a separate split form.
+#[tokio::test]
+async fn the_move_dropdown_offers_a_create_new_trip_option() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(
+        body.contains(">Create new trip</option>"),
+        "no create-new-trip option: {body}"
+    );
+    // The old separate split form is gone.
+    assert!(
+        !body.contains("action=\"/trip/2026-05-lisbon/split\""),
+        "stale split form remains: {body}"
+    );
+}
+
 /// The select carries a blank placeholder; submitting it shouldn't
 /// be read as a trip named "".
 #[tokio::test]
@@ -683,6 +764,173 @@ async fn moving_without_a_target_is_rejected() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Removing a booking from a stored trip drops it from the record and
+/// leaves the mail archive alone. If the trip loses its last booking,
+/// it disappears and the redirect goes home rather than to a 404.
+#[tokio::test]
+async fn removing_a_reservation_takes_it_off_the_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let app = session(tmp.path());
+    post_on(&app, "/trip/2026-05-lisbon/update", "").await;
+
+    let (status, location) = post_on(
+        &app,
+        "/trip/2026-05-lisbon/remove",
+        "reservation=2026/hotel-alegria-h-55120.json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/trip/2026-05-lisbon"));
+
+    let stored = fs::read_to_string(tmp.path().join("trips/2026-05-lisbon.yaml")).unwrap();
+    assert!(
+        !stored.contains("hotel-alegria-h-55120.json"),
+        "reservation still stored: {stored}"
+    );
+    assert!(
+        tmp.path()
+            .join("reservations/2026/hotel-alegria-h-55120.json")
+            .exists(),
+        "mail archive should be untouched"
+    );
+}
+
+/// The trip page renders one icon-only button per action rather than a
+/// full inline form: no `<select name=to>` in the timeline, no split
+/// input either. The forms still exist, just tucked into a popover.
+#[tokio::test]
+async fn segment_actions_are_icons_not_inline_forms() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // A second stored trip so the Move popover has a target to offer.
+    write(
+        tmp.path(),
+        "reservations/2026/other-2026-08-01.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"OTH",
+            "reservationFor":{"flightNumber":"1",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"CDG"},
+              "departureTime":"2026-08-01T09:00:00+02:00",
+              "arrivalTime":"2026-08-01T10:15:00+02:00"}}"#,
+    );
+    post(tmp.path(), "/trip/2026-05-lisbon/update", "").await;
+
+    let (status, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("class=actions"), "no icon row: {body}");
+    assert!(
+        body.contains("<details class=popover>"),
+        "no popover wrapper: {body}"
+    );
+    // The popover carries the Move and Remove forms; the timeline
+    // itself no longer holds a bare Move-to select.
+    assert!(body.contains("action=\"/move\""), "{body}");
+    assert!(
+        body.contains("action=\"/trip/2026-05-lisbon/remove\""),
+        "{body}"
+    );
+    // The old bare-inline form should be gone from the segments.
+    assert!(!body.contains("class=inline"), "{body}");
+    assert!(!body.contains("Move to..."), "{body}");
+}
+
+/// The trip-metadata form now lives in an Edit popover in the header
+/// rather than a panel below the timeline. The old panel is gone.
+#[tokio::test]
+async fn trip_editing_is_a_header_popover() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(body.contains("aria-label=\"Edit\""), "no edit icon: {body}");
+    assert!(
+        body.contains("action=\"/trip/2026-05-lisbon/update\""),
+        "no edit form: {body}"
+    );
+    // No inline Edit panel below the timeline.
+    assert!(
+        !body.contains("<h2>Edit</h2>"),
+        "edit panel remains: {body}"
+    );
+    // The form fields still all render inside the popover.
+    for field in ["name=name", "name=destinations", "name=start", "name=end"] {
+        assert!(body.contains(field), "field {field} missing: {body}");
+    }
+}
+
+/// The New trip icon sits at the top of the index page rather than
+/// as a bare form at the bottom. The old inline `<h2>New trip</h2>`
+/// section should be gone.
+#[tokio::test]
+async fn new_trip_is_a_header_popover_on_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/").await;
+    assert!(
+        body.contains("aria-label=\"New trip\""),
+        "no new-trip icon: {body}"
+    );
+    assert!(
+        body.contains("action=\"/create\""),
+        "no create form: {body}"
+    );
+    assert!(
+        !body.contains("<h2>New trip</h2>"),
+        "old new-trip section remains: {body}"
+    );
+}
+
+/// Delete lives in the trip header: a trash icon next to the merge
+/// popover, opening a small confirmation popover rather than a full
+/// form at the bottom of the page.
+#[tokio::test]
+async fn delete_is_a_header_popover() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(
+        body.contains("aria-label=\"Delete\""),
+        "no delete icon: {body}"
+    );
+    assert!(
+        body.contains("action=\"/trip/2026-05-lisbon/delete\""),
+        "no delete form: {body}"
+    );
+}
+
+/// Merge lives in the trip header, not as a form dropped at the
+/// bottom of the page: a popover next to the ical link.
+#[tokio::test]
+async fn merge_is_a_header_popover_not_an_inline_form() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/other-2026-08-01.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"OTH",
+            "reservationFor":{"flightNumber":"1",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"CDG"},
+              "departureTime":"2026-08-01T09:00:00+02:00",
+              "arrivalTime":"2026-08-01T10:15:00+02:00"}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("class=\"popover header-popover\""),
+        "no header popover: {body}"
+    );
+    // Merge form still points at /merge, just from the popover.
+    assert!(body.contains("action=\"/merge\""), "{body}");
 }
 
 #[tokio::test]
@@ -710,6 +958,8 @@ async fn edit_routes_reject_get() {
     for uri in [
         "/trip/2026-05-lisbon/delete",
         "/trip/2026-05-lisbon/update",
+        "/trip/2026-05-lisbon/remove",
+        "/move",
         "/merge",
         "/create",
     ] {

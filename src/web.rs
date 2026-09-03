@@ -2,8 +2,10 @@
 //!
 //! Reading: a list of trips, one trip's timeline, and the raw bytes of
 //! a ticket blob. Editing: the same operations the CLI offers, as
-//! plain forms. Everything is rendered server-side; there is no
-//! JavaScript and no build step, which keeps the whole thing a single
+//! plain forms. Pages are rendered server-side with a small enhancing
+//! script that turns the per-trip and per-segment `<details>` blocks
+//! into floating popovers; with JavaScript off, they still open
+//! inline. There is no build step - the whole thing is a single
 //! binary pointed at a few directories.
 //!
 //! Edits are POST-only and redirect afterwards, so a reload can't
@@ -36,7 +38,7 @@ use tracing::warn;
 
 use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
-use crate::model::{Segment, SegmentKind};
+use crate::model::{Money, Seat, Segment, SegmentKind};
 use crate::stats::Totals;
 use crate::store::{self, Reservations, Ticket};
 use crate::trip::{self, Booking, Grouper, Layover, Trip, format_duration};
@@ -189,7 +191,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ticket/:slug", get(ticket))
         .route("/trip/:id/update", post(update_trip))
         .route("/trip/:id/delete", post(delete_trip))
-        .route("/trip/:id/split", post(split_trip))
+        .route("/trip/:id/remove", post(remove_reservation))
         .route("/move", post(move_reservation))
         .route("/merge", post(merge_trips))
         .route("/create", post(create_trip))
@@ -357,7 +359,14 @@ async fn index(
     let (upcoming, past) = trip::partition(trips, Utc::now());
 
     let mut body = String::new();
-    body.push_str("<h1>Trips</h1>");
+    let heading_actions = match state.editable() {
+        true => format!(
+            " <span class=header-actions>{}</span>",
+            new_trip_popover(&state)
+        ),
+        false => String::new(),
+    };
+    let _ = write!(body, "<h1>Trips{heading_actions}</h1>");
     body.push_str(&search_form(&query, &state));
 
     if upcoming.is_empty() && past.is_empty() {
@@ -386,24 +395,29 @@ async fn index(
         body.push_str("<h2>Totals</h2>");
         body.push_str(&totals_panel(upcoming.iter().chain(past.iter())));
     }
-    if state.editable() && trimmed.is_empty() {
-        let _ = write!(
-            body,
-            "<h2>New trip</h2><div class=edit>\
-             <form method=post action=\"{action}\" class=fields>{csrf}\
-             <p class=note>An empty trip to fill in later. Bookings are moved into \
-             it from their own pages.</p>\
-             <label>Id<input name=id required placeholder=\"2027-01-japan\"></label>\
-             <label>Name<input name=name></label>\
-             <label>Destinations<input name=destinations placeholder=\"comma separated\"></label>\
-             <label>Start<input name=start type=date required></label>\
-             <label>End<input name=end type=date required></label>\
-             <button type=submit>Create</button></form></div>",
-            action = esc(&state.url("/create")),
-            csrf = state.csrf_field(),
-        );
-    }
     Ok(Html(page("Trips", &body)))
+}
+
+/// The "New trip" icon on the index. Same shape as the trip-header
+/// popovers: a `<details>` whose summary is the icon and whose body
+/// holds the form.
+fn new_trip_popover(state: &AppState) -> String {
+    format!(
+        "<details class=\"popover header-popover anchor-left\">\
+         <summary class=iconbtn title=\"New trip\" aria-label=\"New trip\">&#x2B;</summary>\
+         <div class=popup>\
+         <form method=post action=\"{action}\" class=fields>{csrf}\
+         <p class=note>An empty trip to fill in later. Bookings are moved into it \
+         from their own pages.</p>\
+         <label>Id<input name=id required placeholder=\"2027-01-japan\"></label>\
+         <label>Name<input name=name></label>\
+         <label>Destinations<input name=destinations placeholder=\"comma separated\"></label>\
+         <label>Start<input name=start type=date required></label>\
+         <label>End<input name=end type=date required></label>\
+         <button type=submit>Create</button></form></div></details>",
+        action = esc(&state.url("/create")),
+        csrf = state.csrf_field(),
+    )
 }
 
 fn trip_list(trips: &[Trip], state: &AppState) -> String {
@@ -482,6 +496,25 @@ fn totals_panel<'a>(trips: impl IntoIterator<Item = &'a Trip>) -> String {
             format!("{} ({})", list.len(), list.join(", "))
         },
     );
+    if !t.cost.is_empty() {
+        // Per-currency because converting through a live rate would
+        // drift; the recorded numbers stay stable this way.
+        let parts: Vec<String> = t
+            .cost
+            .iter()
+            .map(|(currency, amount)| {
+                price_label(&Money {
+                    amount: *amount,
+                    currency: currency.clone(),
+                })
+            })
+            .collect();
+        let _ = write!(
+            out,
+            "<div><dt>Cost</dt><dd>{}</dd></div>",
+            esc(&parts.join(", "))
+        );
+    }
     out.push_str("</dl>");
     out
 }
@@ -589,11 +622,26 @@ async fn show_trip(
     };
     let (yours, others) = trip.party_split(&state.user);
     let party_line = party_subtitle(&yours, &others);
+    let actions = match state.editable() {
+        true => {
+            let icons = format!(
+                "{edit}{merge}{delete}",
+                edit = edit_popover(trip, &state),
+                merge = merge_popover(trip, &trips, &state),
+                delete = delete_popover(trip, &state),
+            );
+            match icons.is_empty() {
+                true => String::new(),
+                false => format!(" &middot; <span class=header-actions>{icons}</span>"),
+            }
+        }
+        false => String::new(),
+    };
     let _ = write!(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
          <h1>{title}</h1><p class=subtitle>{dates}{countdown} &middot; \
-         <a href=\"{ical}\" class=ical>Add to calendar</a>{party_line}</p>",
+         <a href=\"{ical}\" class=ical>Export iCal</a>{party_line}{actions}</p>",
         home = esc(&state.url("/")),
         title = esc(&trip.title()),
         dates = esc(&date_range(trip.start_date(), trip.end_date())),
@@ -657,10 +705,6 @@ async fn show_trip(
         body.push_str(&bookings_panel(&visible_bookings));
     }
 
-    if state.editable() {
-        body.push_str(&edit_controls(trip, &trips, &state));
-    }
-
     // Tickets whose booking reference matches no segment on this trip
     // still belong to it, and would otherwise be invisible.
     let orphans: Vec<&Ticket> = trip
@@ -683,22 +727,21 @@ async fn show_trip(
     Ok(Html(page(&trip.title(), &body)))
 }
 
-/// The edit panel: rename, merge into another trip, and delete.
-///
-/// Everything is a plain form. The page has no JavaScript, and a POST
-/// with a redirect afterwards means a reload can't repeat an edit.
-fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
-    let mut out = String::from("<h2>Edit</h2><div class=edit>");
-
-    let _ = write!(
-        out,
-        "<form method=post action=\"{action}\" class=fields>{csrf}\
+/// The trip-metadata editor as a header popover: rename, set the
+/// destinations, adjust the dates. Sits with the other trip icons in
+/// the subtitle so the read view isn't cluttered by an edit panel.
+fn edit_popover(trip: &Trip, state: &AppState) -> String {
+    format!(
+        "<details class=\"popover header-popover\">\
+         <summary class=iconbtn title=\"Edit trip\" aria-label=\"Edit\">&#x270E;</summary>\
+         <div class=popup>\
+         <form method=post action=\"{action}\" class=fields>{csrf}\
          <label>Name<input name=name value=\"{name}\" placeholder=\"{placeholder}\"></label>\
          <label>Destinations<input name=destinations value=\"{destinations}\" \
          placeholder=\"comma separated\"></label>\
          <label>Start<input name=start type=date value=\"{start}\"></label>\
          <label>End<input name=end type=date value=\"{end}\"></label>\
-         <button type=submit>Save</button></form>",
+         <button type=submit>Save</button></form></div></details>",
         action = esc(&state.url(&format!("/trip/{}/update", trip.id))),
         csrf = state.csrf_field(),
         name = esc(trip
@@ -710,38 +753,52 @@ fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
         destinations = esc(&trip.destinations().join(", ")),
         start = esc(&trip.start_date().to_string()),
         end = esc(&trip.end_date().to_string()),
-    );
+    )
+}
 
-    // Merge is offered against every other trip; nearby ones first,
-    // since those are the ones usually worth combining.
+/// The merge icon in the trip header, and the popover holding the
+/// merge form. Same shape as the per-segment actions: `<details>` for
+/// the no-JS case, promoted to a floating popover by the page script.
+fn merge_popover(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
     let others = neighbours(trip, trips);
-    if !others.is_empty() {
-        let _ = write!(
-            out,
-            "<form method=post action=\"{action}\" class=fields>{csrf}\
-             <input type=hidden name=into value=\"{into}\">\
-             <label>Merge in<select name=from>{options}</select></label>\
-             <button type=submit>Merge</button></form>",
-            action = esc(&state.url("/merge")),
-            csrf = state.csrf_field(),
-            into = esc(&trip.id),
-            options = trip_options(&others),
-        );
+    if others.is_empty() {
+        return String::new();
     }
+    format!(
+        "<details class=\"popover header-popover\">\
+         <summary class=iconbtn title=\"Merge in another trip\" aria-label=\"Merge\">\
+         &#x22C8;</summary><div class=popup>\
+         <form method=post action=\"{action}\" class=fields>{csrf}\
+         <input type=hidden name=into value=\"{into}\">\
+         <label>Merge in<select name=from required>\
+         <option value=\"\">Pick a trip</option>{options}</select></label>\
+         <button type=submit>Merge</button></form></div></details>",
+        action = esc(&state.url("/merge")),
+        csrf = state.csrf_field(),
+        into = esc(&trip.id),
+        options = trip_options(&others),
+    )
+}
 
-    let _ = write!(
-        out,
-        "<form method=post action=\"{action}\" class=danger>{csrf}\
-         <p class=note>Deleting discards the name and dates set here. The bookings \
-         are regrouped from scratch, so a trip like this one will reappear. Nothing \
-         in the mail archive is touched.</p>\
-         <button type=submit>Delete this trip</button></form>",
+/// The trash icon in the trip header, with a confirmation popover.
+/// Only shown for stored trips: an inferred one has no record to
+/// forget, and `edit::delete` would fail with `no such trip`.
+fn delete_popover(trip: &Trip, state: &AppState) -> String {
+    if !trip.is_stored() {
+        return String::new();
+    }
+    format!(
+        "<details class=\"popover header-popover\">\
+         <summary class=\"iconbtn danger\" title=\"Delete this trip\" \
+         aria-label=\"Delete\">&#x1F5D1;</summary><div class=popup>\
+         <form method=post action=\"{action}\" class=\"fields danger\">{csrf}\
+         <p class=note>Discards the name and dates set here. The bookings \
+         are regrouped from scratch, so a trip like this one will reappear. \
+         Nothing in the mail archive is touched.</p>\
+         <button type=submit>Delete this trip</button></form></div></details>",
         action = esc(&state.url(&format!("/trip/{}/delete", trip.id))),
         csrf = state.csrf_field(),
-    );
-
-    out.push_str("</div>");
-    out
+    )
 }
 
 /// Other trips, closest in time first: a trip you want to merge with
@@ -781,6 +838,71 @@ fn layover_entry(layover: &Layover) -> String {
     )
 }
 
+/// Render a seat as a single note. Number is the anchor; coach/row
+/// and class are pulled in when the extractor has them.
+fn seat_label(seat: &Seat) -> String {
+    let mut head = match &seat.number {
+        Some(n) => format!("Seat {n}"),
+        None => "Seat".to_string(),
+    };
+    let extras: Vec<String> = [
+        seat.section.as_ref().map(|s| format!("Coach {s}")),
+        seat.row.as_ref().map(|r| format!("Row {r}")),
+        seat.class.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !extras.is_empty() {
+        head.push_str(" (");
+        head.push_str(&extras.join(", "));
+        head.push(')');
+    }
+    head
+}
+
+/// Room and guest counts on a lodging booking: "1 room, 2 adults".
+/// Renders whichever of the two are present; nothing when both are
+/// missing, so the caller can skip the note entirely.
+fn room_label(segment: &Segment) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(rooms) = segment.num_rooms {
+        parts.push(match rooms {
+            1 => "1 room".to_string(),
+            n => format!("{n} rooms"),
+        });
+    }
+    if let Some(adults) = segment.num_adults {
+        parts.push(match adults {
+            1 => "1 adult".to_string(),
+            n => format!("{n} adults"),
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// Format a price with a currency symbol when we recognise it and
+/// the ISO code otherwise. Trailing `.00` is dropped so a whole-number
+/// price reads cleanly.
+fn price_label(price: &Money) -> String {
+    let amount = if price.amount.fract() == 0.0 {
+        format!("{:.0}", price.amount)
+    } else {
+        format!("{:.2}", price.amount)
+    };
+    let symbol = match price.currency.as_str() {
+        "EUR" => Some("€"),
+        "GBP" => Some("£"),
+        "USD" => Some("$"),
+        "JPY" => Some("¥"),
+        _ => None,
+    };
+    match symbol {
+        Some(s) => format!("{s}{amount}"),
+        None => format!("{} {}", price.currency, amount),
+    }
+}
+
 fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
     let others_only = trip::is_others_only(segment, &state.user);
     let extra_class = if others_only { " for-others" } else { "" };
@@ -799,6 +921,9 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
             notes.push(esc(provider));
         }
     }
+    if let Some(cabin) = &segment.cabin {
+        notes.push(esc(cabin));
+    }
     if let Some(place) = segment
         .origin
         .as_ref()
@@ -806,6 +931,15 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
         && let Some(address) = &place.address
     {
         notes.push(esc(address));
+    }
+    if let Some(seat) = &segment.seat {
+        notes.push(esc(&seat_label(seat)));
+    }
+    if let Some(rooms) = room_label(segment) {
+        notes.push(esc(&rooms));
+    }
+    if let Some(price) = &segment.price {
+        notes.push(esc(&price_label(price)));
     }
     if let Some(number) = &segment.reservation_number {
         notes.push(format!("Ref <code>{}</code>", esc(number)));
@@ -840,37 +974,73 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
     // having put it in the wrong one, so it belongs on the booking
     // itself rather than in a separate panel.
     if state.editable() {
-        let others = neighbours(trip, trips);
-        if !others.is_empty() {
-            let _ = write!(
-                out,
-                "<form method=post action=\"{action}\" class=inline>{csrf}\
-                 <input type=hidden name=reservation value=\"{reservation}\">\
-                 <select name=to><option value=\"\">Move to...</option>{options}</select>\
-                 <button type=submit>Move</button></form>",
-                action = esc(&state.url("/move")),
-                csrf = state.csrf_field(),
-                reservation = esc(&segment.source),
-                options = trip_options(&others),
-            );
-        }
-        // Splitting is the same intent as moving, for when the trip
-        // to move to doesn't exist yet.
-        if trip.segments.len() > 1 {
-            let _ = write!(
-                out,
-                "<form method=post action=\"{action}\" class=inline>{csrf}\
-                 <input type=hidden name=reservation value=\"{reservation}\">\
-                 <input name=id required placeholder=\"new trip id\">\
-                 <button type=submit>Split out</button></form>",
-                action = esc(&state.url(&format!("/trip/{}/split", trip.id))),
-                csrf = state.csrf_field(),
-                reservation = esc(&segment.source),
-            );
-        }
+        out.push_str(&segment_actions(segment, trip, state, trips));
     }
 
     out.push_str("</div></li>");
+    out
+}
+
+/// The icon row and its popup forms. Each `<details>` is the popup;
+/// its `<summary>` is the icon. This works without JavaScript (it
+/// opens inline) and JS enhances it into a floating popover so it
+/// doesn't push the timeline around.
+fn segment_actions(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
+    let others = neighbours(trip, trips);
+    let can_move = !others.is_empty();
+    let can_split = trip.segments.len() > 1;
+    let can_remove = trip.is_stored();
+    if !can_move && !can_split && !can_remove {
+        return String::new();
+    }
+
+    let mut out = String::from("<div class=actions>");
+
+    if can_move || can_split {
+        // One dropdown covers both moving to an existing trip and
+        // splitting into a new one - "Create new trip" is a sentinel
+        // option the /move handler dispatches on.
+        let new_option = match can_split {
+            true => format!(
+                "<option value=\"{sentinel}\">Create new trip</option>",
+                sentinel = MOVE_TO_NEW_TRIP,
+            ),
+            false => String::new(),
+        };
+        let _ = write!(
+            out,
+            "<details class=popover><summary class=iconbtn title=\"Move to another trip\" \
+             aria-label=\"Move\">&#x279C;</summary><div class=popup>\
+             <form method=post action=\"{action}\" class=fields>{csrf}\
+             <input type=hidden name=reservation value=\"{reservation}\">\
+             <label>Move to<select name=to required>\
+             <option value=\"\">Pick a trip</option>{new_option}{options}</select></label>\
+             <button type=submit>Move</button></form></div></details>",
+            action = esc(&state.url("/move")),
+            csrf = state.csrf_field(),
+            reservation = esc(&segment.source),
+            options = trip_options(&others),
+        );
+    }
+
+    if can_remove {
+        let _ = write!(
+            out,
+            "<details class=popover><summary class=\"iconbtn danger\" \
+             title=\"Remove from this trip\" aria-label=\"Remove\">&#x2715;</summary>\
+             <div class=popup>\
+             <form method=post action=\"{action}\" class=\"fields danger\">{csrf}\
+             <input type=hidden name=reservation value=\"{reservation}\">\
+             <p class=note>Take this booking off the trip. It will stay off until you \
+             move it into one; the mail archive is untouched.</p>\
+             <button type=submit>Remove</button></form></div></details>",
+            action = esc(&state.url(&format!("/trip/{}/remove", trip.id))),
+            csrf = state.csrf_field(),
+            reservation = esc(&segment.source),
+        );
+    }
+
+    out.push_str("</div>");
     out
 }
 
@@ -1048,7 +1218,7 @@ fn page(title: &str, body: &str) -> String {
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width, initial-scale=1\">\
          <title>{title} - tripmate</title><style>{STYLE}</style></head>\
-         <body><main>{body}</main></body></html>",
+         <body><main>{body}</main><script>{SCRIPT}</script></body></html>",
         title = esc(title),
     )
 }
@@ -1127,12 +1297,49 @@ button{font:inherit;padding:.35rem .8rem;border:1px solid var(--line);border-rad
 background:var(--bg);color:var(--fg);cursor:pointer}\
 button:hover{border-color:var(--accent)}\
 .danger button{border-color:#a5544a;color:#c06a5e}\
-form.inline{display:flex;gap:.35rem;margin-top:.4rem;padding:0;border:0;background:none}\
-form.inline select,form.inline button{font-size:.8rem;padding:.15rem .4rem}\
+.actions{display:flex;gap:.25rem;margin-top:.4rem}\
+.popover{position:relative}\
+.iconbtn{display:inline-block;padding:.1rem .45rem;font-size:.9rem;line-height:1.2;color:var(--dim);background:none;border:1px solid transparent;border-radius:4px;cursor:pointer;user-select:none;list-style:none}\
+.iconbtn::-webkit-details-marker{display:none}\
+.iconbtn::marker{content:''}\
+.iconbtn:hover{color:var(--fg);border-color:var(--line);background:var(--card)}\
+.iconbtn.danger:hover{color:#c06a5e;border-color:#a5544a}\
+.popover[open]>.iconbtn{color:var(--fg);border-color:var(--line);background:var(--card)}\
+.popup{margin-top:.35rem;padding:.75rem .9rem;border:1px solid var(--line);border-radius:6px;background:var(--card)}\
+.popover.floating>.popup{position:absolute;top:100%;left:0;z-index:20;min-width:16rem;max-width:24rem;box-shadow:0 4px 14px rgba(0,0,0,.15)}\
+.header-actions{display:inline-flex;gap:.2rem;vertical-align:middle}\
+.header-popover{display:inline-block;vertical-align:middle}\
+.header-popover.floating>.popup{left:auto;right:0;max-width:30rem}\
+.header-popover.anchor-left.floating>.popup{left:0;right:auto}\
+.popup form.fields{display:flex;flex-wrap:wrap;gap:.5rem;align-items:flex-end;margin:0}\
+.popup form.fields+form.fields{margin-top:.55rem;padding-top:.55rem;border-top:1px solid var(--line)}\
+.popup .note{margin:0 0 .55rem;color:var(--dim);font-size:.85rem}\
+.popup label{display:flex;flex-direction:column;gap:.2rem;font-size:.8rem;color:var(--dim)}\
 .search{display:flex;gap:.4rem;margin:0 0 1rem}\
 .search label{flex:1;display:flex}\
 .search input{flex:1;width:100%;padding:.4rem .6rem}\
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}\
+";
+
+/// Turns the per-segment `<details>` popovers into floating popups:
+/// only one is open at a time, and a click or Escape outside closes
+/// them. Without this the popovers still work; they just expand
+/// inline and don't auto-close.
+const SCRIPT: &str = "\
+for(let p of document.querySelectorAll('details.popover'))p.classList.add('floating');\
+document.addEventListener('click',e=>{\
+for(let p of document.querySelectorAll('details.popover[open]'))\
+if(!p.contains(e.target))p.open=false;\
+});\
+document.addEventListener('toggle',e=>{\
+if(!e.target.matches('details.popover')||!e.target.open)return;\
+for(let p of document.querySelectorAll('details.popover[open]'))\
+if(p!==e.target)p.open=false;\
+},true);\
+document.addEventListener('keydown',e=>{\
+if(e.key!=='Escape')return;\
+for(let p of document.querySelectorAll('details.popover[open]'))p.open=false;\
+});\
 ";
 
 /// Referenced so the kind classes above stay tied to the enum: adding
@@ -1311,6 +1518,35 @@ async fn delete_trip(
 }
 
 #[derive(Deserialize)]
+struct RemoveForm {
+    #[serde(flatten)]
+    csrf: Csrf,
+    reservation: String,
+}
+
+async fn remove_reservation(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Form(form): Form<RemoveForm>,
+) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
+    with_store(&state, |store, _| {
+        edit::remove_reservation(store, &id, &form.reservation)
+    })?;
+    // If the removal emptied the trip, the record is gone; the show
+    // handler will either redirect back to an inferred version or
+    // 404. Sending the browser back to the trip is the right thing
+    // either way - a 404 is honest, and an inferred trip is what the
+    // user expects to see after nudging one booking out.
+    let target = match state.trips()?.iter().any(|t| t.id == id) {
+        true => format!("/trip/{id}"),
+        false => "/".to_string(),
+    };
+    Ok(redirect(&state, &target))
+}
+
+#[derive(Deserialize)]
 struct MoveForm {
     #[serde(flatten)]
     csrf: Csrf,
@@ -1318,30 +1554,66 @@ struct MoveForm {
     to: String,
 }
 
+/// Sentinel `to` value that asks the /move handler to split the
+/// reservation into a fresh trip rather than file it into an
+/// existing one. A leading `:` keeps it out of the valid trip id
+/// space (ids are ASCII alphanumeric plus `-` and `_`).
+const MOVE_TO_NEW_TRIP: &str = ":new";
+
 async fn move_reservation(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Form(form): Form<MoveForm>,
 ) -> Result<Response, Error> {
     check_csrf(&state, &headers, &form.csrf.csrf)?;
+    let to = form.to.trim();
     // The select carries a blank placeholder option; submitting it
     // means no trip was chosen.
-    if form.to.trim().is_empty() {
+    if to.is_empty() {
         return Err(Error(
             StatusCode::BAD_REQUEST,
             "pick a trip to move the booking to".to_string(),
         ));
     }
-    let to = form.to.clone();
-    with_store(&state, |store, trips| {
-        edit::move_reservations(
-            store,
-            trips,
-            std::slice::from_ref(&form.reservation),
-            &form.to,
-        )
-    })?;
-    Ok(redirect(&state, &format!("/trip/{to}")))
+    require_store(&state)?;
+    let (mut store, trips) = state.view()?;
+    let target = match to {
+        MOVE_TO_NEW_TRIP => {
+            let from = store
+                .trip_for(&form.reservation)
+                .map(|t| t.id.clone())
+                .or_else(|| {
+                    trips
+                        .iter()
+                        .find(|t| t.segments.iter().any(|s| s.source == form.reservation))
+                        .map(|t| t.id.clone())
+                })
+                .ok_or_else(|| {
+                    Error(
+                        StatusCode::BAD_REQUEST,
+                        format!("no trip holds {}", form.reservation),
+                    )
+                })?;
+            edit::split(
+                &mut store,
+                &trips,
+                &from,
+                std::slice::from_ref(&form.reservation),
+                None,
+                None,
+            )?
+        }
+        id => {
+            edit::move_reservations(
+                &mut store,
+                &trips,
+                std::slice::from_ref(&form.reservation),
+                id,
+            )?;
+            id.to_string()
+        }
+    };
+    Ok(redirect(&state, &format!("/trip/{target}")))
 }
 
 #[derive(Deserialize)]
@@ -1371,43 +1643,6 @@ async fn merge_trips(
         .map(|_| ())
     })?;
     Ok(redirect(&state, &format!("/trip/{into}")))
-}
-
-#[derive(Deserialize)]
-struct SplitForm {
-    #[serde(flatten)]
-    csrf: Csrf,
-    reservation: String,
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
-}
-
-async fn split_trip(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    headers: HeaderMap,
-    Form(form): Form<SplitForm>,
-) -> Result<Response, Error> {
-    check_csrf(&state, &headers, &form.csrf.csrf)?;
-    let new_id = form.id.trim().to_string();
-    if new_id.is_empty() {
-        return Err(Error(
-            StatusCode::BAD_REQUEST,
-            "the new trip needs an id".to_string(),
-        ));
-    }
-    with_store(&state, |store, trips| {
-        edit::split(
-            store,
-            trips,
-            &id,
-            std::slice::from_ref(&form.reservation),
-            &new_id,
-            form.name.as_deref(),
-        )
-    })?;
-    Ok(redirect(&state, &format!("/trip/{new_id}")))
 }
 
 #[derive(Deserialize)]

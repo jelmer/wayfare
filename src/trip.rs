@@ -24,7 +24,7 @@
 //! concert at home) isn't travel, so by default those are left out
 //! unless some travel segment pulls them into a trip.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
@@ -529,7 +529,10 @@ pub fn group(scan: &Scan, ctx: &Grouper) -> Vec<Trip> {
 /// been written.
 pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
     let mut tickets = tickets_by_number(&scan.tickets);
-    let claimed = store.claimed();
+    // Orphaned reservations count as "already handled" for the
+    // grouper's purposes: they must not surface in an inferred trip.
+    let mut hidden = store.claimed();
+    hidden.extend(store.orphans().iter().map(String::as_str));
 
     // Stored trips first, so their reservations don't also get
     // inferred into some other trip.
@@ -555,7 +558,7 @@ pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
         });
     }
 
-    let mut inferred = infer(scan, ctx, &claimed, &mut tickets);
+    let mut inferred = infer(scan, ctx, &hidden, &mut tickets);
     trips.append(&mut inferred);
 
     // Newest first: the trip you care about is usually the next one.
@@ -580,10 +583,13 @@ pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
 pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip>> {
     // A booking that falls inside an existing trip joins it, even
     // when it wouldn't make a trip by itself - a hotel arriving days
-    // after the flight it belongs with.
-    let claimed: BTreeSet<&str> = store.claimed();
+    // after the flight it belongs with. Orphans count as handled:
+    // a reservation the user has taken off a trip must not be
+    // absorbed back into it, or the removal wouldn't stick.
+    let mut hidden: BTreeSet<&str> = store.claimed();
+    hidden.extend(store.orphans().iter().map(String::as_str));
     let mut additions: HashMap<String, Vec<String>> = HashMap::new();
-    for (segment, id) in strays(scan, store, ctx, &claimed) {
+    for (segment, id) in strays(scan, store, ctx, &hidden) {
         additions
             .entry(id)
             .or_default()
@@ -908,8 +914,45 @@ fn assign_ids(trips: &mut [Trip]) {
     }
 }
 
+/// An id for a trip made of `segments`, in the same shape
+/// [`assign_ids`] gives inferred trips: `YYYY-MM-{destination}`,
+/// with a numeric suffix if it collides with any of `existing`.
+///
+/// Used when splitting reservations out of a trip into a new one:
+/// the caller would otherwise have to invent an id, and the shape
+/// that matches the rest of the store is the same one an inferred
+/// version of the split-off trip would carry.
+pub fn default_id(source: &Trip, segments: &[&Segment], existing: &[Trip]) -> String {
+    let start = segments
+        .iter()
+        .map(|s| s.start.instant())
+        .min()
+        .unwrap_or_else(Utc::now);
+
+    // Reuse `Trip::destination` so the same rules apply (lodging
+    // wins over arrivals, home is filtered out).
+    let stand_in = Trip {
+        id: String::new(),
+        segments: segments.iter().map(|s| (*s).clone()).collect(),
+        tickets: Vec::new(),
+        home: source.home.clone(),
+        stored: None,
+    };
+    let destination = stand_in.destination().unwrap_or("trip");
+
+    let base = format!("{}-{}", start.format("%Y-%m"), slug(destination));
+    let taken: HashSet<&str> = existing.iter().map(|t| t.id.as_str()).collect();
+    if !taken.contains(base.as_str()) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|candidate| !taken.contains(candidate.as_str()))
+        .expect("range is infinite")
+}
+
 /// Lowercase ASCII slug, collapsing anything else to a single dash.
-fn slug(s: &str) -> String {
+pub(crate) fn slug(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut dash = false;
     for c in s.chars() {
@@ -989,6 +1032,11 @@ mod tests {
             }),
             detail: None,
             url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
         }
     }
 
@@ -1010,6 +1058,11 @@ mod tests {
             destination: None,
             detail: None,
             url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
         }
     }
 
@@ -1968,6 +2021,110 @@ mod tests {
         assert_eq!(trips.len(), 2, "the split must survive: {trips:?}");
         assert_eq!(store.get(&first).unwrap().reservations, vec![a_source]);
         assert_eq!(store.get("side-trip").unwrap().reservations, vec![b_source]);
+    }
+
+    /// A reservation the user has orphaned must not be swept back into
+    /// any trip on the next run, even one whose dates would otherwise
+    /// pull it in as a stray.
+    #[test]
+    fn an_orphaned_reservation_stays_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+
+        let flight = travel(
+            "F",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let hotel = stay("H", "Hotel", "2026-05-14", "2026-05-17");
+        let hotel_source = hotel.source.clone();
+        let scan = scan_of(vec![flight, hotel], Vec::new());
+
+        // First run groups the flight and the hotel together.
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 1);
+        let id = trips[0].id.clone();
+        assert!(
+            store.get(&id).unwrap().reservations.contains(&hotel_source),
+            "hotel should have joined on first run"
+        );
+
+        // Orphan the hotel and take it off the trip.
+        let mut without_hotel = store.get(&id).cloned().unwrap();
+        without_hotel.reservations.retain(|r| r != &hotel_source);
+        store.save(without_hotel).unwrap();
+        store.orphan(&hotel_source).unwrap();
+
+        // Re-running must leave that decision alone.
+        persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert!(
+            !store.get(&id).unwrap().reservations.contains(&hotel_source),
+            "the hotel was orphaned; persist re-added it"
+        );
+    }
+
+    /// `default_id` gives the same shape as the grouper: the split-off
+    /// booking should read like a trip it would have inferred on its
+    /// own.
+    #[test]
+    fn a_default_id_matches_the_grouper_shape() {
+        let scan = scan_of(
+            vec![travel(
+                "A",
+                "AMS",
+                "LIS",
+                "2026-05-14T07:00:00Z",
+                "2026-05-14T09:00:00Z",
+            )],
+            Vec::new(),
+        );
+        let trips = group_with(&scan, &Grouper::default(), &Store::default());
+        let source = &trips[0];
+        let segment: Vec<&Segment> = source.segments.iter().collect();
+        let generated = default_id(source, &segment, &[]);
+        // Same rule as `assign_ids`: YYYY-MM plus the destination slug.
+        assert_eq!(generated, "2026-05-lis");
+    }
+
+    /// A collision picks the next free numeric suffix, so splitting
+    /// off a booking whose ideal id is already taken doesn't overwrite
+    /// the trip that has it.
+    #[test]
+    fn default_id_suffixes_around_collisions() {
+        let scan = scan_of(
+            vec![travel(
+                "A",
+                "AMS",
+                "LIS",
+                "2026-05-14T07:00:00Z",
+                "2026-05-14T09:00:00Z",
+            )],
+            Vec::new(),
+        );
+        let trips = group_with(&scan, &Grouper::default(), &Store::default());
+        let source = &trips[0];
+        let segment: Vec<&Segment> = source.segments.iter().collect();
+
+        // Two trips already carry the ideal id and its -2 sibling.
+        let taken = vec![
+            Trip {
+                id: "2026-05-lis".to_string(),
+                segments: Vec::new(),
+                tickets: Vec::new(),
+                home: Home::default(),
+                stored: None,
+            },
+            Trip {
+                id: "2026-05-lis-2".to_string(),
+                segments: Vec::new(),
+                tickets: Vec::new(),
+                home: Home::default(),
+                stored: None,
+            },
+        ];
+        assert_eq!(default_id(source, &segment, &taken), "2026-05-lis-3");
     }
 
     /// Nothing new means nothing written, so an ordinary page load

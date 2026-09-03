@@ -109,10 +109,24 @@ impl StoredTrip {
 pub struct Store {
     dir: PathBuf,
     trips: Vec<StoredTrip>,
+    /// Reservation source paths the user has told the grouper to
+    /// ignore. Without this, a booking taken off a trip by hand would
+    /// simply be re-absorbed the next time `persist` runs.
+    orphans: BTreeSet<String>,
     /// Files that couldn't be read or parsed, as `(path, reason)`.
     /// Reported rather than swallowed: a trip silently vanishing
     /// because of a typo would be worse than a loud complaint.
     pub failures: Vec<(PathBuf, String)>,
+}
+
+/// Filename the orphan list is stored under, inside the trips dir.
+/// Leading dot so `Store::load` doesn't pick it up as a trip file.
+const ORPHANS_FILE: &str = ".orphans.yaml";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct OrphansFile {
+    reservations: BTreeSet<String>,
 }
 
 impl Store {
@@ -134,9 +148,19 @@ impl Store {
         for entry in entries {
             let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
             let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|e| e == "yaml" || e == "yml") {
-                paths.push(path);
+            if !path.is_file() || !path.extension().is_some_and(|e| e == "yaml" || e == "yml") {
+                continue;
             }
+            // Dotfiles are metadata (the orphan list, atomic-write
+            // tempfiles, hand-kept scratch); trips live under their id.
+            let dotfile = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'));
+            if dotfile {
+                continue;
+            }
+            paths.push(path);
         }
         // Sorted so a listing is reproducible.
         paths.sort();
@@ -147,7 +171,62 @@ impl Store {
                 Err(e) => store.failures.push((path, format!("{e:#}"))),
             }
         }
+
+        let orphans_path = dir.join(ORPHANS_FILE);
+        match fs::read_to_string(&orphans_path) {
+            Ok(body) => match serde_norway::from_str::<OrphansFile>(&body) {
+                Ok(file) => store.orphans = file.reservations,
+                Err(e) => store
+                    .failures
+                    .push((orphans_path, format!("parsing orphans: {e:#}"))),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading {}", orphans_path.display()));
+            }
+        }
+
         Ok(store)
+    }
+
+    /// Reservation source paths the user has excluded from grouping.
+    pub fn orphans(&self) -> &BTreeSet<String> {
+        &self.orphans
+    }
+
+    /// Add a reservation to the orphan list and persist. A no-op if it
+    /// is already listed.
+    pub fn orphan(&mut self, reservation: &str) -> Result<()> {
+        if self.orphans.insert(reservation.to_string()) {
+            self.write_orphans()?;
+        }
+        Ok(())
+    }
+
+    /// Take a reservation off the orphan list. A no-op if it wasn't on
+    /// it. Called whenever the user files an orphan into a trip.
+    pub fn unorphan(&mut self, reservation: &str) -> Result<()> {
+        if self.orphans.remove(reservation) {
+            self.write_orphans()?;
+        }
+        Ok(())
+    }
+
+    fn write_orphans(&self) -> Result<()> {
+        let path = self.dir.join(ORPHANS_FILE);
+        if self.orphans.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+            }
+        } else {
+            let body = serde_norway::to_string(&OrphansFile {
+                reservations: self.orphans.clone(),
+            })
+            .context("serialising orphans")?;
+            write_atomic(&path, body.as_bytes())
+        }
     }
 
     pub fn trips(&self) -> &[StoredTrip] {
@@ -439,5 +518,45 @@ mod tests {
         let store = Store::load(&tmp.path().join("nope")).unwrap();
         assert_eq!(store.trips().len(), 0);
         assert_eq!(store.failures.len(), 0);
+    }
+
+    #[test]
+    fn orphans_persist_across_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.orphan("2026/a.json").unwrap();
+        store.orphan("2026/b.json").unwrap();
+
+        let reloaded = Store::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.failures.len(), 0);
+        assert_eq!(
+            reloaded.orphans().iter().cloned().collect::<Vec<_>>(),
+            vec!["2026/a.json".to_string(), "2026/b.json".to_string()]
+        );
+    }
+
+    #[test]
+    fn unorphaning_the_last_entry_removes_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.orphan("2026/a.json").unwrap();
+        assert!(tmp.path().join(ORPHANS_FILE).exists());
+
+        store.unorphan("2026/a.json").unwrap();
+        assert!(!tmp.path().join(ORPHANS_FILE).exists());
+        assert!(store.orphans().is_empty());
+    }
+
+    /// The orphan file lives inside the trips dir but must not be
+    /// picked up as a trip. Its leading dot is what keeps it out.
+    #[test]
+    fn the_orphan_file_is_not_read_as_a_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.orphan("2026/a.json").unwrap();
+
+        let reloaded = Store::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.trips().len(), 0);
+        assert_eq!(reloaded.failures.len(), 0);
     }
 }
