@@ -27,7 +27,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 
 use crate::config::Home;
 use crate::model::{Place, Segment, SegmentKind};
@@ -217,6 +217,33 @@ impl Trip {
     /// Nights away, counted between the first and last date.
     pub fn nights(&self) -> i64 {
         (self.end_date() - self.start_date()).num_days().max(0)
+    }
+
+    /// Whether the trip matches a free-text `query`. Every
+    /// whitespace-separated term must appear somewhere in the trip's
+    /// title, destinations, id, or the years it spans; matching is
+    /// case-insensitive and against substrings, so `lis`, `Lisbon`
+    /// and `2026` all find the same trip.
+    ///
+    /// A blank query matches everything, which is what lets the index
+    /// handler treat "no search" as a no-op filter.
+    pub fn matches(&self, query: &str) -> bool {
+        let terms: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+        if terms.is_empty() {
+            return true;
+        }
+        let mut haystack = self.title().to_lowercase();
+        haystack.push(' ');
+        haystack.push_str(&self.id.to_lowercase());
+        for d in self.destinations() {
+            haystack.push(' ');
+            haystack.push_str(&d.to_lowercase());
+        }
+        for year in self.start_date().year()..=self.end_date().year() {
+            haystack.push(' ');
+            haystack.push_str(&year.to_string());
+        }
+        terms.iter().all(|t| haystack.contains(t))
     }
 
     /// How far off the trip is, relative to `today`. `None` for a trip
@@ -1221,6 +1248,29 @@ mod tests {
         assert_eq!(upcoming[0].title(), "Trip to BER");
         assert_eq!(past.len(), 1);
         assert_eq!(past[0].title(), "Trip to LIS");
+    }
+
+    #[test]
+    fn matches_finds_trips_by_title_destination_and_year() {
+        let scan = scan_of(
+            vec![travel(
+                "A",
+                "AMS",
+                "LIS",
+                "2026-05-14T07:00:00Z",
+                "2026-05-14T09:00:00Z",
+            )],
+            Vec::new(),
+        );
+        let trip = &group(&scan, &Grouper::default())[0];
+        assert!(trip.matches(""));
+        assert!(trip.matches("lis"));
+        assert!(trip.matches("LIS"));
+        assert!(trip.matches("Trip to LIS"));
+        assert!(trip.matches("2026"));
+        assert!(trip.matches("lis 2026"));
+        assert!(!trip.matches("berlin"));
+        assert!(!trip.matches("lis 2027"));
     }
 
     #[test]

@@ -26,7 +26,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use axum::Form;
 use axum::Router;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -292,18 +292,56 @@ impl From<anyhow::Error> for Error {
     }
 }
 
-async fn index(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error> {
-    let trips = state.trips()?;
+#[derive(Deserialize)]
+struct IndexParams {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+/// The search box at the top of the index. A GET-only form so the URL
+/// carries the query and the result can be bookmarked or linked to.
+fn search_form(query: &str, state: &AppState) -> String {
+    format!(
+        "<form method=get action=\"{action}\" class=search role=search>\
+         <label><span class=visually-hidden>Search trips</span>\
+         <input type=search name=q value=\"{q}\" \
+         placeholder=\"Search by destination, name or year\"></label>\
+         <button type=submit>Search</button></form>",
+        action = esc(&state.url("/")),
+        q = esc(query),
+    )
+}
+
+async fn index(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<IndexParams>,
+) -> Result<Html<String>, Error> {
+    let query = params.q.unwrap_or_default();
+    let trimmed = query.trim();
+    let trips: Vec<Trip> = state
+        .trips()?
+        .into_iter()
+        .filter(|t| t.matches(trimmed))
+        .collect();
     let (upcoming, past) = trip::partition(trips, Utc::now());
 
     let mut body = String::new();
     body.push_str("<h1>Trips</h1>");
+    body.push_str(&search_form(&query, &state));
 
     if upcoming.is_empty() && past.is_empty() {
-        body.push_str(
-            "<p class=empty>Nothing here yet. Point tripmate at mailsift's \
-             <code>reservations_dir</code> and the trips will appear as mail arrives.</p>",
-        );
+        if trimmed.is_empty() {
+            body.push_str(
+                "<p class=empty>Nothing here yet. Point tripmate at mailsift's \
+                 <code>reservations_dir</code> and the trips will appear as mail arrives.</p>",
+            );
+        } else {
+            let _ = write!(
+                body,
+                "<p class=empty>No trips match <q>{}</q>.</p>",
+                esc(trimmed),
+            );
+        }
     }
     if !upcoming.is_empty() {
         body.push_str("<h2>Upcoming</h2>");
@@ -317,7 +355,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error
         body.push_str("<h2>Totals</h2>");
         body.push_str(&totals_panel(upcoming.iter().chain(past.iter())));
     }
-    if state.editable() {
+    if state.editable() && trimmed.is_empty() {
         let _ = write!(
             body,
             "<h2>New trip</h2><div class=edit>\
@@ -902,6 +940,10 @@ button:hover{border-color:var(--accent)}\
 .danger button{border-color:#a5544a;color:#c06a5e}\
 form.inline{display:flex;gap:.35rem;margin-top:.4rem;padding:0;border:0;background:none}\
 form.inline select,form.inline button{font-size:.8rem;padding:.15rem .4rem}\
+.search{display:flex;gap:.4rem;margin:0 0 1rem}\
+.search label{flex:1;display:flex}\
+.search input{flex:1;width:100%;padding:.4rem .6rem}\
+.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}\
 ";
 
 /// Referenced so the kind classes above stay tied to the enum: adding
