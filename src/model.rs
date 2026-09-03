@@ -82,8 +82,10 @@ pub struct Segment {
     pub reservation_number: Option<String>,
     /// Airline, operator, hotel or venue name.
     pub provider: Option<String>,
-    /// Who the booking is for.
-    pub under_name: Option<String>,
+    /// Who the booking is for. schema.org allows `underName` to be a
+    /// single person or an array of them, so a family booking lands as
+    /// several names on the same segment.
+    pub under_name: Vec<String>,
     /// Service identifier: flight number, train number, vehicle name.
     pub code: Option<String>,
     /// Carrier's short code (an airline's IATA code), prefixed to
@@ -365,7 +367,7 @@ struct Record {
     #[serde(default)]
     identifier: Option<Scalar>,
     #[serde(default)]
-    under_name: Option<Node>,
+    under_name: People,
     #[serde(default)]
     provider: Option<Node>,
     #[serde(default)]
@@ -474,6 +476,33 @@ fn first(candidates: [&Option<Scalar>; 4]) -> Option<String> {
     candidates.into_iter().find_map(scalar)
 }
 
+/// A list of people the booking is for, as they arrive in `underName`.
+/// schema.org permits one Person or an array of them, and extractors
+/// use both shapes; we accept either and also a bare string.
+#[derive(Debug, Default)]
+struct People(Vec<String>);
+
+impl<'de> Deserialize<'de> for People {
+    fn deserialize<D>(de: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(de)?;
+        let nodes: Vec<Node> = match value {
+            serde_json::Value::Null => return Ok(People::default()),
+            serde_json::Value::Array(items) => items
+                .into_iter()
+                .filter_map(|item| serde_json::from_value::<Node>(item).ok())
+                .collect(),
+            other => serde_json::from_value::<Node>(other)
+                .map(|n| vec![n])
+                .unwrap_or_default(),
+        };
+        let names: Vec<String> = nodes.iter().filter_map(Node::name).collect();
+        Ok(People(names))
+    }
+}
+
 /// A schema.org node: a `Place`, `Organization`, `Person` or
 /// `Airport`. May be given as a bare string, and the `Other` arm keeps
 /// an unexpected array or number from failing the whole record.
@@ -482,7 +511,8 @@ fn first(candidates: [&Option<Scalar>; 4]) -> Option<String> {
 /// directly: serde fills a struct from a JSON *array* positionally, so
 /// `["Ann", "Bob"]` in `underName` would otherwise deserialise to a
 /// node named Ann with Bob as its IATA code. An array of names is a
-/// shape we don't model, and it has to reach `Other`.
+/// shape we don't model here (see [`People`] for the underName path),
+/// and it has to reach `Other`.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Node {
@@ -769,7 +799,7 @@ fn segment_from(r: Record) -> Option<Segment> {
             &NONE,
         ]),
         provider,
-        under_name: r.under_name.as_ref().and_then(Node::name),
+        under_name: r.under_name.0,
         code: first([
             &f.flight_number,
             &f.train_number,
@@ -820,7 +850,7 @@ mod tests {
         assert_eq!(s.kind, SegmentKind::Flight);
         assert_eq!(s.summary(), "KL1023: AMS to LIS");
         assert_eq!(s.reservation_number.as_deref(), Some("XK9P2R"));
-        assert_eq!(s.under_name.as_deref(), Some("Jelmer Vernooij"));
+        assert_eq!(s.under_name, vec!["Jelmer Vernooij".to_string()]);
         assert_eq!(s.provider.as_deref(), Some("KLM"));
         assert_eq!(s.locality(), Some("Lisbon"));
         assert_eq!(s.start.naive().to_string(), "2026-05-14 07:25:00");
@@ -994,7 +1024,7 @@ mod tests {
         let s = one(json!({
             "@type": "FlightReservation",
             "reservationNumber": "A",
-            "underName": ["Jelmer", "Someone"],
+            "underName": 42,
             "reservationFor": {
                 "airline": 42,
                 "departureAirport": {"iataCode": "AMS"},
@@ -1002,25 +1032,43 @@ mod tests {
                 "departureTime": "2026-05-14T07:25:00Z"
             }
         }));
-        assert_eq!(s.under_name, None);
+        assert!(s.under_name.is_empty());
         assert_eq!(s.summary(), "Flight AMS to LIS");
     }
 
-    /// serde fills a struct from a JSON array positionally, so an
-    /// array of passenger names once deserialised to a node named
-    /// after the first with the second as its IATA code.
+    /// An array of passenger names is a schema.org-valid shape for
+    /// `underName` (a booking made for a party), and every named person
+    /// should reach the segment. Nested `Person` objects are unwrapped
+    /// through their `name`.
+    #[test]
+    fn under_name_accepts_an_array_of_travellers() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "underName": [
+                "Ann",
+                {"@type": "Person", "name": "Bob"}
+            ],
+            "reservationFor": {
+                "departureAirport": {"iataCode": "AMS"},
+                "arrivalAirport": {"iataCode": "LIS"},
+                "departureTime": "2026-05-14T07:25:00Z"
+            }
+        }));
+        assert_eq!(s.under_name, vec!["Ann".to_string(), "Bob".to_string()]);
+    }
+
+    /// Nested arrays elsewhere - here `departureAirport: ["AMS", "LIS"]`
+    /// - must still fall through rather than being read positionally.
     #[test]
     fn array_node_is_not_read_positionally() {
         let s = one(json!({
             "@type": "FlightReservation",
-            "underName": ["Ann", "Bob"],
             "reservationFor": {
                 "departureAirport": ["AMS", "LIS"],
                 "arrivalAirport": {"iataCode": "LIS"},
                 "departureTime": "2026-05-14T07:25:00Z"
             }
         }));
-        assert_eq!(s.under_name, None);
         assert_eq!(s.origin, None);
         assert_eq!(s.summary(), "Flight ? to LIS");
     }

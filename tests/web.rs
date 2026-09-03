@@ -23,7 +23,8 @@ fn fixture(root: &Path) {
         root,
         "reservations/2026/klm-xk9p2r-2026-05-14.json",
         br#"{"@type":"FlightReservation","reservationNumber":"XK9P2R",
-            "underName":{"name":"Jelmer Vernooij"},
+            "underName":[{"@type":"Person","name":"Jelmer Vernooij"},
+                         {"@type":"Person","name":"Ada Lovelace"}],
             "reservationFor":{"flightNumber":"1023",
               "airline":{"iataCode":"KL","name":"KLM"},
               "departureAirport":{"iataCode":"AMS","address":{"addressLocality":"Amsterdam"}},
@@ -35,6 +36,8 @@ fn fixture(root: &Path) {
         root,
         "reservations/2026/klm-xk9p2r-2026-05-17.json",
         br#"{"@type":"FlightReservation","reservationNumber":"XK9P2R",
+            "underName":[{"@type":"Person","name":"Jelmer Vernooij"},
+                         {"@type":"Person","name":"Ada Lovelace"}],
             "reservationFor":{"flightNumber":"1698",
               "airline":{"iataCode":"KL","name":"KLM"},
               "departureAirport":{"iataCode":"LIS"},
@@ -82,6 +85,7 @@ fn app_based(root: &Path, base_path: &str) -> axum::Router {
         reservations_dir: Some(root.join("reservations")),
         tickets_dir: Some(root.join("tickets")),
         grouping: Grouper::default(),
+        user: Default::default(),
         base_path: base_path.to_string(),
         csrf: Default::default(),
     })
@@ -113,6 +117,11 @@ async fn get_text(root: &Path, uri: &str) -> (StatusCode, String) {
     (status, String::from_utf8(body).unwrap())
 }
 
+async fn get_text_with(app: axum::Router, uri: &str) -> (StatusCode, String) {
+    let (status, body, _) = get_with(app, uri).await;
+    (status, String::from_utf8(body).unwrap())
+}
+
 #[tokio::test]
 async fn index_lists_the_trip() {
     let tmp = tempfile::tempdir().unwrap();
@@ -140,6 +149,171 @@ async fn trip_page_shows_every_segment_on_its_day() {
     assert!(body.contains("Stay at Hotel Alegria"), "{body}");
     assert!(body.contains("Rua Garrett 12, Lisbon"), "{body}");
     assert!(body.contains("XK9P2R"), "{body}");
+}
+
+/// A booking made for a party lists every traveller once on the trip
+/// page, and gathers the shared PNR's legs under one entry.
+#[tokio::test]
+async fn trip_page_shows_the_party_and_the_bookings() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let app = router(AppState {
+        trips_dir: Some(tmp.path().join("trips")),
+        reservations_dir: Some(tmp.path().join("reservations")),
+        tickets_dir: Some(tmp.path().join("tickets")),
+        grouping: Grouper::default(),
+        user: tripmate::config::User {
+            names: vec!["Jelmer".to_string()],
+        },
+        base_path: String::new(),
+        csrf: Default::default(),
+    });
+    let (status, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    // With Jelmer configured as the user, the subtitle names them
+    // separately from Ada.
+    assert!(
+        body.contains("<span class=you>You: Jelmer Vernooij</span>"),
+        "you line missing: {body}"
+    );
+    assert!(
+        body.contains("<span class=others>Also travelling: Ada Lovelace</span>"),
+        "others line missing: {body}"
+    );
+    // The bookings panel gathers a shared PNR's legs into one entry,
+    // rather than repeating the reference row for each leg.
+    let bookings_panel = body
+        .split_once("<h2>Bookings</h2>")
+        .expect("bookings header missing")
+        .1
+        .split_once("<h2>")
+        .map(|(before, _)| before)
+        .unwrap_or_else(|| body.split_once("<h2>Bookings</h2>").unwrap().1);
+    assert_eq!(
+        bookings_panel.matches("Ref <code>XK9P2R</code>").count(),
+        1,
+        "PNR should appear once in the bookings panel: {bookings_panel}"
+    );
+    assert!(
+        bookings_panel.contains("KL1023: AMS to LIS"),
+        "outbound leg missing: {bookings_panel}"
+    );
+    assert!(
+        bookings_panel.contains("KL1698: LIS to AMS"),
+        "return leg missing: {bookings_panel}"
+    );
+}
+
+/// A segment booked entirely for someone else is hidden by default
+/// and can be revealed by following the "Show N bookings" link.
+#[tokio::test]
+async fn other_travellers_bookings_hide_and_reveal() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // Add a dinner booked for Ada only, on the same trip.
+    write(
+        tmp.path(),
+        "reservations/2026/adas-dinner.json",
+        br#"{"@type":"FoodEstablishmentReservation","reservationNumber":"DIN1",
+            "underName":{"@type":"Person","name":"Ada Lovelace"},
+            "startTime":"2026-05-15T19:00:00Z",
+            "reservationFor":{"name":"Taberna","address":{"addressLocality":"Lisbon"}}}"#,
+    );
+
+    let make_app = || {
+        router(AppState {
+            trips_dir: Some(tmp.path().join("trips")),
+            reservations_dir: Some(tmp.path().join("reservations")),
+            tickets_dir: Some(tmp.path().join("tickets")),
+            grouping: Grouper::default(),
+            user: tripmate::config::User {
+                names: vec!["Jelmer".to_string()],
+            },
+            base_path: String::new(),
+            csrf: Default::default(),
+        })
+    };
+
+    // Default view: Ada's dinner is hidden, and the page offers to
+    // reveal it.
+    let (_, body) = get_text_with(make_app(), "/trip/2026-05-lisbon").await;
+    assert!(
+        !body.contains("Taberna"),
+        "Ada-only booking should be hidden by default: {body}"
+    );
+    assert!(
+        body.contains("Show 1 booking for other travellers"),
+        "reveal link missing: {body}"
+    );
+
+    // With ?others=1 the dinner reappears, styled as for-others.
+    let (_, body) = get_text_with(make_app(), "/trip/2026-05-lisbon?others=1").await;
+    assert!(
+        body.contains("Taberna"),
+        "dinner missing when revealed: {body}"
+    );
+    assert!(
+        body.contains("class=\"segment food for-others\""),
+        "for-others class missing: {body}"
+    );
+    assert!(
+        body.contains("For: Ada Lovelace"),
+        "traveller label missing: {body}"
+    );
+    assert!(
+        body.contains("Hide other travellers' bookings"),
+        "hide link missing: {body}"
+    );
+}
+
+/// A ticket whose under_name doesn't match the configured user is
+/// flagged so it doesn't read as the user's own ticket.
+#[tokio::test]
+async fn a_ticket_for_someone_else_is_labelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // A ticket sidecar for Ada, attached to the shared outbound
+    // booking reference so it appears against that segment.
+    write(
+        tmp.path(),
+        "tickets/2026/klm-kl1023-2026-05-14-ada.meta.json",
+        br#"{"slug":"klm-kl1023-2026-05-14-ada",
+            "file":"klm-kl1023-2026-05-14-ada.pdf",
+            "contentType":"application/pdf","reservationNumber":"XK9P2R",
+            "underName":"Ada Lovelace","provider":"KLM"}"#,
+    );
+    write(
+        tmp.path(),
+        "tickets/2026/klm-kl1023-2026-05-14-ada.pdf",
+        b"%PDF ada",
+    );
+
+    let app = router(AppState {
+        trips_dir: Some(tmp.path().join("trips")),
+        reservations_dir: Some(tmp.path().join("reservations")),
+        tickets_dir: Some(tmp.path().join("tickets")),
+        grouping: Grouper::default(),
+        user: tripmate::config::User {
+            names: vec!["Jelmer".to_string()],
+        },
+        base_path: String::new(),
+        csrf: Default::default(),
+    });
+    let (_, body) = get_text_with(app, "/trip/2026-05-lisbon?others=1").await;
+    assert!(
+        body.contains("<li class=for-others><a href=\"/ticket/klm-kl1023-2026-05-14-ada\""),
+        "ada's ticket should carry the for-others class: {body}"
+    );
+    assert!(
+        body.contains("(for Ada Lovelace)"),
+        "ada's ticket should be labelled with her name: {body}"
+    );
+    // The user's own ticket stays unadorned.
+    assert!(
+        body.contains("<li><a href=\"/ticket/klm-kl1023-2026-05-14\""),
+        "jelmer's ticket should still render normally: {body}"
+    );
 }
 
 /// The boarding pass names the outbound flight, so it belongs to that
@@ -560,6 +734,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         reservations_dir: Some(tmp.path().join("reservations")),
         tickets_dir: Some(tmp.path().join("tickets")),
         grouping: Grouper::default(),
+        user: Default::default(),
         base_path: String::new(),
         csrf: Default::default(),
     });
@@ -573,6 +748,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         reservations_dir: Some(tmp.path().join("reservations")),
         tickets_dir: Some(tmp.path().join("tickets")),
         grouping: Grouper::default(),
+        user: Default::default(),
         base_path: String::new(),
         csrf: Default::default(),
     });

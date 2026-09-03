@@ -293,6 +293,88 @@ impl Trip {
             .collect()
     }
 
+    /// Every person named on any segment of this trip, in the order
+    /// they first appear on the timeline and deduplicated
+    /// case-insensitively. This is the "who's on the trip" summary.
+    pub fn party(&self) -> Vec<String> {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut out: Vec<String> = Vec::new();
+        for segment in &self.segments {
+            for name in &segment.under_name {
+                let key = name.to_lowercase();
+                if seen.insert(key) {
+                    out.push(name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Split the party into "you" and "others" using `user`. Useful
+    /// for the trip page, which lists other travellers separately so
+    /// they read as guests rather than aliases for the user.
+    ///
+    /// With an empty `user` every name is an "other": there's no way
+    /// to tell what "you" is, so the safest reading is not to guess.
+    pub fn party_split(&self, user: &crate::config::User) -> (Vec<String>, Vec<String>) {
+        let mut yours: Vec<String> = Vec::new();
+        let mut others: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for segment in &self.segments {
+            for name in &segment.under_name {
+                if !seen.insert(name.to_lowercase()) {
+                    continue;
+                }
+                if user.matches(name) {
+                    yours.push(name.clone());
+                } else {
+                    others.push(name.clone());
+                }
+            }
+        }
+        (yours, others)
+    }
+
+    /// Segments the user is on, plus segments with no `under_name` at
+    /// all (which are either yours by default, or shared trip
+    /// logistics). Segments booked entirely for other travellers are
+    /// hidden unless `show_others` is set.
+    ///
+    /// With an empty `user`, or when `show_others` is true, every
+    /// segment is returned unchanged: with no configured user there
+    /// is nothing to filter *by*.
+    pub fn visible_segments(&self, user: &crate::config::User, show_others: bool) -> Vec<&Segment> {
+        if show_others || user.is_empty() {
+            return self.segments.iter().collect();
+        }
+        self.segments
+            .iter()
+            .filter(|s| !is_others_only(s, user))
+            .collect()
+    }
+
+    /// The distinct booking references on this trip, each with the
+    /// segments it covers, sorted by first appearance. A PNR that
+    /// covers several legs (return flight, connecting train) lands as
+    /// one entry with every leg listed under it. Segments without a
+    /// booking reference are not included.
+    pub fn bookings(&self) -> Vec<Booking<'_>> {
+        let mut bookings: Vec<Booking<'_>> = Vec::new();
+        for segment in &self.segments {
+            let Some(reference) = segment.reservation_number.as_deref() else {
+                continue;
+            };
+            match bookings.iter_mut().find(|b| b.reference == reference) {
+                Some(existing) => existing.segments.push(segment),
+                None => bookings.push(Booking {
+                    reference,
+                    segments: vec![segment],
+                }),
+            }
+        }
+        bookings
+    }
+
     /// Segments grouped by the day they start on, in order. This is
     /// what the timeline renders.
     pub fn by_day(&self) -> Vec<(NaiveDate, Vec<&Segment>)> {
@@ -350,11 +432,29 @@ impl Trip {
     }
 }
 
+/// Whether a segment is booked entirely for someone other than
+/// `user`. A segment with no named traveller is *not* "others only" -
+/// most bookings in a personal archive carry no name at all, and
+/// hiding those would empty half the timeline.
+pub fn is_others_only(segment: &Segment, user: &crate::config::User) -> bool {
+    !segment.under_name.is_empty() && !segment.under_name.iter().any(|n| user.matches(n))
+}
+
 /// A wait between two travel legs at one port. "3h 15m in AMS".
 #[derive(Debug, Clone)]
 pub struct Layover {
     pub at: Place,
     pub duration: Duration,
+}
+
+/// One booking reference and the segments filed under it. A return
+/// booking, or a multi-leg itinerary sold as one, produces several
+/// segments sharing a reference: gathering them here lets the trip
+/// page show "here is your PNR and what it covers" in one place.
+#[derive(Debug)]
+pub struct Booking<'a> {
+    pub reference: &'a str,
+    pub segments: Vec<&'a Segment>,
 }
 
 /// A wait longer than this stops being a layover and becomes a stay:
@@ -872,7 +972,7 @@ mod tests {
             kind: SegmentKind::Flight,
             reservation_number: Some(number.to_string()),
             provider: Some("KLM".to_string()),
-            under_name: None,
+            under_name: Vec::new(),
             code: Some("100".to_string()),
             provider_code: Some("KL".to_string()),
             start: ts(start),
@@ -898,7 +998,7 @@ mod tests {
             kind: SegmentKind::Lodging,
             reservation_number: Some(number.to_string()),
             provider: Some(name.to_string()),
-            under_name: None,
+            under_name: Vec::new(),
             code: None,
             provider_code: None,
             start: ts(start),
@@ -2184,6 +2284,139 @@ mod tests {
         assert_eq!(
             kind_counts(&trips[0]),
             vec![(SegmentKind::Flight, 2), (SegmentKind::Lodging, 1)]
+        );
+    }
+
+    #[test]
+    fn party_collects_distinct_travellers_across_segments() {
+        let mut outbound = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        outbound.under_name = vec!["Ann".to_string(), "Bob".to_string()];
+        let mut hotel = stay("H", "Hotel", "2026-05-14T15:00:00", "2026-05-16T11:00:00");
+        hotel.under_name = vec!["ann".to_string()];
+        let mut inbound = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-05-16T18:00:00Z",
+            "2026-05-16T20:00:00Z",
+        );
+        inbound.under_name = vec!["Bob".to_string(), "Cara".to_string()];
+
+        let scan = scan_of(vec![outbound, hotel, inbound], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        assert_eq!(
+            trips[0].party(),
+            vec!["Ann".to_string(), "Bob".to_string(), "Cara".to_string()]
+        );
+    }
+
+    #[test]
+    fn bookings_group_legs_sharing_a_reference() {
+        let mut outbound = travel(
+            "PNR1",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        outbound.under_name = vec!["Ann".to_string()];
+        let hotel = stay("H99", "Hotel", "2026-05-14T15:00:00", "2026-05-16T11:00:00");
+        let mut inbound = travel(
+            "PNR1",
+            "LIS",
+            "AMS",
+            "2026-05-16T18:00:00Z",
+            "2026-05-16T20:00:00Z",
+        );
+        inbound.under_name = vec!["Ann".to_string()];
+
+        let scan = scan_of(vec![outbound, hotel, inbound], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        let bookings = trips[0].bookings();
+        assert_eq!(bookings.len(), 2);
+        assert_eq!(bookings[0].reference, "PNR1");
+        assert_eq!(bookings[0].segments.len(), 2);
+        assert_eq!(bookings[1].reference, "H99");
+        assert_eq!(bookings[1].segments.len(), 1);
+    }
+
+    #[test]
+    fn party_split_separates_you_from_others() {
+        let user = crate::config::User {
+            names: vec!["Ann".to_string()],
+        };
+        let mut outbound = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        outbound.under_name = vec!["Ann Smith".to_string(), "Bob".to_string()];
+        let mut hotel = stay("H", "Hotel", "2026-05-14T15:00:00", "2026-05-16T11:00:00");
+        hotel.under_name = vec!["Cara".to_string()];
+
+        let scan = scan_of(vec![outbound, hotel], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        let (yours, others) = trips[0].party_split(&user);
+        assert_eq!(yours, vec!["Ann Smith".to_string()]);
+        assert_eq!(others, vec!["Bob".to_string(), "Cara".to_string()]);
+    }
+
+    /// Untagged segments (no `under_name` at all) stay visible: most
+    /// of a personal archive is booked with no name attached, and
+    /// hiding those would empty the timeline.
+    #[test]
+    fn visible_segments_hide_others_but_keep_untagged() {
+        let user = crate::config::User {
+            names: vec!["Ann".to_string()],
+        };
+        let mut mine = travel(
+            "M",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        mine.under_name = vec!["Ann".to_string()];
+        let untagged = stay("H", "Hotel", "2026-05-14T15:00:00", "2026-05-16T11:00:00");
+        let mut theirs = travel(
+            "T",
+            "LIS",
+            "AMS",
+            "2026-05-16T18:00:00Z",
+            "2026-05-16T20:00:00Z",
+        );
+        theirs.under_name = vec!["Bob".to_string()];
+
+        let scan = scan_of(vec![mine, untagged, theirs], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        let visible = trips[0].visible_segments(&user, false);
+        assert_eq!(visible.len(), 2);
+        assert!(
+            visible
+                .iter()
+                .any(|s| s.reservation_number.as_deref() == Some("M"))
+        );
+        assert!(
+            visible
+                .iter()
+                .any(|s| s.reservation_number.as_deref() == Some("H"))
+        );
+        // With show_others the whole timeline reappears.
+        assert_eq!(trips[0].visible_segments(&user, true).len(), 3);
+        // With no configured user, nothing is filtered.
+        assert_eq!(
+            trips[0]
+                .visible_segments(&crate::config::User::default(), false)
+                .len(),
+            3
         );
     }
 }
