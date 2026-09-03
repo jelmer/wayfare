@@ -370,6 +370,9 @@ fn print_trip(trip: &Trip) {
         date_range(trip.start_date(), trip.end_date()),
         trip.title(),
     );
+    if let Some(countdown) = trip.countdown(Utc::now().date_naive()) {
+        println!("  {countdown}");
+    }
     println!("  id: {}", trip.id);
     let destinations = trip.destinations();
     if destinations.len() > 1 {

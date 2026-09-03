@@ -338,6 +338,7 @@ async fn index(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error
 }
 
 fn trip_list(trips: &[Trip], state: &AppState) -> String {
+    let today = Utc::now().date_naive();
     let mut out = String::from("<ul class=trips>");
     for trip in trips {
         let nights = match trip.nights() {
@@ -361,9 +362,13 @@ fn trip_list(trips: &[Trip], state: &AppState) -> String {
             })
             .collect::<Vec<_>>()
             .join("");
+        let countdown = match trip.countdown(today) {
+            Some(c) => format!("<span class=eta>{}</span>", esc(&c)),
+            None => String::new(),
+        };
         let _ = write!(
             out,
-            "<li><a href=\"{href}\"><span class=when>{dates}</span>\
+            "<li><a href=\"{href}\"><span class=when>{dates}{countdown}</span>\
              <span class=title>{title}</span>\
              <span class=meta>{nights}</span><span class=kinds>{kinds}</span></a></li>",
             href = esc(&state.url(&format!("/trip/{}", trip.id))),
@@ -423,10 +428,14 @@ async fn show_trip(
         .ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
 
     let mut body = String::new();
+    let countdown = match trip.countdown(Utc::now().date_naive()) {
+        Some(c) => format!(" <span class=eta>{}</span>", esc(&c)),
+        None => String::new(),
+    };
     let _ = write!(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
-         <h1>{title}</h1><p class=subtitle>{dates} &middot; \
+         <h1>{title}</h1><p class=subtitle>{dates}{countdown} &middot; \
          <a href=\"{ical}\" class=ical>Add to calendar</a></p>",
         home = esc(&state.url("/")),
         title = esc(&trip.title()),
@@ -850,7 +859,9 @@ ul,ol{list-style:none;margin:0;padding:0}\
 .trips a{display:grid;grid-template-columns:9.5rem 1fr;gap:.15rem 1rem;\
 padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-radius:8px;text-decoration:none;color:inherit}\
 .trips a:hover{border-color:var(--accent)}\
-.trips .when{color:var(--dim);font-size:.9rem}\
+.trips .when{color:var(--dim);font-size:.9rem;display:flex;flex-direction:column;gap:.1rem}\
+.eta{color:var(--accent);font-size:.85rem}\
+.trips .eta{font-size:.8rem}\
 .trips .title{font-weight:600}\
 .trips .meta{color:var(--dim);font-size:.85rem}\
 .trips .kinds{display:flex;flex-wrap:wrap;gap:.3rem}\

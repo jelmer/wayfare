@@ -219,6 +219,21 @@ impl Trip {
         (self.end_date() - self.start_date()).num_days().max(0)
     }
 
+    /// How far off the trip is, relative to `today`. `None` for a trip
+    /// that has already ended, so callers can skip it silently.
+    pub fn countdown(&self, today: NaiveDate) -> Option<String> {
+        if self.end_date() < today {
+            return None;
+        }
+        let days = (self.start_date() - today).num_days();
+        Some(match days {
+            d if d < 0 => "Underway".to_string(),
+            0 => "Departs today".to_string(),
+            1 => "Departs tomorrow".to_string(),
+            n => format!("Departs in {n} days"),
+        })
+    }
+
     /// Tickets attached to a given segment.
     ///
     /// The sidecar's booking reference is the link, but a return
@@ -1206,6 +1221,80 @@ mod tests {
         assert_eq!(upcoming[0].title(), "Trip to BER");
         assert_eq!(past.len(), 1);
         assert_eq!(past[0].title(), "Trip to LIS");
+    }
+
+    #[test]
+    fn countdown_names_the_gap_before_departure() {
+        let scan = scan_of(
+            vec![travel(
+                "A",
+                "AMS",
+                "LIS",
+                "2026-05-14T07:00:00Z",
+                "2026-05-14T09:00:00Z",
+            )],
+            Vec::new(),
+        );
+        let trip = &group(&scan, &Grouper::default())[0];
+        assert_eq!(
+            trip.countdown(NaiveDate::from_ymd_opt(2026, 5, 10).unwrap()),
+            Some("Departs in 4 days".to_string()),
+        );
+        assert_eq!(
+            trip.countdown(NaiveDate::from_ymd_opt(2026, 5, 13).unwrap()),
+            Some("Departs tomorrow".to_string()),
+        );
+        assert_eq!(
+            trip.countdown(NaiveDate::from_ymd_opt(2026, 5, 14).unwrap()),
+            Some("Departs today".to_string()),
+        );
+    }
+
+    #[test]
+    fn countdown_says_underway_once_the_trip_has_started() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "A",
+                    "AMS",
+                    "LIS",
+                    "2026-05-14T07:00:00Z",
+                    "2026-05-14T09:00:00Z",
+                ),
+                travel(
+                    "B",
+                    "LIS",
+                    "AMS",
+                    "2026-05-17T18:00:00Z",
+                    "2026-05-17T20:00:00Z",
+                ),
+            ],
+            Vec::new(),
+        );
+        let trip = &group(&scan, &Grouper::default())[0];
+        assert_eq!(
+            trip.countdown(NaiveDate::from_ymd_opt(2026, 5, 15).unwrap()),
+            Some("Underway".to_string()),
+        );
+    }
+
+    #[test]
+    fn countdown_is_silent_for_a_past_trip() {
+        let scan = scan_of(
+            vec![travel(
+                "A",
+                "AMS",
+                "LIS",
+                "2026-05-14T07:00:00Z",
+                "2026-05-14T09:00:00Z",
+            )],
+            Vec::new(),
+        );
+        let trip = &group(&scan, &Grouper::default())[0];
+        assert_eq!(
+            trip.countdown(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()),
+            None,
+        );
     }
 
     fn home_of(locations: &[&str], codes: &[&str]) -> Grouper {
