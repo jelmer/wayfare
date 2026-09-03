@@ -238,6 +238,31 @@ async fn getting_a_trip_returns_it() {
 }
 
 #[tokio::test]
+async fn a_trip_ical_feed_is_served() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, body) = call(
+        app(tmp.path()),
+        "GET",
+        "/api/v1/trips/2026-05-lisbon/ical",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.starts_with("BEGIN:VCALENDAR"), "{text}");
+    assert!(text.contains("BEGIN:VEVENT"), "{text}");
+}
+
+#[tokio::test]
+async fn an_ical_feed_for_a_missing_trip_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, _) = call(app(tmp.path()), "GET", "/api/v1/trips/nope/ical", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_missing_trip_is_not_found() {
     let tmp = tempfile::tempdir().unwrap();
     let (status, _) = get_json(app(tmp.path()), "/api/v1/trips/nope").await;

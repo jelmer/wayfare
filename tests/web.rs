@@ -169,6 +169,44 @@ async fn ticket_route_serves_the_blob() {
 }
 
 #[tokio::test]
+async fn trip_ical_serves_a_calendar_feed() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body, content_type) = get(tmp.path(), "/trip/2026-05-lisbon/ical").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        content_type.as_deref(),
+        Some("text/calendar; charset=utf-8")
+    );
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.starts_with("BEGIN:VCALENDAR"), "{text}");
+    assert!(text.contains("BEGIN:VEVENT"), "{text}");
+    // The Lisbon return flight and the hotel should each show up.
+    assert!(text.contains("SUMMARY:KL1023: AMS to LIS"), "{text}");
+    assert!(text.contains("SUMMARY:Stay at Hotel Alegria"), "{text}");
+}
+
+#[tokio::test]
+async fn trip_ical_for_a_missing_trip_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, _, _) = get(tmp.path(), "/trip/nope/ical").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_trip_page_links_to_the_ical_feed() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(
+        body.contains(r#"href="/trip/2026-05-lisbon/ical""#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn unknown_routes_are_not_found() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());

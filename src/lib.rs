@@ -11,6 +11,7 @@ pub mod api;
 pub mod config;
 pub mod csrf;
 pub mod edit;
+pub mod ical;
 pub mod model;
 pub mod store;
 pub mod trip;

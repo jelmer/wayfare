@@ -23,7 +23,7 @@ use anyhow::anyhow;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use chrono::NaiveDate;
@@ -43,6 +43,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/v1/trips/:id",
             get(get_trip).put(put_trip).delete(delete_trip),
         )
+        .route("/api/v1/trips/:id/ical", get(trip_ical))
         .route(
             "/api/v1/trips/:id/reservations",
             post(add_reservation_to_trip),
@@ -253,6 +254,31 @@ async fn delete_trip(
     let mut store = store_of(&state)?;
     edit::delete(&mut store, &id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Serve a trip as an iCalendar feed.
+///
+/// The web module has the same handler for the browser-facing URL;
+/// this one exposes it under `/api/v1/` so a scripted consumer has
+/// a symmetric address to hit alongside the JSON endpoints.
+async fn trip_ical(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let (_store, trips) = state.view()?;
+    let trip = trips
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
+    let body = crate::ical::trip_to_ics(trip);
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            "text/calendar; charset=utf-8".to_string(),
+        )],
+        body,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]

@@ -180,6 +180,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/trip/:id", get(show_trip))
+        .route("/trip/:id/ical", get(trip_ical))
         .route("/ticket/:slug", get(ticket))
         .route("/trip/:id/update", post(update_trip))
         .route("/trip/:id/delete", post(delete_trip))
@@ -384,10 +385,12 @@ async fn show_trip(
     let _ = write!(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
-         <h1>{title}</h1><p class=subtitle>{dates}</p>",
+         <h1>{title}</h1><p class=subtitle>{dates} &middot; \
+         <a href=\"{ical}\" class=ical>Add to calendar</a></p>",
         home = esc(&state.url("/")),
         title = esc(&trip.title()),
         dates = esc(&date_range(trip.start_date(), trip.end_date())),
+        ical = esc(&state.url(&format!("/trip/{}/ical", trip.id))),
     );
 
     body.push_str("<ol class=timeline>");
@@ -610,6 +613,38 @@ fn ticket_link(ticket: &Ticket, state: &AppState) -> String {
         href = esc(&state.url(&format!("/ticket/{}", ticket.slug))),
         label = esc(&ticket.slug),
     )
+}
+
+/// Serve a trip's timeline as an iCalendar feed.
+///
+/// The URL is stable across scans, so a calendar client can
+/// subscribe to it and pick up new bookings as they land. No CSRF -
+/// this is a read, and the URL is meant to be given to another
+/// service.
+async fn trip_ical(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, Error> {
+    let trips = state.trips()?;
+    let trip = trips
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
+    let body = crate::ical::trip_to_ics(trip);
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/calendar; charset=utf-8".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("inline; filename=\"{}.ics\"", trip.id),
+            ),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 /// Serve a ticket blob.
