@@ -2,8 +2,10 @@
 //!
 //! Reading: a list of trips, one trip's timeline, and the raw bytes of
 //! a ticket blob. Editing: the same operations the CLI offers, as
-//! plain forms. Everything is rendered server-side; there is no
-//! JavaScript and no build step, which keeps the whole thing a single
+//! plain forms. Pages are rendered server-side with a small enhancing
+//! script that turns the per-trip and per-segment `<details>` blocks
+//! into floating popovers; with JavaScript off, they still open
+//! inline. There is no build step - the whole thing is a single
 //! binary pointed at a few directories.
 //!
 //! Edits are POST-only and redirect afterwards, so a reload can't
@@ -590,11 +592,26 @@ async fn show_trip(
     };
     let (yours, others) = trip.party_split(&state.user);
     let party_line = party_subtitle(&yours, &others);
+    let actions = match state.editable() {
+        true => {
+            let icons = format!(
+                "{edit}{merge}{delete}",
+                edit = edit_popover(trip, &state),
+                merge = merge_popover(trip, &trips, &state),
+                delete = delete_popover(trip, &state),
+            );
+            match icons.is_empty() {
+                true => String::new(),
+                false => format!(" &middot; <span class=header-actions>{icons}</span>"),
+            }
+        }
+        false => String::new(),
+    };
     let _ = write!(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
          <h1>{title}</h1><p class=subtitle>{dates}{countdown} &middot; \
-         <a href=\"{ical}\" class=ical>Add to calendar</a>{party_line}</p>",
+         <a href=\"{ical}\" class=ical>Add to calendar</a>{party_line}{actions}</p>",
         home = esc(&state.url("/")),
         title = esc(&trip.title()),
         dates = esc(&date_range(trip.start_date(), trip.end_date())),
@@ -658,10 +675,6 @@ async fn show_trip(
         body.push_str(&bookings_panel(&visible_bookings));
     }
 
-    if state.editable() {
-        body.push_str(&edit_controls(trip, &trips, &state));
-    }
-
     // Tickets whose booking reference matches no segment on this trip
     // still belong to it, and would otherwise be invisible.
     let orphans: Vec<&Ticket> = trip
@@ -684,22 +697,21 @@ async fn show_trip(
     Ok(Html(page(&trip.title(), &body)))
 }
 
-/// The edit panel: rename, merge into another trip, and delete.
-///
-/// Everything is a plain form. The page has no JavaScript, and a POST
-/// with a redirect afterwards means a reload can't repeat an edit.
-fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
-    let mut out = String::from("<h2>Edit</h2><div class=edit>");
-
-    let _ = write!(
-        out,
-        "<form method=post action=\"{action}\" class=fields>{csrf}\
+/// The trip-metadata editor as a header popover: rename, set the
+/// destinations, adjust the dates. Sits with the other trip icons in
+/// the subtitle so the read view isn't cluttered by an edit panel.
+fn edit_popover(trip: &Trip, state: &AppState) -> String {
+    format!(
+        "<details class=\"popover header-popover\">\
+         <summary class=iconbtn title=\"Edit trip\" aria-label=\"Edit\">&#x270E;</summary>\
+         <div class=popup>\
+         <form method=post action=\"{action}\" class=fields>{csrf}\
          <label>Name<input name=name value=\"{name}\" placeholder=\"{placeholder}\"></label>\
          <label>Destinations<input name=destinations value=\"{destinations}\" \
          placeholder=\"comma separated\"></label>\
          <label>Start<input name=start type=date value=\"{start}\"></label>\
          <label>End<input name=end type=date value=\"{end}\"></label>\
-         <button type=submit>Save</button></form>",
+         <button type=submit>Save</button></form></div></details>",
         action = esc(&state.url(&format!("/trip/{}/update", trip.id))),
         csrf = state.csrf_field(),
         name = esc(trip
@@ -711,38 +723,52 @@ fn edit_controls(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
         destinations = esc(&trip.destinations().join(", ")),
         start = esc(&trip.start_date().to_string()),
         end = esc(&trip.end_date().to_string()),
-    );
+    )
+}
 
-    // Merge is offered against every other trip; nearby ones first,
-    // since those are the ones usually worth combining.
+/// The merge icon in the trip header, and the popover holding the
+/// merge form. Same shape as the per-segment actions: `<details>` for
+/// the no-JS case, promoted to a floating popover by the page script.
+fn merge_popover(trip: &Trip, trips: &[Trip], state: &AppState) -> String {
     let others = neighbours(trip, trips);
-    if !others.is_empty() {
-        let _ = write!(
-            out,
-            "<form method=post action=\"{action}\" class=fields>{csrf}\
-             <input type=hidden name=into value=\"{into}\">\
-             <label>Merge in<select name=from>{options}</select></label>\
-             <button type=submit>Merge</button></form>",
-            action = esc(&state.url("/merge")),
-            csrf = state.csrf_field(),
-            into = esc(&trip.id),
-            options = trip_options(&others),
-        );
+    if others.is_empty() {
+        return String::new();
     }
+    format!(
+        "<details class=\"popover header-popover\">\
+         <summary class=iconbtn title=\"Merge in another trip\" aria-label=\"Merge\">\
+         &#x22C8;</summary><div class=popup>\
+         <form method=post action=\"{action}\" class=fields>{csrf}\
+         <input type=hidden name=into value=\"{into}\">\
+         <label>Merge in<select name=from required>\
+         <option value=\"\">Pick a trip</option>{options}</select></label>\
+         <button type=submit>Merge</button></form></div></details>",
+        action = esc(&state.url("/merge")),
+        csrf = state.csrf_field(),
+        into = esc(&trip.id),
+        options = trip_options(&others),
+    )
+}
 
-    let _ = write!(
-        out,
-        "<form method=post action=\"{action}\" class=danger>{csrf}\
-         <p class=note>Deleting discards the name and dates set here. The bookings \
-         are regrouped from scratch, so a trip like this one will reappear. Nothing \
-         in the mail archive is touched.</p>\
-         <button type=submit>Delete this trip</button></form>",
+/// The trash icon in the trip header, with a confirmation popover.
+/// Only shown for stored trips: an inferred one has no record to
+/// forget, and `edit::delete` would fail with `no such trip`.
+fn delete_popover(trip: &Trip, state: &AppState) -> String {
+    if !trip.is_stored() {
+        return String::new();
+    }
+    format!(
+        "<details class=\"popover header-popover\">\
+         <summary class=\"iconbtn danger\" title=\"Delete this trip\" \
+         aria-label=\"Delete\">&#x1F5D1;</summary><div class=popup>\
+         <form method=post action=\"{action}\" class=\"fields danger\">{csrf}\
+         <p class=note>Discards the name and dates set here. The bookings \
+         are regrouped from scratch, so a trip like this one will reappear. \
+         Nothing in the mail archive is touched.</p>\
+         <button type=submit>Delete this trip</button></form></div></details>",
         action = esc(&state.url(&format!("/trip/{}/delete", trip.id))),
         csrf = state.csrf_field(),
-    );
-
-    out.push_str("</div>");
-    out
+    )
 }
 
 /// Other trips, closest in time first: a trip you want to merge with
@@ -1182,6 +1208,9 @@ button:hover{border-color:var(--accent)}\
 .popover[open]>.iconbtn{color:var(--fg);border-color:var(--line);background:var(--card)}\
 .popup{margin-top:.35rem;padding:.75rem .9rem;border:1px solid var(--line);border-radius:6px;background:var(--card)}\
 .popover.floating>.popup{position:absolute;top:100%;left:0;z-index:20;min-width:16rem;max-width:24rem;box-shadow:0 4px 14px rgba(0,0,0,.15)}\
+.header-actions{display:inline-flex;gap:.2rem;vertical-align:middle}\
+.header-popover{display:inline-block;vertical-align:middle}\
+.header-popover.floating>.popup{left:auto;right:0;max-width:30rem}\
 .popup form.fields{display:flex;flex-wrap:wrap;gap:.5rem;align-items:flex-end;margin:0}\
 .popup form.fields+form.fields{margin-top:.55rem;padding-top:.55rem;border-top:1px solid var(--line)}\
 .popup .note{margin:0 0 .55rem;color:var(--dim);font-size:.85rem}\

@@ -758,6 +758,77 @@ async fn segment_actions_are_icons_not_inline_forms() {
     assert!(!body.contains("Move to..."), "{body}");
 }
 
+/// The trip-metadata form now lives in an Edit popover in the header
+/// rather than a panel below the timeline. The old panel is gone.
+#[tokio::test]
+async fn trip_editing_is_a_header_popover() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(body.contains("aria-label=\"Edit\""), "no edit icon: {body}");
+    assert!(
+        body.contains("action=\"/trip/2026-05-lisbon/update\""),
+        "no edit form: {body}"
+    );
+    // No inline Edit panel below the timeline.
+    assert!(
+        !body.contains("<h2>Edit</h2>"),
+        "edit panel remains: {body}"
+    );
+    // The form fields still all render inside the popover.
+    for field in ["name=name", "name=destinations", "name=start", "name=end"] {
+        assert!(body.contains(field), "field {field} missing: {body}");
+    }
+}
+
+/// Delete lives in the trip header: a trash icon next to the merge
+/// popover, opening a small confirmation popover rather than a full
+/// form at the bottom of the page.
+#[tokio::test]
+async fn delete_is_a_header_popover() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(
+        body.contains("aria-label=\"Delete\""),
+        "no delete icon: {body}"
+    );
+    assert!(
+        body.contains("action=\"/trip/2026-05-lisbon/delete\""),
+        "no delete form: {body}"
+    );
+}
+
+/// Merge lives in the trip header, not as a form dropped at the
+/// bottom of the page: a popover next to the ical link.
+#[tokio::test]
+async fn merge_is_a_header_popover_not_an_inline_form() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/other-2026-08-01.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"OTH",
+            "reservationFor":{"flightNumber":"1",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"CDG"},
+              "departureTime":"2026-08-01T09:00:00+02:00",
+              "arrivalTime":"2026-08-01T10:15:00+02:00"}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("class=\"popover header-popover\""),
+        "no header popover: {body}"
+    );
+    // Merge form still points at /merge, just from the popover.
+    assert!(body.contains("action=\"/merge\""), "{body}");
+}
+
 #[tokio::test]
 async fn a_malformed_date_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
