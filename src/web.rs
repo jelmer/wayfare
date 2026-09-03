@@ -909,13 +909,14 @@ fn segment_actions(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Tr
             );
         }
         if can_split {
+            // Split's id is generated from the split-off booking's
+            // dates and destination, so the user doesn't have to
+            // invent one. Rename via the trip's Edit popover after.
             let _ = write!(
                 out,
                 "<form method=post action=\"{action}\" class=fields>{csrf}\
                  <input type=hidden name=reservation value=\"{reservation}\">\
-                 <label>Or split into new trip\
-                 <input name=id required placeholder=\"new trip id\"></label>\
-                 <button type=submit>Split out</button></form>",
+                 <button type=submit>Or split into a new trip</button></form>",
                 action = esc(&state.url(&format!("/trip/{}/split", trip.id))),
                 csrf = state.csrf_field(),
                 reservation = esc(&segment.source),
@@ -1514,9 +1515,6 @@ struct SplitForm {
     #[serde(flatten)]
     csrf: Csrf,
     reservation: String,
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
 }
 
 async fn split_trip(
@@ -1526,23 +1524,16 @@ async fn split_trip(
     Form(form): Form<SplitForm>,
 ) -> Result<Response, Error> {
     check_csrf(&state, &headers, &form.csrf.csrf)?;
-    let new_id = form.id.trim().to_string();
-    if new_id.is_empty() {
-        return Err(Error(
-            StatusCode::BAD_REQUEST,
-            "the new trip needs an id".to_string(),
-        ));
-    }
-    with_store(&state, |store, trips| {
-        edit::split(
-            store,
-            trips,
-            &id,
-            std::slice::from_ref(&form.reservation),
-            &new_id,
-            form.name.as_deref(),
-        )
-    })?;
+    require_store(&state)?;
+    let (mut store, trips) = state.view()?;
+    let new_id = edit::split(
+        &mut store,
+        &trips,
+        &id,
+        std::slice::from_ref(&form.reservation),
+        None,
+        None,
+    )?;
     Ok(redirect(&state, &format!("/trip/{new_id}")))
 }
 

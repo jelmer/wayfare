@@ -602,9 +602,9 @@ fn split(
     name: Option<&str>,
 ) -> Result<()> {
     let (mut store, trips) = current(config, grouping)?;
-    edit::split(&mut store, &trips, from, reservations, id, name)?;
+    let new_id = edit::split(&mut store, &trips, from, reservations, Some(id), name)?;
     println!(
-        "split {} reservation(s) out of {from} into {id}",
+        "split {} reservation(s) out of {from} into {new_id}",
         reservations.len()
     );
     Ok(())

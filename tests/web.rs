@@ -669,6 +669,59 @@ async fn an_unknown_trip_is_not_found_rather_than_a_server_error() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// The split button no longer asks the user to invent an id: submit
+/// just the reservation and the handler generates one in the same
+/// `YYYY-MM-{destination}` shape as an inferred trip, then redirects
+/// to it.
+#[tokio::test]
+async fn splitting_a_reservation_generates_a_trip_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let app = session(tmp.path());
+    post_on(&app, "/trip/2026-05-lisbon/update", "").await;
+
+    let (status, location) = post_on(
+        &app,
+        "/trip/2026-05-lisbon/split",
+        "reservation=2026/hotel-alegria-h-55120.json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let target = location.expect("redirect target");
+    assert!(target.starts_with("/trip/2026-05-"), "{target}");
+    let new_id = target.trim_start_matches("/trip/");
+    assert!(
+        tmp.path().join(format!("trips/{new_id}.yaml")).exists(),
+        "split trip file missing: {new_id}"
+    );
+    let stored = fs::read_to_string(tmp.path().join("trips/2026-05-lisbon.yaml")).unwrap();
+    assert!(
+        !stored.contains("hotel-alegria-h-55120.json"),
+        "hotel still on source trip: {stored}"
+    );
+}
+
+/// The split popover offers a plain button, not a text input asking
+/// for a new trip id. The old `name=id` field is gone.
+#[tokio::test]
+async fn the_split_form_asks_for_no_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    let split_start = body
+        .find("action=\"/trip/2026-05-lisbon/split\"")
+        .expect("split form not found");
+    let split_end = body[split_start..].find("</form>").expect("form end") + split_start;
+    let form = &body[split_start..split_end];
+    assert!(!form.contains("name=id"), "id input still present: {form}");
+    assert!(
+        form.contains("<button type=submit>"),
+        "no submit button: {form}"
+    );
+}
+
 /// The select carries a blank placeholder; submitting it shouldn't
 /// be read as a trip named "".
 #[tokio::test]

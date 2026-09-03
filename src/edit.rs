@@ -280,14 +280,19 @@ pub fn merge(
 }
 
 /// Split reservations out of a trip into a new one.
+///
+/// A `None` id asks for one to be generated - the same
+/// `YYYY-MM-{destination}` shape the grouper gives an inferred trip,
+/// so a split-off booking gets an id that matches the rest of the
+/// store and the caller doesn't have to invent one.
 pub fn split(
     store: &mut Store,
     trips: &[Trip],
     from: &str,
     reservations: &[String],
-    id: &str,
+    id: Option<&str>,
     name: Option<&str>,
-) -> Result<()> {
+) -> Result<String> {
     if reservations.is_empty() {
         bail!("splitting takes at least one reservation");
     }
@@ -317,9 +322,14 @@ pub fn split(
         .filter(|s| !reservations.iter().any(|r| r == &s.source))
         .collect();
 
+    let new_id = match id {
+        Some(id) => id.to_string(),
+        None => crate::trip::default_id(source, &moved, trips),
+    };
+
     let (new_start, new_end) = span(&moved);
     let new = StoredTrip {
-        id: id.to_string(),
+        id: new_id.clone(),
         name: name
             .map(str::trim)
             .filter(|n| !n.is_empty())
@@ -345,7 +355,7 @@ pub fn split(
     for reservation in reservations {
         store.unorphan(reservation)?;
     }
-    Ok(())
+    Ok(new_id)
 }
 
 /// First and last date covered by some segments.
