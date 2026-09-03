@@ -151,6 +151,36 @@ async fn trip_page_shows_every_segment_on_its_day() {
     assert!(body.contains("XK9P2R"), "{body}");
 }
 
+/// Enriched fields - seat, cabin, price, room counts - show up on
+/// the timeline and in the totals panel.
+#[tokio::test]
+async fn enriched_fields_reach_the_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/train-2026-05-14.json",
+        br#"{"@type":"TrainReservation","reservationNumber":"HZJQMT",
+            "totalPrice":{"price":108.00,"priceCurrency":"EUR"},
+            "ticketedSeat":{"seatNumber":"43","seatSection":"4","seatingType":"Standard"},
+            "reservationFor":{"@type":"TrainTrip",
+              "provider":{"@type":"Organization","name":"Eurostar"},
+              "departureStation":{"name":"London St Pancras"},
+              "arrivalStation":{"name":"Rotterdam Centraal"},
+              "departureTime":"2026-05-14T18:04:00+01:00",
+              "arrivalTime":"2026-05-14T22:32:00+02:00"}}"#,
+    );
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(body.contains("Seat 43 (Coach 4, Standard)"), "{body}");
+    assert!(body.contains("\u{20ac}108"), "no euro price: {body}");
+
+    let (_, index) = get_text(tmp.path(), "/").await;
+    // Totals panel picks up the €108, still under a Cost row.
+    assert!(index.contains("Cost"), "{index}");
+    assert!(index.contains("\u{20ac}108"), "{index}");
+}
+
 /// A booking made for a party lists every traveller once on the trip
 /// page, and gathers the shared PNR's legs under one entry.
 #[tokio::test]

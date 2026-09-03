@@ -1032,6 +1032,11 @@ mod tests {
             }),
             detail: None,
             url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
         }
     }
 
@@ -1053,6 +1058,11 @@ mod tests {
             destination: None,
             detail: None,
             url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
         }
     }
 

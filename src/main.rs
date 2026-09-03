@@ -358,6 +358,20 @@ fn print_totals(totals: &Totals) {
         }
     };
     println!("  Countries: {countries}");
+    if !totals.cost.is_empty() {
+        let parts: Vec<String> = totals
+            .cost
+            .iter()
+            .map(|(cur, amount)| {
+                if amount.fract() == 0.0 {
+                    format!("{cur} {amount:.0}")
+                } else {
+                    format!("{cur} {amount:.2}")
+                }
+            })
+            .collect();
+        println!("  Cost:      {}", parts.join(", "));
+    }
 }
 
 fn print_section(heading: &str, trips: &[Trip], user: &tripmate::config::User, show_others: bool) {

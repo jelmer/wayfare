@@ -102,6 +102,48 @@ pub struct Segment {
     pub detail: Option<String>,
     /// Vendor page for managing the booking.
     pub url: Option<String>,
+    /// Seat assignment for a travel segment, from schema.org's
+    /// `ticketedSeat`. Any of its fields may be missing.
+    pub seat: Option<Seat>,
+    /// Cabin class for a flight, from `pending:cabinClass`. Kept as
+    /// the raw string ("Business", "World Business Class", "Euro
+    /// Traveller") so airline-specific naming shows through.
+    pub cabin: Option<String>,
+    /// Total price recorded on the booking. tripmate reads schema.org
+    /// `totalPrice` (either a `PriceSpecification` or a bare number
+    /// paired with `priceCurrency`).
+    pub price: Option<Money>,
+    /// Adult guests for a lodging booking (`pending:numAdults`).
+    pub num_adults: Option<u32>,
+    /// Rooms held on a lodging booking (`tripmate:numRooms`).
+    pub num_rooms: Option<u32>,
+}
+
+/// A seat on a train, plane, or bus. Fields mirror schema.org's
+/// `Seat`: some carriers give only a number, others include the
+/// coach/section and a class ("Standard", "First").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Seat {
+    pub number: Option<String>,
+    pub section: Option<String>,
+    pub row: Option<String>,
+    pub class: Option<String>,
+}
+
+impl Seat {
+    pub fn is_empty(&self) -> bool {
+        self.number.is_none()
+            && self.section.is_none()
+            && self.row.is_none()
+            && self.class.is_none()
+    }
+}
+
+/// A monetary amount tagged with its ISO 4217 currency code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Money {
+    pub amount: f64,
+    pub currency: String,
 }
 
 impl Segment {
@@ -390,6 +432,66 @@ struct Record {
     url: Option<Scalar>,
     #[serde(default)]
     reservation_status: Option<Scalar>,
+    #[serde(default)]
+    ticketed_seat: Option<TicketedSeat>,
+    #[serde(default)]
+    total_price: Option<Price>,
+    /// Alongside a bare-number `totalPrice`; ignored when the price
+    /// is a `PriceSpecification` (which carries its own currency).
+    #[serde(default)]
+    price_currency: Option<Scalar>,
+    #[serde(default, rename = "pending:numAdults")]
+    num_adults: Option<Scalar>,
+    #[serde(default, rename = "tripmate:numRooms")]
+    num_rooms: Option<Scalar>,
+}
+
+/// The nested `ticketedSeat` node. Every field is optional - some
+/// extractors emit just a number, others include coach and class.
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TicketedSeat {
+    #[serde(default)]
+    seat_number: Option<Scalar>,
+    #[serde(default)]
+    seat_section: Option<Scalar>,
+    #[serde(default)]
+    seat_row: Option<Scalar>,
+    #[serde(default)]
+    seating_type: Option<Scalar>,
+}
+
+/// `totalPrice` may be a `PriceSpecification` object or a bare
+/// number; either shape parses here.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Price {
+    Spec {
+        #[serde(default)]
+        price: Option<Scalar>,
+        #[serde(default, rename = "priceCurrency")]
+        currency: Option<Scalar>,
+    },
+    Number(serde_json::Number),
+    Text(String),
+    Other(serde::de::IgnoredAny),
+}
+
+impl Price {
+    fn resolve(&self, fallback_currency: Option<&str>) -> Option<Money> {
+        let (raw, currency) = match self {
+            Price::Spec { price, currency } => {
+                let amount = scalar(price)?;
+                let cur = scalar(currency).or_else(|| fallback_currency.map(str::to_string));
+                (amount, cur?)
+            }
+            Price::Number(n) => (n.to_string(), fallback_currency?.to_string()),
+            Price::Text(s) => (s.clone(), fallback_currency?.to_string()),
+            Price::Other(_) => return None,
+        };
+        let amount = raw.trim().parse::<f64>().ok()?;
+        Some(Money { amount, currency })
+    }
 }
 
 /// The nested `reservationFor` node, flattened across every
@@ -443,6 +545,8 @@ struct For {
     address: Option<Node>,
     #[serde(default)]
     url: Option<Scalar>,
+    #[serde(default, rename = "pending:cabinClass")]
+    cabin_class: Option<Scalar>,
 }
 
 /// A value that ought to be a string but is routinely a number:
@@ -788,6 +892,26 @@ fn segment_from(r: Record) -> Option<Segment> {
         _ => None,
     };
 
+    let seat = r.ticketed_seat.as_ref().and_then(|s| {
+        let seat = Seat {
+            number: scalar(&s.seat_number),
+            section: scalar(&s.seat_section),
+            row: scalar(&s.seat_row),
+            class: scalar(&s.seating_type),
+        };
+        (!seat.is_empty()).then_some(seat)
+    });
+
+    let cabin = scalar(&f.cabin_class);
+
+    let price = r
+        .total_price
+        .as_ref()
+        .and_then(|p| p.resolve(scalar(&r.price_currency).as_deref()));
+
+    let num_adults = scalar(&r.num_adults).and_then(|s| s.parse().ok());
+    let num_rooms = scalar(&r.num_rooms).and_then(|s| s.parse().ok());
+
     Some(Segment {
         // Filled in by the store, which is what knows the path.
         source: String::new(),
@@ -814,6 +938,11 @@ fn segment_from(r: Record) -> Option<Segment> {
         detail,
         url: first([&r.url, &f.url, &NONE, &NONE])
             .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+        seat,
+        cabin,
+        price,
+        num_adults,
+        num_rooms,
     })
 }
 
@@ -1148,6 +1277,87 @@ mod tests {
         );
         assert_eq!(parse_timestamp(""), None);
         assert_eq!(parse_timestamp("not a date"), None);
+    }
+
+    /// The new fields extractors emit under schema.org, pending, and
+    /// tripmate namespaces all reach the Segment.
+    #[test]
+    fn enriched_train_reservation_is_parsed() {
+        let s = one(json!({
+            "@context": "https://schema.org",
+            "@type": "TrainReservation",
+            "reservationNumber": "HZJQMT",
+            "totalPrice": {"price": 108.0, "priceCurrency": "EUR"},
+            "ticketedSeat": {
+                "seatNumber": "43",
+                "seatSection": "4",
+                "seatingType": "Standard",
+            },
+            "reservationFor": {
+                "@type": "TrainTrip",
+                "departureStation": {"name": "London St Pancras"},
+                "arrivalStation": {"name": "Rotterdam Centraal"},
+                "departureTime": "2026-10-19T18:04:00+01:00",
+                "arrivalTime": "2026-10-19T22:32:00+02:00",
+            },
+        }));
+        let seat = s.seat.as_ref().expect("seat");
+        assert_eq!(seat.number.as_deref(), Some("43"));
+        assert_eq!(seat.section.as_deref(), Some("4"));
+        assert_eq!(seat.class.as_deref(), Some("Standard"));
+        let price = s.price.as_ref().expect("price");
+        assert_eq!(price.amount, 108.0);
+        assert_eq!(price.currency, "EUR");
+    }
+
+    /// A bare-number totalPrice pairs with priceCurrency at the top
+    /// level, so extractors that don't emit a PriceSpecification
+    /// still parse correctly.
+    #[test]
+    fn bare_number_price_pairs_with_currency() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "totalPrice": 1900,
+            "priceCurrency": "NOK",
+            "checkinDate": "2025-06-12",
+            "checkoutDate": "2025-06-13",
+            "reservationFor": {"@type": "LodgingBusiness", "name": "Kråen Gard"},
+        }));
+        let price = s.price.as_ref().expect("price");
+        assert_eq!(price.amount, 1900.0);
+        assert_eq!(price.currency, "NOK");
+    }
+
+    /// `pending:cabinClass` on the Flight, and `pending:numAdults` +
+    /// `tripmate:numRooms` on a LodgingReservation, are read through
+    /// their prefixed keys.
+    #[test]
+    fn cabin_and_room_counts_are_parsed() {
+        let flight = one(json!({
+            "@type": "FlightReservation",
+            "reservationFor": {
+                "@type": "Flight",
+                "pending:cabinClass": "Business",
+                "airline": {"iataCode": "KL", "name": "KLM"},
+                "flightNumber": "1000",
+                "departureAirport": {"iataCode": "LHR"},
+                "arrivalAirport": {"iataCode": "AMS"},
+                "departureTime": "2026-05-14T07:25:00",
+                "arrivalTime": "2026-05-14T09:50:00",
+            },
+        }));
+        assert_eq!(flight.cabin.as_deref(), Some("Business"));
+
+        let hotel = one(json!({
+            "@type": "LodgingReservation",
+            "pending:numAdults": 2,
+            "tripmate:numRooms": 1,
+            "checkinDate": "2025-06-12",
+            "checkoutDate": "2025-06-13",
+            "reservationFor": {"@type": "LodgingBusiness", "name": "H"},
+        }));
+        assert_eq!(hotel.num_adults, Some(2));
+        assert_eq!(hotel.num_rooms, Some(1));
     }
 
     /// A zoned time is ordered by its instant, not its wall clock: a

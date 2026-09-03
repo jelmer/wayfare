@@ -18,13 +18,13 @@
 //! reads as "countries you set foot in" rather than "countries away
 //! from home".
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Segment, SegmentKind};
 use crate::trip::Trip;
 
 /// One aggregate view of a set of trips.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Totals {
     /// How many trips fed into these totals.
     pub trips: usize,
@@ -41,6 +41,11 @@ pub struct Totals {
     /// can say "distance is a lower bound" rather than pretend it is
     /// the whole picture.
     pub flights_unknown_route: usize,
+    /// Cost of the segments that carried a price, grouped by ISO 4217
+    /// currency code. Kept per-currency because converting through a
+    /// live rate would drift with time - the underlying numbers stay
+    /// stable this way.
+    pub cost: BTreeMap<String, f64>,
 }
 
 impl Totals {
@@ -58,6 +63,9 @@ impl Totals {
     }
 
     fn add_segment(&mut self, segment: &Segment) {
+        if let Some(price) = &segment.price {
+            *self.cost.entry(price.currency.clone()).or_default() += price.amount;
+        }
         if segment.kind != SegmentKind::Flight {
             return;
         }
@@ -138,6 +146,11 @@ mod tests {
             }),
             detail: None,
             url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
         }
     }
 
@@ -159,6 +172,11 @@ mod tests {
             destination: None,
             detail: None,
             url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
         }
     }
 

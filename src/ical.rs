@@ -191,6 +191,11 @@ mod tests {
             }),
             detail: None,
             url: Some("https://klm.example/booking".to_string()),
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
         }
     }
 

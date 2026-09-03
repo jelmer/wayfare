@@ -38,7 +38,7 @@ use tracing::warn;
 
 use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
-use crate::model::{Segment, SegmentKind};
+use crate::model::{Money, Seat, Segment, SegmentKind};
 use crate::stats::Totals;
 use crate::store::{self, Reservations, Ticket};
 use crate::trip::{self, Booking, Grouper, Layover, Trip, format_duration};
@@ -496,6 +496,25 @@ fn totals_panel<'a>(trips: impl IntoIterator<Item = &'a Trip>) -> String {
             format!("{} ({})", list.len(), list.join(", "))
         },
     );
+    if !t.cost.is_empty() {
+        // Per-currency because converting through a live rate would
+        // drift; the recorded numbers stay stable this way.
+        let parts: Vec<String> = t
+            .cost
+            .iter()
+            .map(|(currency, amount)| {
+                price_label(&Money {
+                    amount: *amount,
+                    currency: currency.clone(),
+                })
+            })
+            .collect();
+        let _ = write!(
+            out,
+            "<div><dt>Cost</dt><dd>{}</dd></div>",
+            esc(&parts.join(", "))
+        );
+    }
     out.push_str("</dl>");
     out
 }
@@ -819,6 +838,71 @@ fn layover_entry(layover: &Layover) -> String {
     )
 }
 
+/// Render a seat as a single note. Number is the anchor; coach/row
+/// and class are pulled in when the extractor has them.
+fn seat_label(seat: &Seat) -> String {
+    let mut head = match &seat.number {
+        Some(n) => format!("Seat {n}"),
+        None => "Seat".to_string(),
+    };
+    let extras: Vec<String> = [
+        seat.section.as_ref().map(|s| format!("Coach {s}")),
+        seat.row.as_ref().map(|r| format!("Row {r}")),
+        seat.class.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !extras.is_empty() {
+        head.push_str(" (");
+        head.push_str(&extras.join(", "));
+        head.push(')');
+    }
+    head
+}
+
+/// Room and guest counts on a lodging booking: "1 room, 2 adults".
+/// Renders whichever of the two are present; nothing when both are
+/// missing, so the caller can skip the note entirely.
+fn room_label(segment: &Segment) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(rooms) = segment.num_rooms {
+        parts.push(match rooms {
+            1 => "1 room".to_string(),
+            n => format!("{n} rooms"),
+        });
+    }
+    if let Some(adults) = segment.num_adults {
+        parts.push(match adults {
+            1 => "1 adult".to_string(),
+            n => format!("{n} adults"),
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// Format a price with a currency symbol when we recognise it and
+/// the ISO code otherwise. Trailing `.00` is dropped so a whole-number
+/// price reads cleanly.
+fn price_label(price: &Money) -> String {
+    let amount = if price.amount.fract() == 0.0 {
+        format!("{:.0}", price.amount)
+    } else {
+        format!("{:.2}", price.amount)
+    };
+    let symbol = match price.currency.as_str() {
+        "EUR" => Some("€"),
+        "GBP" => Some("£"),
+        "USD" => Some("$"),
+        "JPY" => Some("¥"),
+        _ => None,
+    };
+    match symbol {
+        Some(s) => format!("{s}{amount}"),
+        None => format!("{} {}", price.currency, amount),
+    }
+}
+
 fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
     let others_only = trip::is_others_only(segment, &state.user);
     let extra_class = if others_only { " for-others" } else { "" };
@@ -837,6 +921,9 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
             notes.push(esc(provider));
         }
     }
+    if let Some(cabin) = &segment.cabin {
+        notes.push(esc(cabin));
+    }
     if let Some(place) = segment
         .origin
         .as_ref()
@@ -844,6 +931,15 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
         && let Some(address) = &place.address
     {
         notes.push(esc(address));
+    }
+    if let Some(seat) = &segment.seat {
+        notes.push(esc(&seat_label(seat)));
+    }
+    if let Some(rooms) = room_label(segment) {
+        notes.push(esc(&rooms));
+    }
+    if let Some(price) = &segment.price {
+        notes.push(esc(&price_label(price)));
     }
     if let Some(number) = &segment.reservation_number {
         notes.push(format!("Ref <code>{}</code>", esc(number)));
