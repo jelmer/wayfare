@@ -7,6 +7,9 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 anyhow = "1"
+# IATA airport coordinates and country codes, for the mileage and
+# countries stats. CC-BY-4.0.
+airport-data = "1"
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query", "form", "json"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "http1", "tokio"] }

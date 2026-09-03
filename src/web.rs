@@ -37,6 +37,7 @@ use tracing::warn;
 use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
 use crate::model::{Segment, SegmentKind};
+use crate::stats::Totals;
 use crate::store::{self, Reservations, Ticket};
 use crate::trip::{self, Grouper, Trip};
 use crate::trips::Store;
@@ -311,6 +312,10 @@ async fn index(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error
         body.push_str("<h2>Past</h2>");
         body.push_str(&trip_list(&past, &state));
     }
+    if !upcoming.is_empty() || !past.is_empty() {
+        body.push_str("<h2>Totals</h2>");
+        body.push_str(&totals_panel(upcoming.iter().chain(past.iter())));
+    }
     if state.editable() {
         let _ = write!(
             body,
@@ -367,6 +372,42 @@ fn trip_list(trips: &[Trip], state: &AppState) -> String {
         );
     }
     out.push_str("</ul>");
+    out
+}
+
+/// Nights, flights, mileage and countries across the given trips,
+/// rendered as a small definition list.
+fn totals_panel<'a>(trips: impl IntoIterator<Item = &'a Trip>) -> String {
+    let t = Totals::of(trips);
+    let mut out = String::from("<dl class=totals>");
+    let _ = write!(
+        out,
+        "<div><dt>Nights</dt><dd>{}</dd></div>\
+         <div><dt>Flights</dt><dd>{flights}</dd></div>\
+         <div><dt>Distance</dt><dd>{distance}</dd></div>\
+         <div><dt>Countries</dt><dd>{countries}</dd></div>",
+        t.nights,
+        flights = if t.flights_unknown_route > 0 {
+            format!(
+                "{} ({} without a known route)",
+                t.flights, t.flights_unknown_route
+            )
+        } else {
+            t.flights.to_string()
+        },
+        distance = if t.flights_unknown_route > 0 {
+            format!("{} km (lower bound)", t.distance_km)
+        } else {
+            format!("{} km", t.distance_km)
+        },
+        countries = if t.countries.is_empty() {
+            "-".to_string()
+        } else {
+            let list: Vec<&str> = t.countries.iter().map(String::as_str).collect();
+            format!("{} ({})", list.len(), list.join(", "))
+        },
+    );
+    out.push_str("</dl>");
     out
 }
 
@@ -779,6 +820,10 @@ background:var(--card);border:1px solid var(--line);border-left:3px solid var(--
 .segment.food{border-left-color:#bf5d76}\
 .tickets{margin-top:.35rem;font-size:.85rem}\
 .tickets li{margin-top:.15rem}\
+.totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.5rem;\
+padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-radius:8px;margin:0}\
+.totals dt{color:var(--dim);font-size:.75rem;text-transform:uppercase;letter-spacing:.06em}\
+.totals dd{margin:.1rem 0 0;font-weight:600;font-variant-numeric:tabular-nums}\
 .edit{display:flex;flex-direction:column;gap:.75rem}\
 .edit form{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.85rem 1rem}\
 .edit .fields{display:flex;flex-wrap:wrap;gap:.6rem;align-items:flex-end}\

@@ -30,6 +30,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{self, Fields};
+use crate::stats::Totals;
 use crate::store::Reservations;
 use crate::trips::{Store, StoredTrip};
 use crate::web::AppState;
@@ -51,6 +52,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/v1/trips/:id/reservations/*reservation",
             delete(remove_reservation_from_trip),
         )
+        .route("/api/v1/stats", get(stats))
 }
 
 /// A request or server failure rendered as JSON.
@@ -283,4 +285,34 @@ async fn remove_reservation_from_trip(
     let mut store = store_of(&state)?;
     edit::remove_reservation(&mut store, &id, &reservation)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Aggregate totals across every trip, as the CLI's `stats` prints
+/// and the index page shows.
+#[derive(Debug, Serialize)]
+struct ApiStats {
+    trips: usize,
+    nights: i64,
+    flights: usize,
+    flights_unknown_route: usize,
+    distance_km: u64,
+    countries: Vec<String>,
+}
+
+impl From<Totals> for ApiStats {
+    fn from(t: Totals) -> Self {
+        ApiStats {
+            trips: t.trips,
+            nights: t.nights,
+            flights: t.flights,
+            flights_unknown_route: t.flights_unknown_route,
+            distance_km: t.distance_km,
+            countries: t.countries.into_iter().collect(),
+        }
+    }
+}
+
+async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiStats>, ApiError> {
+    let (_, trips) = state.view()?;
+    Ok(Json(ApiStats::from(Totals::of(trips.iter()))))
 }

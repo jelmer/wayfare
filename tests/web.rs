@@ -199,6 +199,22 @@ async fn an_empty_archive_renders_a_hint() {
     assert!(body.contains("Nothing here yet"), "{body}");
 }
 
+/// The Totals panel on the index sums the fixture's return flight
+/// and its nights, and names the countries the flights touched.
+#[tokio::test]
+async fn index_shows_totals_across_the_trips() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Totals"), "{body}");
+    // The fixture is a return AMS-LIS: two flights, roughly 3700 km.
+    assert!(body.contains("<dd>2</dd>"), "flight count: {body}");
+    assert!(body.contains("NL"), "countries: {body}");
+    assert!(body.contains("PT"), "countries: {body}");
+}
+
 /// Text from an extractor reaches the page as data, never as markup.
 #[tokio::test]
 async fn venue_names_are_escaped() {

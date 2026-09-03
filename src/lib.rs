@@ -12,6 +12,7 @@ pub mod config;
 pub mod csrf;
 pub mod edit;
 pub mod model;
+pub mod stats;
 pub mod store;
 pub mod trip;
 pub mod trips;
