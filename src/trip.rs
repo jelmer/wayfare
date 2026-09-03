@@ -264,6 +264,81 @@ impl Trip {
         }
         days
     }
+
+    /// The layover before this segment, if the previous travel segment
+    /// arrived at the place it departs from.
+    ///
+    /// A layover is the wait between two travel legs at one port: you
+    /// arrive at AMS, then depart from AMS. Two flights on the same
+    /// booking connecting through a hub are the canonical case. A
+    /// hotel or a dinner in between isn't a layover - the trip is
+    /// doing something else in that time - so only consecutive travel
+    /// legs count, and only when they share a place.
+    ///
+    /// The gap is capped: an overnight sleep between two flights is a
+    /// stay, not a layover, and one calling it "26h in AMS" would read
+    /// oddly.
+    pub fn layover_before(&self, index: usize) -> Option<Layover> {
+        let next = self.segments.get(index)?;
+        if !next.kind.is_travel() {
+            return None;
+        }
+        let prev = (0..index)
+            .rev()
+            .map(|i| &self.segments[i])
+            .find(|s| s.kind.is_travel())?;
+
+        let (arrival_place, arrival_time) = match (prev.destination.as_ref(), prev.end) {
+            (Some(p), Some(t)) => (p, t),
+            _ => return None,
+        };
+        let departure_place = next.origin.as_ref()?;
+        if !arrival_place.same_as(departure_place) {
+            return None;
+        }
+
+        let gap = next.start.instant() - arrival_time.instant();
+        if gap <= Duration::zero() || gap > MAX_LAYOVER {
+            return None;
+        }
+        Some(Layover {
+            at: arrival_place.clone(),
+            duration: gap,
+        })
+    }
+}
+
+/// A wait between two travel legs at one port. "3h 15m in AMS".
+#[derive(Debug, Clone)]
+pub struct Layover {
+    pub at: Place,
+    pub duration: Duration,
+}
+
+/// A wait longer than this stops being a layover and becomes a stay:
+/// twelve hours in an airport is a layover, a night in a hotel between
+/// two flights is a night in a hotel.
+const MAX_LAYOVER: Duration = Duration::hours(24);
+
+/// Render a duration the way a traveller reads it: "3h 15m", "45m",
+/// "1d 2h". Sub-minute waits round up to a minute rather than showing
+/// as an empty string.
+pub fn format_duration(d: Duration) -> String {
+    let total_minutes = d.num_minutes().max(1);
+    let days = total_minutes / (24 * 60);
+    let hours = (total_minutes % (24 * 60)) / 60;
+    let minutes = total_minutes % 60;
+    let mut parts: Vec<String> = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if minutes > 0 || parts.is_empty() {
+        parts.push(format!("{minutes}m"));
+    }
+    parts.join(" ")
 }
 
 /// The single segment a ticket slug names, if it names exactly one.
@@ -1818,6 +1893,130 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 5, 17).unwrap(),
             "but the end date still followed"
         );
+    }
+
+    #[test]
+    fn format_duration_reads_naturally() {
+        assert_eq!(format_duration(Duration::minutes(45)), "45m");
+        assert_eq!(format_duration(Duration::minutes(60)), "1h");
+        assert_eq!(format_duration(Duration::minutes(195)), "3h 15m");
+        assert_eq!(format_duration(Duration::hours(26)), "1d 2h");
+        assert_eq!(format_duration(Duration::hours(24)), "1d");
+        assert_eq!(format_duration(Duration::seconds(30)), "1m");
+    }
+
+    #[test]
+    fn a_connection_at_a_hub_is_a_layover() {
+        let out = travel(
+            "A",
+            "AMS",
+            "CDG",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T08:30:00Z",
+        );
+        let onward = travel(
+            "A",
+            "CDG",
+            "LIS",
+            "2026-05-14T11:45:00Z",
+            "2026-05-14T13:30:00Z",
+        );
+        let trip = Trip {
+            id: "t".into(),
+            segments: vec![out, onward],
+            tickets: Vec::new(),
+            home: Home::default(),
+            stored: None,
+        };
+        assert!(trip.layover_before(0).is_none());
+        let layover = trip.layover_before(1).expect("layover expected");
+        assert_eq!(layover.at.label(), "CDG");
+        assert_eq!(format_duration(layover.duration), "3h 15m");
+    }
+
+    /// Two flights that don't share a hub aren't a connection - the
+    /// gap between AMS-LIS and LIS-BER isn't a layover, it's the trip.
+    #[test]
+    fn different_places_yield_no_layover() {
+        let a = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let b = travel(
+            "B",
+            "LIS",
+            "AMS",
+            "2026-05-17T18:00:00Z",
+            "2026-05-17T20:00:00Z",
+        );
+        let trip = Trip {
+            id: "t".into(),
+            segments: vec![a, b],
+            tickets: Vec::new(),
+            home: Home::default(),
+            stored: None,
+        };
+        assert!(trip.layover_before(1).is_none());
+    }
+
+    /// A hotel between two flights breaks the connection: it's not a
+    /// layover in the airport, it's the destination.
+    #[test]
+    fn a_stay_in_between_is_not_a_layover() {
+        let out = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let hotel = stay("H", "Hotel", "2026-05-14T15:00:00", "2026-05-16T11:00:00");
+        let back = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-05-16T18:00:00Z",
+            "2026-05-16T20:00:00Z",
+        );
+        let trip = Trip {
+            id: "t".into(),
+            segments: vec![out, hotel, back],
+            tickets: Vec::new(),
+            home: Home::default(),
+            stored: None,
+        };
+        assert!(trip.layover_before(2).is_none());
+    }
+
+    /// A night in the airport isn't a layover - it's a stay. Twelve
+    /// hours is a layover; twenty-six is not.
+    #[test]
+    fn a_very_long_gap_is_not_a_layover() {
+        let out = travel(
+            "A",
+            "AMS",
+            "CDG",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T08:30:00Z",
+        );
+        let onward = travel(
+            "A",
+            "CDG",
+            "LIS",
+            "2026-05-15T10:35:00Z",
+            "2026-05-15T12:20:00Z",
+        );
+        let trip = Trip {
+            id: "t".into(),
+            segments: vec![out, onward],
+            tickets: Vec::new(),
+            home: Home::default(),
+            stored: None,
+        };
+        assert!(trip.layover_before(1).is_none());
     }
 
     #[test]

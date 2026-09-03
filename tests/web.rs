@@ -258,6 +258,46 @@ async fn venue_names_are_escaped() {
     );
 }
 
+/// A connection through a hub gets a layover row between the two
+/// flights, the way tripit shows it.
+#[tokio::test]
+async fn a_connection_shows_the_layover_between_flights() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "reservations/2026/kl-out-2026-07-10.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"CX1",
+            "reservationFor":{"flightNumber":"1023",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"LHR"},
+              "arrivalAirport":{"iataCode":"AMS"},
+              "departureTime":"2026-07-10T07:00:00+01:00",
+              "arrivalTime":"2026-07-10T09:15:00+02:00"}}"#,
+    );
+    write(
+        tmp.path(),
+        "reservations/2026/kl-onward-2026-07-10.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"CX1",
+            "reservationFor":{"flightNumber":"877",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"NRT"},
+              "departureTime":"2026-07-10T12:30:00+02:00",
+              "arrivalTime":"2026-07-11T07:20:00+09:00"}}"#,
+    );
+
+    let (status, index) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let marker = "/trip/";
+    let start = index.find(marker).expect("a trip link") + marker.len();
+    let end = index[start..].find('"').expect("terminated href") + start;
+    let id = &index[start..end];
+
+    let (status, body) = get_text(tmp.path(), &format!("/trip/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("3h 15m in AMS"), "{body}");
+}
+
 /// Check-in and check-out arrive as bare dates, so the timeline must
 /// not print an invented "00:00" against the stay.
 #[tokio::test]

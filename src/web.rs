@@ -38,7 +38,7 @@ use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
 use crate::model::{Segment, SegmentKind};
 use crate::store::{self, Reservations, Ticket};
-use crate::trip::{self, Grouper, Trip};
+use crate::trip::{self, Grouper, Layover, Trip, format_duration};
 use crate::trips::Store;
 
 /// How the server should listen. Mirrors mailsift's
@@ -394,6 +394,7 @@ async fn show_trip(
     );
 
     body.push_str("<ol class=timeline>");
+    let mut cursor = 0;
     for (date, segments) in trip.by_day() {
         let _ = write!(
             body,
@@ -401,6 +402,11 @@ async fn show_trip(
             esc(&date.format("%A %-d %B %Y").to_string())
         );
         for segment in segments {
+            let index = cursor;
+            cursor += 1;
+            if let Some(layover) = trip.layover_before(index) {
+                body.push_str(&layover_entry(&layover));
+            }
             body.push_str(&segment_entry(segment, trip, &state, &trips));
         }
         body.push_str("</ul></li>");
@@ -518,6 +524,16 @@ fn trip_options(trips: &[&Trip]) -> String {
         );
     }
     out
+}
+
+/// The "3h 15m in AMS" row shown between two connecting travel legs.
+fn layover_entry(layover: &Layover) -> String {
+    format!(
+        "<li class=layover><span class=time></span>\
+         <div class=detail><span class=summary>{duration} in {place}</span></div></li>",
+        duration = esc(&format_duration(layover.duration)),
+        place = esc(layover.at.label()),
+    )
 }
 
 fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
@@ -812,6 +828,8 @@ background:var(--card);border:1px solid var(--line);border-left:3px solid var(--
 .segment.lodging{border-left-color:#9a6bb5}\
 .segment.event{border-left-color:#c2643f}\
 .segment.food{border-left-color:#bf5d76}\
+.layover{display:grid;grid-template-columns:8rem 1fr;gap:1rem;padding:.15rem 1rem .15rem 1rem;color:var(--dim);font-size:.85rem;font-style:italic;margin:.1rem 0}\
+.layover .summary{font-weight:normal}\
 .tickets{margin-top:.35rem;font-size:.85rem}\
 .tickets li{margin-top:.15rem}\
 .edit{display:flex;flex-direction:column;gap:.75rem}\
