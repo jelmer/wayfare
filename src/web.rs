@@ -39,7 +39,7 @@ use crate::edit::{self, Fields};
 use crate::model::{Segment, SegmentKind};
 use crate::stats::Totals;
 use crate::store::{self, Reservations, Ticket};
-use crate::trip::{self, Grouper, Layover, Trip, format_duration};
+use crate::trip::{self, Booking, Grouper, Layover, Trip, format_duration};
 use crate::trips::Store;
 
 /// How the server should listen. Mirrors mailsift's
@@ -455,6 +455,49 @@ fn totals_panel<'a>(trips: impl IntoIterator<Item = &'a Trip>) -> String {
     out
 }
 
+/// The "Bookings" panel: one row per PNR, listing the segments filed
+/// under it and any distinct travellers named on them. A booking
+/// covering both legs of a return, or every leg of a multi-passenger
+/// party, shows once with everything gathered under it.
+fn bookings_panel(bookings: &[Booking<'_>]) -> String {
+    let mut out = String::from("<ul class=bookings>");
+    for booking in bookings {
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut travellers: Vec<String> = Vec::new();
+        for segment in &booking.segments {
+            for name in &segment.under_name {
+                if seen.insert(name.to_lowercase()) {
+                    travellers.push(name.clone());
+                }
+            }
+        }
+        let _ = write!(
+            out,
+            "<li><div class=ref>Ref <code>{}</code></div>",
+            esc(booking.reference),
+        );
+        if !travellers.is_empty() {
+            let _ = write!(
+                out,
+                "<div class=party>{}</div>",
+                esc(&travellers.join(", "))
+            );
+        }
+        out.push_str("<ul class=legs>");
+        for segment in &booking.segments {
+            let _ = write!(
+                out,
+                "<li><span class=when>{}</span> <span class=summary>{}</span></li>",
+                esc(&segment.start.date().format("%-d %b").to_string()),
+                esc(&segment.summary()),
+            );
+        }
+        out.push_str("</ul></li>");
+    }
+    out.push_str("</ul>");
+    out
+}
+
 async fn show_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -470,11 +513,19 @@ async fn show_trip(
         Some(c) => format!(" <span class=eta>{}</span>", esc(&c)),
         None => String::new(),
     };
+    let party = trip.party();
+    let party_line = match party.is_empty() {
+        true => String::new(),
+        false => format!(
+            " &middot; <span class=party>{}</span>",
+            esc(&party.join(", "))
+        ),
+    };
     let _ = write!(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
          <h1>{title}</h1><p class=subtitle>{dates}{countdown} &middot; \
-         <a href=\"{ical}\" class=ical>Add to calendar</a></p>",
+         <a href=\"{ical}\" class=ical>Add to calendar</a>{party_line}</p>",
         home = esc(&state.url("/")),
         title = esc(&trip.title()),
         dates = esc(&date_range(trip.start_date(), trip.end_date())),
@@ -500,6 +551,13 @@ async fn show_trip(
         body.push_str("</ul></li>");
     }
     body.push_str("</ol>");
+
+    let bookings = trip.bookings();
+    if !bookings.is_empty() {
+        body.push_str("<h2>Bookings</h2>");
+        body.push_str(&bookings_panel(&bookings));
+    }
+
     if state.editable() {
         body.push_str(&edit_controls(trip, &trips, &state));
     }
@@ -651,8 +709,8 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
     if let Some(number) = &segment.reservation_number {
         notes.push(format!("Ref <code>{}</code>", esc(number)));
     }
-    if let Some(name) = &segment.under_name {
-        notes.push(esc(name));
+    if !segment.under_name.is_empty() {
+        notes.push(esc(&segment.under_name.join(", ")));
     }
     if !notes.is_empty() {
         let _ = write!(out, "<span class=notes>{}</span>", notes.join(" &middot; "));
@@ -922,6 +980,14 @@ background:var(--card);border:1px solid var(--line);border-left:3px solid var(--
 .layover .summary{font-weight:normal}\
 .tickets{margin-top:.35rem;font-size:.85rem}\
 .tickets li{margin-top:.15rem}\
+.subtitle .party{color:var(--dim)}\
+.bookings{display:flex;flex-direction:column;gap:.5rem}\
+.bookings>li{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.6rem .85rem}\
+.bookings .ref{font-size:.85rem;color:var(--dim)}\
+.bookings .party{font-size:.85rem;color:var(--dim);margin-top:.1rem}\
+.bookings .legs{margin-top:.3rem;font-size:.85rem}\
+.bookings .legs li{display:flex;gap:.6rem;padding:.05rem 0}\
+.bookings .legs .when{color:var(--dim);min-width:4rem}\
 .totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.5rem;\
 padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-radius:8px;margin:0}\
 .totals dt{color:var(--dim);font-size:.75rem;text-transform:uppercase;letter-spacing:.06em}\

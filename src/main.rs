@@ -418,8 +418,8 @@ fn print_segment(trip: &Trip, segment: &Segment) {
     if let Some(number) = &segment.reservation_number {
         notes.push(format!("ref {number}"));
     }
-    if let Some(name) = &segment.under_name {
-        notes.push(name.clone());
+    if !segment.under_name.is_empty() {
+        notes.push(segment.under_name.join(", "));
     }
     if !notes.is_empty() {
         println!("      {:<14} {:<10} {}", "", "", notes.join(" - "));

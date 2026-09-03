@@ -293,6 +293,45 @@ impl Trip {
             .collect()
     }
 
+    /// Every person named on any segment of this trip, in the order
+    /// they first appear on the timeline and deduplicated
+    /// case-insensitively. This is the "who's on the trip" summary.
+    pub fn party(&self) -> Vec<String> {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut out: Vec<String> = Vec::new();
+        for segment in &self.segments {
+            for name in &segment.under_name {
+                let key = name.to_lowercase();
+                if seen.insert(key) {
+                    out.push(name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The distinct booking references on this trip, each with the
+    /// segments it covers, sorted by first appearance. A PNR that
+    /// covers several legs (return flight, connecting train) lands as
+    /// one entry with every leg listed under it. Segments without a
+    /// booking reference are not included.
+    pub fn bookings(&self) -> Vec<Booking<'_>> {
+        let mut bookings: Vec<Booking<'_>> = Vec::new();
+        for segment in &self.segments {
+            let Some(reference) = segment.reservation_number.as_deref() else {
+                continue;
+            };
+            match bookings.iter_mut().find(|b| b.reference == reference) {
+                Some(existing) => existing.segments.push(segment),
+                None => bookings.push(Booking {
+                    reference,
+                    segments: vec![segment],
+                }),
+            }
+        }
+        bookings
+    }
+
     /// Segments grouped by the day they start on, in order. This is
     /// what the timeline renders.
     pub fn by_day(&self) -> Vec<(NaiveDate, Vec<&Segment>)> {
@@ -355,6 +394,16 @@ impl Trip {
 pub struct Layover {
     pub at: Place,
     pub duration: Duration,
+}
+
+/// One booking reference and the segments filed under it. A return
+/// booking, or a multi-leg itinerary sold as one, produces several
+/// segments sharing a reference: gathering them here lets the trip
+/// page show "here is your PNR and what it covers" in one place.
+#[derive(Debug)]
+pub struct Booking<'a> {
+    pub reference: &'a str,
+    pub segments: Vec<&'a Segment>,
 }
 
 /// A wait longer than this stops being a layover and becomes a stay:
@@ -872,7 +921,7 @@ mod tests {
             kind: SegmentKind::Flight,
             reservation_number: Some(number.to_string()),
             provider: Some("KLM".to_string()),
-            under_name: None,
+            under_name: Vec::new(),
             code: Some("100".to_string()),
             provider_code: Some("KL".to_string()),
             start: ts(start),
@@ -898,7 +947,7 @@ mod tests {
             kind: SegmentKind::Lodging,
             reservation_number: Some(number.to_string()),
             provider: Some(name.to_string()),
-            under_name: None,
+            under_name: Vec::new(),
             code: None,
             provider_code: None,
             start: ts(start),
@@ -2185,5 +2234,64 @@ mod tests {
             kind_counts(&trips[0]),
             vec![(SegmentKind::Flight, 2), (SegmentKind::Lodging, 1)]
         );
+    }
+
+    #[test]
+    fn party_collects_distinct_travellers_across_segments() {
+        let mut outbound = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        outbound.under_name = vec!["Ann".to_string(), "Bob".to_string()];
+        let mut hotel = stay("H", "Hotel", "2026-05-14T15:00:00", "2026-05-16T11:00:00");
+        hotel.under_name = vec!["ann".to_string()];
+        let mut inbound = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-05-16T18:00:00Z",
+            "2026-05-16T20:00:00Z",
+        );
+        inbound.under_name = vec!["Bob".to_string(), "Cara".to_string()];
+
+        let scan = scan_of(vec![outbound, hotel, inbound], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        assert_eq!(
+            trips[0].party(),
+            vec!["Ann".to_string(), "Bob".to_string(), "Cara".to_string()]
+        );
+    }
+
+    #[test]
+    fn bookings_group_legs_sharing_a_reference() {
+        let mut outbound = travel(
+            "PNR1",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        outbound.under_name = vec!["Ann".to_string()];
+        let hotel = stay("H99", "Hotel", "2026-05-14T15:00:00", "2026-05-16T11:00:00");
+        let mut inbound = travel(
+            "PNR1",
+            "LIS",
+            "AMS",
+            "2026-05-16T18:00:00Z",
+            "2026-05-16T20:00:00Z",
+        );
+        inbound.under_name = vec!["Ann".to_string()];
+
+        let scan = scan_of(vec![outbound, hotel, inbound], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        let bookings = trips[0].bookings();
+        assert_eq!(bookings.len(), 2);
+        assert_eq!(bookings[0].reference, "PNR1");
+        assert_eq!(bookings[0].segments.len(), 2);
+        assert_eq!(bookings[1].reference, "H99");
+        assert_eq!(bookings[1].segments.len(), 1);
     }
 }

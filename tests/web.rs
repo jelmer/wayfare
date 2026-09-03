@@ -23,7 +23,8 @@ fn fixture(root: &Path) {
         root,
         "reservations/2026/klm-xk9p2r-2026-05-14.json",
         br#"{"@type":"FlightReservation","reservationNumber":"XK9P2R",
-            "underName":{"name":"Jelmer Vernooij"},
+            "underName":[{"@type":"Person","name":"Jelmer Vernooij"},
+                         {"@type":"Person","name":"Ada Lovelace"}],
             "reservationFor":{"flightNumber":"1023",
               "airline":{"iataCode":"KL","name":"KLM"},
               "departureAirport":{"iataCode":"AMS","address":{"addressLocality":"Amsterdam"}},
@@ -35,6 +36,8 @@ fn fixture(root: &Path) {
         root,
         "reservations/2026/klm-xk9p2r-2026-05-17.json",
         br#"{"@type":"FlightReservation","reservationNumber":"XK9P2R",
+            "underName":[{"@type":"Person","name":"Jelmer Vernooij"},
+                         {"@type":"Person","name":"Ada Lovelace"}],
             "reservationFor":{"flightNumber":"1698",
               "airline":{"iataCode":"KL","name":"KLM"},
               "departureAirport":{"iataCode":"LIS"},
@@ -140,6 +143,45 @@ async fn trip_page_shows_every_segment_on_its_day() {
     assert!(body.contains("Stay at Hotel Alegria"), "{body}");
     assert!(body.contains("Rua Garrett 12, Lisbon"), "{body}");
     assert!(body.contains("XK9P2R"), "{body}");
+}
+
+/// A booking made for a party lists every traveller once on the trip
+/// page, and gathers the shared PNR's legs under one entry.
+#[tokio::test]
+async fn trip_page_shows_the_party_and_the_bookings() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    // Party line in the subtitle names both travellers, without a
+    // duplicate for the second leg of the same booking.
+    assert!(
+        body.contains("<span class=party>Jelmer Vernooij, Ada Lovelace</span>"),
+        "party line missing: {body}"
+    );
+    // The bookings panel gathers a shared PNR's legs into one entry,
+    // rather than repeating the reference row for each leg.
+    let bookings_panel = body
+        .split_once("<h2>Bookings</h2>")
+        .expect("bookings header missing")
+        .1
+        .split_once("<h2>")
+        .map(|(before, _)| before)
+        .unwrap_or_else(|| body.split_once("<h2>Bookings</h2>").unwrap().1);
+    assert_eq!(
+        bookings_panel.matches("Ref <code>XK9P2R</code>").count(),
+        1,
+        "PNR should appear once in the bookings panel: {bookings_panel}"
+    );
+    assert!(
+        bookings_panel.contains("KL1023: AMS to LIS"),
+        "outbound leg missing: {bookings_panel}"
+    );
+    assert!(
+        bookings_panel.contains("KL1698: LIS to AMS"),
+        "return leg missing: {bookings_panel}"
+    );
 }
 
 /// The boarding pass names the outbound flight, so it belongs to that

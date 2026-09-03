@@ -146,8 +146,8 @@ fn description_of(segment: &Segment) -> Option<String> {
     if let Some(number) = &segment.reservation_number {
         parts.push(format!("Ref {number}"));
     }
-    if let Some(name) = &segment.under_name {
-        parts.push(name.clone());
+    if !segment.under_name.is_empty() {
+        parts.push(segment.under_name.join(", "));
     }
     if segment.kind == SegmentKind::Food
         && let Some(detail) = &segment.detail
@@ -174,7 +174,7 @@ mod tests {
             kind: SegmentKind::Flight,
             reservation_number: Some("XK9P2R".to_string()),
             provider: Some("KLM".to_string()),
-            under_name: Some("Jelmer".to_string()),
+            under_name: vec!["Jelmer".to_string()],
             code: Some("1023".to_string()),
             provider_code: Some("KL".to_string()),
             start: ts("2026-05-14T07:25:00+02:00"),
