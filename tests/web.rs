@@ -204,7 +204,7 @@ async fn trip_page_shows_the_party_and_the_bookings() {
     // With Jelmer configured as the user, the subtitle names them
     // separately from Ada.
     assert!(
-        body.contains("<span class=you>You: Jelmer Vernooij</span>"),
+        body.contains("<span class=you>You</span>"),
         "you line missing: {body}"
     );
     assert!(

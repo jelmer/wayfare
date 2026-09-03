@@ -572,10 +572,7 @@ fn party_subtitle(yours: &[String], others: &[String]) -> String {
     }
     let mut parts: Vec<String> = Vec::new();
     if !yours.is_empty() {
-        parts.push(format!(
-            "<span class=you>You: {}</span>",
-            esc(&yours.join(", "))
-        ));
+        parts.push("<span class=you>You</span>".to_string());
     }
     if !others.is_empty() {
         parts.push(format!(
