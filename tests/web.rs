@@ -89,6 +89,7 @@ fn app_based(root: &Path, base_path: &str) -> axum::Router {
         base_path: base_path.to_string(),
         csrf: Default::default(),
         flight_status: None,
+        geocode: Default::default(),
     })
 }
 
@@ -200,6 +201,7 @@ async fn trip_page_shows_the_party_and_the_bookings() {
         base_path: String::new(),
         csrf: Default::default(),
         flight_status: None,
+        geocode: Default::default(),
     });
     let (status, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
@@ -265,6 +267,7 @@ async fn other_travellers_bookings_hide_and_reveal() {
             base_path: String::new(),
             csrf: Default::default(),
             flight_status: None,
+            geocode: Default::default(),
         })
     };
 
@@ -333,6 +336,7 @@ async fn a_ticket_for_someone_else_is_labelled() {
         base_path: String::new(),
         csrf: Default::default(),
         flight_status: None,
+        geocode: Default::default(),
     });
     let (_, body) = get_text_with(app, "/trip/2026-05-lisbon?others=1").await;
     assert!(
@@ -992,6 +996,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         base_path: String::new(),
         csrf: Default::default(),
         flight_status: None,
+        geocode: Default::default(),
     });
     let (status, body, _) = get_with(read_only, "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
@@ -1007,6 +1012,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         base_path: String::new(),
         csrf: Default::default(),
         flight_status: None,
+        geocode: Default::default(),
     });
     let response = read_only
         .oneshot(
@@ -1320,6 +1326,7 @@ async fn trip_page_shows_a_flight_status_pill() {
         base_path: String::new(),
         csrf: Default::default(),
         flight_status: Some(Arc::new(service)),
+        geocode: Default::default(),
     });
 
     // The trip id is derived from the flight's date, so build the
@@ -1394,6 +1401,7 @@ async fn distant_flights_get_no_pill() {
         base_path: String::new(),
         csrf: Default::default(),
         flight_status: Some(Arc::new(service)),
+        geocode: Default::default(),
     });
     let (code, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
     assert_eq!(code, StatusCode::OK);

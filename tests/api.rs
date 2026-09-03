@@ -60,6 +60,7 @@ fn app(root: &Path) -> axum::Router {
         base_path: String::new(),
         csrf: Default::default(),
         flight_status: None,
+        geocode: Default::default(),
     })
 }
 
@@ -459,6 +460,7 @@ async fn a_readonly_deployment_refuses_trip_writes() {
         base_path: String::new(),
         csrf: Default::default(),
         flight_status: None,
+        geocode: Default::default(),
     });
     let body = r#"{"id": "x", "start": "2027-01-05", "end": "2027-01-15"}"#;
     let (status, _) = json_body(app, "POST", "/api/v1/trips", body).await;
@@ -477,6 +479,7 @@ async fn without_a_reservations_dir_uploads_are_refused() {
         base_path: String::new(),
         csrf: Default::default(),
         flight_status: None,
+        geocode: Default::default(),
     });
     let body = r#"{"path": "2026/x.json", "content": {}}"#;
     let (status, _) = json_body(app, "POST", "/api/v1/reservations", body).await;

@@ -12,6 +12,7 @@ pub mod config;
 pub mod csrf;
 pub mod edit;
 pub mod flight_status;
+pub mod geocode;
 pub mod ical;
 pub mod model;
 pub mod stats;

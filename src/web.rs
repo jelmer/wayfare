@@ -110,6 +110,10 @@ pub struct AppState {
     /// Wrapped in `Arc` because `AppState` is `Clone`ed into each
     /// request handler.
     pub flight_status: Option<Arc<crate::flight_status::Service>>,
+    /// Cached coordinates for places whose reservation didn't spell
+    /// them out. Filled from disk on startup and by an optional
+    /// warm-up task; read-only from here.
+    pub geocode: crate::geocode::Cache,
 }
 
 impl AppState {

@@ -31,6 +31,14 @@ pub struct Config {
     /// Live flight-status lookups. Off unless an API key is set.
     #[serde(default)]
     pub flight_status: FlightStatus,
+    /// Nominatim-backed geocoding for places whose reservation didn't
+    /// carry coordinates. On by default; the User-Agent already names
+    /// the project so [Nominatim's usage policy] is satisfied without
+    /// any setup.
+    ///
+    /// [Nominatim's usage policy]: https://operations.osmfoundation.org/policies/nominatim/
+    #[serde(default)]
+    pub geocode: Geocode,
 }
 
 /// Configuration for the live flight-status feature.
@@ -93,6 +101,33 @@ pub fn flight_status_cache_dir() -> Option<PathBuf> {
     xdg::BaseDirectories::with_prefix("tripmate")
         .get_cache_home()
         .map(|d| d.join("flight-status"))
+}
+
+/// Whether to fill in missing coordinates by calling out to OpenStreetMap's
+/// Nominatim service, and (optionally) how to identify ourselves when we do.
+#[derive(Debug, Deserialize, Clone)]
+pub struct Geocode {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Appended to the User-Agent when set, so the Nominatim operators
+    /// have a way to reach the specific person running this instance
+    /// (rather than the project's maintainer). Optional: the default
+    /// User-Agent already points to the project's issue tracker.
+    #[serde(default)]
+    pub contact_email: Option<String>,
+}
+
+impl Default for Geocode {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            contact_email: None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Where the stored trips live: one YAML file each, under

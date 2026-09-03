@@ -236,20 +236,75 @@ fn main() -> Result<()> {
             let flight_status =
                 tripmate::flight_status::Service::from_config(&config.flight_status)?
                     .map(std::sync::Arc::new);
+            let geocode_client = tripmate::geocode::Client::new(&config.geocode)?;
             let state = AppState {
                 trips_dir: tripmate::config::trips_dir(),
-                reservations_dir: config.reservations_dir,
-                tickets_dir: config.tickets_dir,
+                reservations_dir: config.reservations_dir.clone(),
+                tickets_dir: config.tickets_dir.clone(),
                 grouping,
                 user: config.user,
                 base_path: normalise_base_path(&base_path),
                 csrf: Default::default(),
                 flight_status,
+                geocode: tripmate::geocode::Cache::load()?,
             };
             let listen = Listen::parse(&listen)?;
-            tokio::runtime::Runtime::new()?.block_on(serve(state, listen, socket_mode))
+            let runtime = tokio::runtime::Runtime::new()?;
+            if let Some(client) = geocode_client {
+                let cache = state.geocode.clone();
+                let reservations_dir = config.reservations_dir.clone();
+                let tickets_dir = config.tickets_dir.clone();
+                runtime.spawn(async move {
+                    warm_geocode_cache(client, cache, reservations_dir, tickets_dir).await;
+                });
+            }
+            runtime.block_on(serve(state, listen, socket_mode))
         }
     }
+}
+
+/// Walk the archive once and fill in coordinates for every place that
+/// doesn't have any. Runs as a background task alongside the web
+/// server: the map (when there is one) reads whatever is in the cache
+/// at render time, and gets richer as the walk progresses.
+///
+/// Errors are logged rather than propagated - the web server keeps
+/// serving with whatever the cache already has, and the next start-up
+/// gets another try.
+async fn warm_geocode_cache(
+    client: tripmate::geocode::Client,
+    cache: tripmate::geocode::Cache,
+    reservations_dir: Option<PathBuf>,
+    tickets_dir: Option<PathBuf>,
+) {
+    let scan = match tripmate::store::scan(reservations_dir.as_deref(), tickets_dir.as_deref()) {
+        Ok(scan) => scan,
+        Err(err) => {
+            tracing::warn!("geocode warm-up skipped, scan failed: {err:#}");
+            return;
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut places = Vec::new();
+    for segment in scan.segments() {
+        for place in [segment.origin.as_ref(), segment.destination.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if place.coord.is_some() {
+                continue;
+            }
+            let Some(key) = tripmate::geocode::query_for(place) else {
+                continue;
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            places.push(place.clone());
+        }
+    }
+    tracing::info!("geocoding {} place(s) in the background", places.len());
+    tripmate::geocode::warm(&cache, &client, places).await;
 }
 
 /// Print every trip found on disk, with the bookings and tickets that
