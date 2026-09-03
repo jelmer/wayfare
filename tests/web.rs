@@ -716,7 +716,103 @@ async fn the_trip_list_shows_a_countdown_for_upcoming_trips() {
     assert!(!past.contains("Underway"), "{past}");
 }
 
+/// A second fixture: a Berlin trip in a different year, so the search
+/// tests have more than one trip to sift through.
+fn berlin_fixture(root: &Path) {
+    write(
+        root,
+        "reservations/2025/klm-b3-2025-09-10.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"B3",
+            "reservationFor":{"flightNumber":"1789",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"BER","address":{"addressLocality":"Berlin"}},
+              "departureTime":"2025-09-10T08:00:00Z",
+              "arrivalTime":"2025-09-10T10:00:00Z"}}"#,
+    );
+}
+
+#[tokio::test]
+async fn the_index_has_a_search_box() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("<form"), "search form: {body}");
+    assert!(body.contains("name=q"), "search input: {body}");
+}
+
+#[tokio::test]
+async fn search_filters_the_trip_list_by_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    berlin_fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/?q=lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Trip to Lisbon"), "{body}");
+    assert!(!body.contains("Trip to Berlin"), "{body}");
+}
+
+#[tokio::test]
+async fn search_filters_by_year() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    berlin_fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/?q=2025").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Trip to Berlin"), "{body}");
+    assert!(!body.contains("Trip to Lisbon"), "{body}");
+}
+
+#[tokio::test]
+async fn search_filters_by_stored_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    berlin_fixture(tmp.path());
+
+    post(tmp.path(), "/trip/2026-05-lisbon/update", "").await;
+    post(
+        tmp.path(),
+        "/trip/2026-05-lisbon/update",
+        "name=Family+Holiday&start=2026-05-14&end=2026-05-17",
+    )
+    .await;
+
+    let (status, body) = get_text(tmp.path(), "/?q=holiday").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Family Holiday"), "{body}");
+    assert!(!body.contains("Trip to Berlin"), "{body}");
+}
+
+#[tokio::test]
+async fn search_with_no_matches_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/?q=tokyo").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("No trips match"), "{body}");
+    assert!(!body.contains("Trip to Lisbon"), "{body}");
+}
+
+#[tokio::test]
+async fn an_empty_query_returns_every_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    berlin_fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/?q=").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Trip to Lisbon"), "{body}");
+    assert!(body.contains("Trip to Berlin"), "{body}");
+}
+
 /// Every edit form must carry a token, or the button silently fails.
+/// The read-only search form on the index is exempt: a GET form
+/// doesn't change state, so cross-site posts don't apply.
 #[tokio::test]
 async fn every_edit_form_carries_a_token() {
     let tmp = tempfile::tempdir().unwrap();
@@ -724,9 +820,12 @@ async fn every_edit_form_carries_a_token() {
 
     for uri in ["/", "/trip/2026-05-lisbon"] {
         let (_, body) = get_text(tmp.path(), uri).await;
-        let forms = body.matches("<form").count();
+        let post_forms = body.matches("method=post").count();
         let tokens = body.matches("name=csrf").count();
-        assert!(forms > 0, "{uri} should have forms");
-        assert_eq!(forms, tokens, "{uri}: {forms} forms but {tokens} tokens");
+        assert!(post_forms > 0, "{uri} should have forms");
+        assert_eq!(
+            post_forms, tokens,
+            "{uri}: {post_forms} post forms but {tokens} tokens"
+        );
     }
 }
