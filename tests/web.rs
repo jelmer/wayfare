@@ -669,12 +669,11 @@ async fn an_unknown_trip_is_not_found_rather_than_a_server_error() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-/// The split button no longer asks the user to invent an id: submit
-/// just the reservation and the handler generates one in the same
-/// `YYYY-MM-{destination}` shape as an inferred trip, then redirects
-/// to it.
+/// The move dropdown carries a "Create new trip" sentinel; picking
+/// it splits the reservation out into a freshly generated trip
+/// rather than filing it into an existing one.
 #[tokio::test]
-async fn splitting_a_reservation_generates_a_trip_id() {
+async fn move_to_new_trip_splits_the_reservation() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
@@ -683,8 +682,8 @@ async fn splitting_a_reservation_generates_a_trip_id() {
 
     let (status, location) = post_on(
         &app,
-        "/trip/2026-05-lisbon/split",
-        "reservation=2026/hotel-alegria-h-55120.json",
+        "/move",
+        "reservation=2026/hotel-alegria-h-55120.json&to=:new",
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -702,23 +701,22 @@ async fn splitting_a_reservation_generates_a_trip_id() {
     );
 }
 
-/// The split popover offers a plain button, not a text input asking
-/// for a new trip id. The old `name=id` field is gone.
+/// The move popover carries one dropdown, with a "Create new trip"
+/// option instead of a separate split form.
 #[tokio::test]
-async fn the_split_form_asks_for_no_id() {
+async fn the_move_dropdown_offers_a_create_new_trip_option() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
     let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
-    let split_start = body
-        .find("action=\"/trip/2026-05-lisbon/split\"")
-        .expect("split form not found");
-    let split_end = body[split_start..].find("</form>").expect("form end") + split_start;
-    let form = &body[split_start..split_end];
-    assert!(!form.contains("name=id"), "id input still present: {form}");
     assert!(
-        form.contains("<button type=submit>"),
-        "no submit button: {form}"
+        body.contains(">Create new trip</option>"),
+        "no create-new-trip option: {body}"
+    );
+    // The old separate split form is gone.
+    assert!(
+        !body.contains("action=\"/trip/2026-05-lisbon/split\""),
+        "stale split form remains: {body}"
     );
 }
 
@@ -835,6 +833,29 @@ async fn trip_editing_is_a_header_popover() {
     }
 }
 
+/// The New trip icon sits at the top of the index page rather than
+/// as a bare form at the bottom. The old inline `<h2>New trip</h2>`
+/// section should be gone.
+#[tokio::test]
+async fn new_trip_is_a_header_popover_on_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/").await;
+    assert!(
+        body.contains("aria-label=\"New trip\""),
+        "no new-trip icon: {body}"
+    );
+    assert!(
+        body.contains("action=\"/create\""),
+        "no create form: {body}"
+    );
+    assert!(
+        !body.contains("<h2>New trip</h2>"),
+        "old new-trip section remains: {body}"
+    );
+}
+
 /// Delete lives in the trip header: a trash icon next to the merge
 /// popover, opening a small confirmation popover rather than a full
 /// form at the bottom of the page.
@@ -908,7 +929,6 @@ async fn edit_routes_reject_get() {
         "/trip/2026-05-lisbon/delete",
         "/trip/2026-05-lisbon/update",
         "/trip/2026-05-lisbon/remove",
-        "/trip/2026-05-lisbon/split",
         "/move",
         "/merge",
         "/create",

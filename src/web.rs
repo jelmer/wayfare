@@ -191,7 +191,6 @@ pub fn router(state: AppState) -> Router {
         .route("/ticket/:slug", get(ticket))
         .route("/trip/:id/update", post(update_trip))
         .route("/trip/:id/delete", post(delete_trip))
-        .route("/trip/:id/split", post(split_trip))
         .route("/trip/:id/remove", post(remove_reservation))
         .route("/move", post(move_reservation))
         .route("/merge", post(merge_trips))
@@ -360,7 +359,14 @@ async fn index(
     let (upcoming, past) = trip::partition(trips, Utc::now());
 
     let mut body = String::new();
-    body.push_str("<h1>Trips</h1>");
+    let heading_actions = match state.editable() {
+        true => format!(
+            " <span class=header-actions>{}</span>",
+            new_trip_popover(&state)
+        ),
+        false => String::new(),
+    };
+    let _ = write!(body, "<h1>Trips{heading_actions}</h1>");
     body.push_str(&search_form(&query, &state));
 
     if upcoming.is_empty() && past.is_empty() {
@@ -389,24 +395,29 @@ async fn index(
         body.push_str("<h2>Totals</h2>");
         body.push_str(&totals_panel(upcoming.iter().chain(past.iter())));
     }
-    if state.editable() && trimmed.is_empty() {
-        let _ = write!(
-            body,
-            "<h2>New trip</h2><div class=edit>\
-             <form method=post action=\"{action}\" class=fields>{csrf}\
-             <p class=note>An empty trip to fill in later. Bookings are moved into \
-             it from their own pages.</p>\
-             <label>Id<input name=id required placeholder=\"2027-01-japan\"></label>\
-             <label>Name<input name=name></label>\
-             <label>Destinations<input name=destinations placeholder=\"comma separated\"></label>\
-             <label>Start<input name=start type=date required></label>\
-             <label>End<input name=end type=date required></label>\
-             <button type=submit>Create</button></form></div>",
-            action = esc(&state.url("/create")),
-            csrf = state.csrf_field(),
-        );
-    }
     Ok(Html(page("Trips", &body)))
+}
+
+/// The "New trip" icon on the index. Same shape as the trip-header
+/// popovers: a `<details>` whose summary is the icon and whose body
+/// holds the form.
+fn new_trip_popover(state: &AppState) -> String {
+    format!(
+        "<details class=\"popover header-popover anchor-left\">\
+         <summary class=iconbtn title=\"New trip\" aria-label=\"New trip\">&#x2B;</summary>\
+         <div class=popup>\
+         <form method=post action=\"{action}\" class=fields>{csrf}\
+         <p class=note>An empty trip to fill in later. Bookings are moved into it \
+         from their own pages.</p>\
+         <label>Id<input name=id required placeholder=\"2027-01-japan\"></label>\
+         <label>Name<input name=name></label>\
+         <label>Destinations<input name=destinations placeholder=\"comma separated\"></label>\
+         <label>Start<input name=start type=date required></label>\
+         <label>End<input name=end type=date required></label>\
+         <button type=submit>Create</button></form></div></details>",
+        action = esc(&state.url("/create")),
+        csrf = state.csrf_field(),
+    )
 }
 
 fn trip_list(trips: &[Trip], state: &AppState) -> String {
@@ -611,7 +622,7 @@ async fn show_trip(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
          <h1>{title}</h1><p class=subtitle>{dates}{countdown} &middot; \
-         <a href=\"{ical}\" class=ical>Add to calendar</a>{party_line}{actions}</p>",
+         <a href=\"{ical}\" class=ical>Export iCal</a>{party_line}{actions}</p>",
         home = esc(&state.url("/")),
         title = esc(&trip.title()),
         dates = esc(&date_range(trip.start_date(), trip.end_date())),
@@ -890,39 +901,30 @@ fn segment_actions(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Tr
     let mut out = String::from("<div class=actions>");
 
     if can_move || can_split {
-        out.push_str(
+        // One dropdown covers both moving to an existing trip and
+        // splitting into a new one - "Create new trip" is a sentinel
+        // option the /move handler dispatches on.
+        let new_option = match can_split {
+            true => format!(
+                "<option value=\"{sentinel}\">Create new trip</option>",
+                sentinel = MOVE_TO_NEW_TRIP,
+            ),
+            false => String::new(),
+        };
+        let _ = write!(
+            out,
             "<details class=popover><summary class=iconbtn title=\"Move to another trip\" \
-             aria-label=\"Move\">&#x279C;</summary><div class=popup>",
+             aria-label=\"Move\">&#x279C;</summary><div class=popup>\
+             <form method=post action=\"{action}\" class=fields>{csrf}\
+             <input type=hidden name=reservation value=\"{reservation}\">\
+             <label>Move to<select name=to required>\
+             <option value=\"\">Pick a trip</option>{new_option}{options}</select></label>\
+             <button type=submit>Move</button></form></div></details>",
+            action = esc(&state.url("/move")),
+            csrf = state.csrf_field(),
+            reservation = esc(&segment.source),
+            options = trip_options(&others),
         );
-        if can_move {
-            let _ = write!(
-                out,
-                "<form method=post action=\"{action}\" class=fields>{csrf}\
-                 <input type=hidden name=reservation value=\"{reservation}\">\
-                 <label>Move to<select name=to required>\
-                 <option value=\"\">Pick a trip</option>{options}</select></label>\
-                 <button type=submit>Move</button></form>",
-                action = esc(&state.url("/move")),
-                csrf = state.csrf_field(),
-                reservation = esc(&segment.source),
-                options = trip_options(&others),
-            );
-        }
-        if can_split {
-            // Split's id is generated from the split-off booking's
-            // dates and destination, so the user doesn't have to
-            // invent one. Rename via the trip's Edit popover after.
-            let _ = write!(
-                out,
-                "<form method=post action=\"{action}\" class=fields>{csrf}\
-                 <input type=hidden name=reservation value=\"{reservation}\">\
-                 <button type=submit>Or split into a new trip</button></form>",
-                action = esc(&state.url(&format!("/trip/{}/split", trip.id))),
-                csrf = state.csrf_field(),
-                reservation = esc(&segment.source),
-            );
-        }
-        out.push_str("</div></details>");
     }
 
     if can_remove {
@@ -1212,6 +1214,7 @@ button:hover{border-color:var(--accent)}\
 .header-actions{display:inline-flex;gap:.2rem;vertical-align:middle}\
 .header-popover{display:inline-block;vertical-align:middle}\
 .header-popover.floating>.popup{left:auto;right:0;max-width:30rem}\
+.header-popover.anchor-left.floating>.popup{left:0;right:auto}\
 .popup form.fields{display:flex;flex-wrap:wrap;gap:.5rem;align-items:flex-end;margin:0}\
 .popup form.fields+form.fields{margin-top:.55rem;padding-top:.55rem;border-top:1px solid var(--line)}\
 .popup .note{margin:0 0 .55rem;color:var(--dim);font-size:.85rem}\
@@ -1455,30 +1458,66 @@ struct MoveForm {
     to: String,
 }
 
+/// Sentinel `to` value that asks the /move handler to split the
+/// reservation into a fresh trip rather than file it into an
+/// existing one. A leading `:` keeps it out of the valid trip id
+/// space (ids are ASCII alphanumeric plus `-` and `_`).
+const MOVE_TO_NEW_TRIP: &str = ":new";
+
 async fn move_reservation(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Form(form): Form<MoveForm>,
 ) -> Result<Response, Error> {
     check_csrf(&state, &headers, &form.csrf.csrf)?;
+    let to = form.to.trim();
     // The select carries a blank placeholder option; submitting it
     // means no trip was chosen.
-    if form.to.trim().is_empty() {
+    if to.is_empty() {
         return Err(Error(
             StatusCode::BAD_REQUEST,
             "pick a trip to move the booking to".to_string(),
         ));
     }
-    let to = form.to.clone();
-    with_store(&state, |store, trips| {
-        edit::move_reservations(
-            store,
-            trips,
-            std::slice::from_ref(&form.reservation),
-            &form.to,
-        )
-    })?;
-    Ok(redirect(&state, &format!("/trip/{to}")))
+    require_store(&state)?;
+    let (mut store, trips) = state.view()?;
+    let target = match to {
+        MOVE_TO_NEW_TRIP => {
+            let from = store
+                .trip_for(&form.reservation)
+                .map(|t| t.id.clone())
+                .or_else(|| {
+                    trips
+                        .iter()
+                        .find(|t| t.segments.iter().any(|s| s.source == form.reservation))
+                        .map(|t| t.id.clone())
+                })
+                .ok_or_else(|| {
+                    Error(
+                        StatusCode::BAD_REQUEST,
+                        format!("no trip holds {}", form.reservation),
+                    )
+                })?;
+            edit::split(
+                &mut store,
+                &trips,
+                &from,
+                std::slice::from_ref(&form.reservation),
+                None,
+                None,
+            )?
+        }
+        id => {
+            edit::move_reservations(
+                &mut store,
+                &trips,
+                std::slice::from_ref(&form.reservation),
+                id,
+            )?;
+            id.to_string()
+        }
+    };
+    Ok(redirect(&state, &format!("/trip/{target}")))
 }
 
 #[derive(Deserialize)]
@@ -1508,33 +1547,6 @@ async fn merge_trips(
         .map(|_| ())
     })?;
     Ok(redirect(&state, &format!("/trip/{into}")))
-}
-
-#[derive(Deserialize)]
-struct SplitForm {
-    #[serde(flatten)]
-    csrf: Csrf,
-    reservation: String,
-}
-
-async fn split_trip(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    headers: HeaderMap,
-    Form(form): Form<SplitForm>,
-) -> Result<Response, Error> {
-    check_csrf(&state, &headers, &form.csrf.csrf)?;
-    require_store(&state)?;
-    let (mut store, trips) = state.view()?;
-    let new_id = edit::split(
-        &mut store,
-        &trips,
-        &id,
-        std::slice::from_ref(&form.reservation),
-        None,
-        None,
-    )?;
-    Ok(redirect(&state, &format!("/trip/{new_id}")))
 }
 
 #[derive(Deserialize)]
