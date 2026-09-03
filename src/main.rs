@@ -233,6 +233,9 @@ fn main() -> Result<()> {
             base_path,
             socket_mode,
         } => {
+            let flight_status =
+                tripmate::flight_status::Service::from_config(&config.flight_status)?
+                    .map(std::sync::Arc::new);
             let state = AppState {
                 trips_dir: tripmate::config::trips_dir(),
                 reservations_dir: config.reservations_dir,
@@ -241,6 +244,7 @@ fn main() -> Result<()> {
                 user: config.user,
                 base_path: normalise_base_path(&base_path),
                 csrf: Default::default(),
+                flight_status,
             };
             let listen = Listen::parse(&listen)?;
             tokio::runtime::Runtime::new()?.block_on(serve(state, listen, socket_mode))

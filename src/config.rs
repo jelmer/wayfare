@@ -28,6 +28,71 @@ pub struct Config {
     /// from those of anyone else on the same trip.
     #[serde(default)]
     pub user: User,
+    /// Live flight-status lookups. Off unless an API key is set.
+    #[serde(default)]
+    pub flight_status: FlightStatus,
+}
+
+/// Configuration for the live flight-status feature.
+///
+/// The feature is entirely opt-in: with no `api_key`, tripmate makes no
+/// outbound calls and the timeline renders as before. When a key is
+/// set, the trip page fetches status for flights whose scheduled
+/// departure falls within `lookahead_hours` of now, and shows a small
+/// pill next to each.
+#[derive(Debug, Deserialize, Clone)]
+pub struct FlightStatus {
+    /// AeroDataBox API key from RapidAPI. Absent means the feature is
+    /// off, no calls are made, and no pills are rendered.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// How long a cached lookup stays fresh before it is refetched.
+    /// Short enough to catch a live delay, long enough that repeated
+    /// page loads don't burn the free-tier quota.
+    #[serde(default = "default_ttl_minutes")]
+    pub cache_ttl_minutes: u32,
+    /// How far ahead of now to bother looking up. Flights further out
+    /// don't have live status yet, and flights further in the past are
+    /// history the user doesn't need us to spend API calls on.
+    #[serde(default = "default_lookahead_hours")]
+    pub lookahead_hours: u32,
+}
+
+fn default_ttl_minutes() -> u32 {
+    10
+}
+
+fn default_lookahead_hours() -> u32 {
+    24
+}
+
+impl Default for FlightStatus {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            cache_ttl_minutes: default_ttl_minutes(),
+            lookahead_hours: default_lookahead_hours(),
+        }
+    }
+}
+
+impl FlightStatus {
+    /// Whether the feature is on. Without a key we can't call the
+    /// provider, so there's nothing to render either.
+    pub fn is_enabled(&self) -> bool {
+        self.api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+    }
+}
+
+/// Where cached flight-status lookups live: one JSON file per
+/// (flight number, date) pair under
+/// `$XDG_CACHE_HOME/tripmate/flight-status`.
+pub fn flight_status_cache_dir() -> Option<PathBuf> {
+    xdg::BaseDirectories::with_prefix("tripmate")
+        .get_cache_home()
+        .map(|d| d.join("flight-status"))
 }
 
 /// Where the stored trips live: one YAML file each, under

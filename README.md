@@ -173,6 +173,34 @@ or `tripmate list --show-others`. The trip page also lists other
 travellers on the trip separately ("Also travelling: ..."), and
 tickets whose holder isn't you are labelled with their name.
 
+## Live flight status
+
+Flights on an upcoming trip can carry a live status pill (on time,
+delayed, cancelled, landed) with the actual gate and terminal when
+they are known. It is off by default and turns on when an API key is
+set:
+
+```toml
+[flight_status]
+api_key = "..."             # AeroDataBox key from RapidAPI
+cache_ttl_minutes = 10      # how long a lookup stays fresh
+lookahead_hours   = 24      # how far ahead of now to bother looking
+```
+
+The key comes from RapidAPI: sign up, subscribe to the AeroDataBox
+listing (a free tier is available), then copy the key from your
+RapidAPI app dashboard. Only flights whose scheduled departure is
+within `lookahead_hours` of now are looked up, so an archive of past
+trips isn't churned through the API. Results are cached under
+`$XDG_CACHE_HOME/tripmate/flight-status` (one JSON file per flight
+and date), so repeated page loads don't burn the free-tier quota.
+
+Without a key, no calls are made and the timeline renders as it did
+before.
+
+See [`config.toml.example`](config.toml.example) for a full sample
+config covering every section.
+
 ## Run
 
 ```sh

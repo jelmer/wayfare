@@ -106,6 +106,10 @@ pub struct AppState {
     /// Secret the edit forms' CSRF tokens are derived from. Generated
     /// per process, so tokens don't outlive a restart.
     pub csrf: Secret,
+    /// Live flight-status lookups, when the feature is configured.
+    /// Wrapped in `Arc` because `AppState` is `Clone`ed into each
+    /// request handler.
+    pub flight_status: Option<Arc<crate::flight_status::Service>>,
 }
 
 impl AppState {
@@ -572,10 +576,7 @@ fn party_subtitle(yours: &[String], others: &[String]) -> String {
     }
     let mut parts: Vec<String> = Vec::new();
     if !yours.is_empty() {
-        parts.push(format!(
-            "<span class=you>You: {}</span>",
-            esc(&yours.join(", "))
-        ));
+        parts.push("<span class=you>You</span>".to_string());
     }
     if !others.is_empty() {
         parts.push(format!(
@@ -614,6 +615,8 @@ async fn show_trip(
 
     let visible = trip.visible_segments(&state.user, params.others);
     let hidden = trip.segments.len() - visible.len();
+
+    let statuses = fetch_statuses(&visible, &state).await;
 
     let mut body = String::new();
     let countdown = match trip.countdown(Utc::now().date_naive()) {
@@ -667,7 +670,8 @@ async fn show_trip(
             if let Some(layover) = trip.layover_before(index) {
                 body.push_str(&layover_entry(&layover));
             }
-            body.push_str(&segment_entry(segment, trip, &state, &trips));
+            let status = statuses.get(&segment.source);
+            body.push_str(&segment_entry(segment, trip, &state, &trips, status));
         }
         body.push_str("</ul></li>");
     }
@@ -903,18 +907,81 @@ fn price_label(price: &Money) -> String {
     }
 }
 
-fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
+/// Fetch live status for every visible Flight segment in the trip's
+/// lookahead window, concurrently. Returns a map keyed by
+/// `segment.source` so the renderer can pull the right entry per row.
+///
+/// When the feature is off, when no segments qualify, or when the
+/// provider has nothing to say, the map is empty and the page renders
+/// as it did before.
+async fn fetch_statuses(
+    visible: &[&Segment],
+    state: &AppState,
+) -> std::collections::HashMap<String, crate::flight_status::Status> {
+    let mut out = std::collections::HashMap::new();
+    let Some(service) = state.flight_status.as_ref() else {
+        return out;
+    };
+    let now = Utc::now();
+    let mut jobs = Vec::new();
+    for segment in visible {
+        if segment.kind != SegmentKind::Flight {
+            continue;
+        }
+        if !service.is_in_window(segment.start.instant(), now) {
+            continue;
+        }
+        let Some((flight, date)) = crate::flight_status::key_for(segment) else {
+            continue;
+        };
+        let origin = segment
+            .origin
+            .as_ref()
+            .and_then(|p| p.code.as_deref())
+            .map(str::to_string);
+        let source = segment.source.clone();
+        let service = service.clone();
+        jobs.push(tokio::spawn(async move {
+            let status = service.lookup(&flight, date, origin.as_deref(), now).await;
+            (source, status)
+        }));
+    }
+    // A trip has at most a handful of flights, so spawning one task
+    // per lookup is fine.
+    for job in jobs {
+        match job.await {
+            Ok((source, Some(status))) => {
+                out.insert(source, status);
+            }
+            Ok((_, None)) => {}
+            Err(err) => tracing::warn!(error = %err, "flight-status task"),
+        }
+    }
+    out
+}
+
+fn segment_entry(
+    segment: &Segment,
+    trip: &Trip,
+    state: &AppState,
+    trips: &[Trip],
+    status: Option<&crate::flight_status::Status>,
+) -> String {
     let others_only = trip::is_others_only(segment, &state.user);
     let extra_class = if others_only { " for-others" } else { "" };
     let mut out = format!(
         "<li class=\"segment {kind}{extra_class}\"><span class=time>{time}</span>\
-         <div class=detail><span class=summary>{summary}</span>",
+         <div class=detail><span class=summary>{summary}{pill}</span>",
         kind = segment.kind.as_str(),
         time = esc(&time_range(segment)),
         summary = esc(&segment.summary()),
+        pill = status.map(status_pill).unwrap_or_default(),
     );
 
     let mut notes: Vec<String> = Vec::new();
+    if let Some(status) = status {
+        notes.extend(status_notes(status));
+    }
     if let Some(provider) = &segment.provider {
         // For a stay or a meal the provider is already the summary.
         if segment.kind.is_travel() {
@@ -979,6 +1046,51 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
 
     out.push_str("</div></li>");
     out
+}
+
+/// The status pill shown next to a flight's summary line. Kind is the
+/// coarse state; the exact delay minutes and gate/terminal go into the
+/// notes row underneath, so the pill stays short at a glance.
+fn status_pill(status: &crate::flight_status::Status) -> String {
+    format!(
+        " <span class=\"status status-{cls}\" title=\"as of {fetched}\">{label}</span>",
+        cls = status.state.as_str(),
+        label = esc(status.state.label()),
+        fetched = esc(&status.fetched_at.format("%H:%M UTC").to_string()),
+    )
+}
+
+/// Extra flight-status detail worth putting in the notes row: delay
+/// amount, and any assigned gate/terminal. Skipped when the provider
+/// gave us nothing beyond the pill.
+fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let (Some(sched), Some(actual)) = (status.scheduled_departure, status.actual_departure) {
+        let delta = actual.signed_duration_since(sched);
+        let mins = delta.num_minutes();
+        if mins.abs() >= 1 {
+            let label = if mins > 0 {
+                format!("Departing {} late", trip::format_duration(delta))
+            } else {
+                format!("Departing {} early", trip::format_duration(-delta))
+            };
+            notes.push(esc(&label));
+        }
+    }
+    let mut gate = String::new();
+    if let Some(t) = &status.departure_terminal {
+        gate.push_str(&format!("Terminal {}", esc(t)));
+    }
+    if let Some(g) = &status.departure_gate {
+        if !gate.is_empty() {
+            gate.push(' ');
+        }
+        gate.push_str(&format!("Gate {}", esc(g)));
+    }
+    if !gate.is_empty() {
+        notes.push(gate);
+    }
+    notes
 }
 
 /// The icon row and its popup forms. Each `<details>` is the popup;
@@ -1264,6 +1376,11 @@ background:var(--card);border:1px solid var(--line);border-left:3px solid var(--
 .segment.lodging{border-left-color:#9a6bb5}\
 .segment.event{border-left-color:#c2643f}\
 .segment.food{border-left-color:#bf5d76}\
+.status{display:inline-block;margin-left:.5rem;padding:.05rem .45rem;border-radius:99px;\
+font-size:.7rem;font-weight:500;letter-spacing:.02em;vertical-align:.1rem;background:var(--line);color:var(--dim)}\
+.status-on-time,.status-boarding,.status-departed,.status-en-route,.status-landed{background:#204b30;color:#a7dcb2}\
+.status-delayed{background:#5a3b18;color:#f0c98a}\
+.status-cancelled,.status-diverted{background:#5a2222;color:#f3a8a8}\
 .layover{display:grid;grid-template-columns:8rem 1fr;gap:1rem;padding:.15rem 1rem .15rem 1rem;color:var(--dim);font-size:.85rem;font-style:italic;margin:.1rem 0}\
 .layover .summary{font-weight:normal}\
 .tickets{margin-top:.35rem;font-size:.85rem}\
