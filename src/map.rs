@@ -2,13 +2,16 @@
 //!
 //! The trip page renders an embedded map when it can plot at least
 //! two distinct locations along the itinerary. Coordinates come from
-//! two sources, in order:
+//! three sources, in order:
 //!
 //! 1. A [`Place::coord`](crate::model::Place) parsed straight from the
 //!    reservation's `geo` block. Extractors set this for hotels,
 //!    stations and venues that carry it.
 //! 2. The `airport-data` lookup by IATA code, which fills in flight
 //!    endpoints regardless of what the reservation said.
+//! 3. The [`crate::geocode`] cache, which the background warm-up fills
+//!    from Nominatim for anything left over. A place the cache hasn't
+//!    reached yet, or that Nominatim returned no hit for, is skipped.
 //!
 //! Travel legs contribute an origin point and a destination point;
 //! stationary segments (a hotel, a restaurant, an event) contribute a
@@ -22,6 +25,7 @@
 //! points stay so the map isn't empty.
 
 use crate::config::Home;
+use crate::geocode::Cache;
 use crate::model::{Coord, Place, Segment};
 use crate::trip::Trip;
 
@@ -43,11 +47,11 @@ pub struct Stop {
 /// Returns an empty vector when nothing on the trip resolves, or when
 /// there is only one distinct location: a single dot in the middle of
 /// an ocean isn't a map.
-pub fn stops(trip: &Trip, home: &Home) -> Vec<Stop> {
+pub async fn stops(trip: &Trip, home: &Home, geocode: &Cache) -> Vec<Stop> {
     let mut collected: Vec<Stop> = Vec::new();
     for segment in &trip.segments {
         for place in segment_places(segment) {
-            if let Some(stop) = resolve(place, home) {
+            if let Some(stop) = resolve(place, home, geocode).await {
                 push_dedup(&mut collected, stop);
             }
         }
@@ -85,13 +89,19 @@ fn segment_places(segment: &Segment) -> Vec<&Place> {
     out
 }
 
-/// Turn a [`Place`] into a [`Stop`], using its own coordinate when
-/// present and falling back to the airport lookup. Places we can't
-/// place drop out.
-fn resolve(place: &Place, home: &Home) -> Option<Stop> {
-    let coord = place
-        .coord
-        .or_else(|| airport_coord(place.code.as_deref()))?;
+/// Turn a [`Place`] into a [`Stop`]. Tries the reservation's own
+/// coordinate first, then the airport lookup, then the geocode cache;
+/// a place none of the three can place drops out silently.
+async fn resolve(place: &Place, home: &Home, geocode: &Cache) -> Option<Stop> {
+    let coord = match place.coord {
+        Some(c) => c,
+        None => match airport_coord(place.code.as_deref()) {
+            Some(c) => c,
+            // `Some(None)` means the cache asked Nominatim and got no
+            // hit; treat it the same as an unresolved place.
+            None => geocode.get(place).await.flatten()?,
+        },
+    };
     Some(Stop {
         coord,
         label: place.label().to_string(),
@@ -226,6 +236,16 @@ mod tests {
         }
     }
 
+    /// Run `stops` under a tokio current-thread runtime, so each test
+    /// stays a plain `#[test]` without pulling in `#[tokio::test]`.
+    fn plot(trip: &Trip, home: &Home) -> Vec<Stop> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(stops(trip, home, &Cache::default()))
+    }
+
     /// A round-trip with home on both ends drops the home points so
     /// the map centres on the destination rather than zooming out to
     /// fit London.
@@ -236,7 +256,7 @@ mod tests {
             flight("AMS", "LIS", "2026-05-14T12:00:00Z", "2026-05-14T15:00:00Z"),
             flight("LIS", "LHR", "2026-05-17T18:00:00Z", "2026-05-17T22:00:00Z"),
         ]);
-        let stops = stops(&trip, &london_home());
+        let stops = plot(&trip, &london_home());
         let labels: Vec<&str> = stops.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(labels, ["AMS", "LIS"]);
         assert!(stops.iter().all(|s| !s.is_home));
@@ -253,8 +273,7 @@ mod tests {
             "2026-05-14T08:00:00Z",
             "2026-05-14T09:00:00Z",
         )]);
-        let stops = stops(&trip, &london_home());
-        assert!(stops.is_empty());
+        assert!(plot(&trip, &london_home()).is_empty());
     }
 
     /// A one-way trip has one home endpoint and one non-home one -
@@ -267,7 +286,7 @@ mod tests {
             "2026-05-14T08:00:00Z",
             "2026-05-14T11:00:00Z",
         )]);
-        let stops = stops(&trip, &london_home());
+        let stops = plot(&trip, &london_home());
         let labels: Vec<&str> = stops.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(labels, ["LHR", "LIS"]);
     }
@@ -289,7 +308,7 @@ mod tests {
             ),
             flight("LIS", "LHR", "2026-05-17T18:00:00Z", "2026-05-17T22:00:00Z"),
         ]);
-        let stops = stops(&trip, &london_home());
+        let stops = plot(&trip, &london_home());
         let labels: Vec<&str> = stops.iter().map(|s| s.label.as_str()).collect();
         // Home dropped; LIS then Alegria then LIS. The two adjacent
         // LIS points collapse.
@@ -324,7 +343,7 @@ mod tests {
             flight("LHR", "LHR", "2026-05-14T08:00:00Z", "2026-05-14T11:00:00Z"),
             unresolvable,
         ]);
-        assert!(stops(&trip, &london_home()).is_empty());
+        assert!(plot(&trip, &london_home()).is_empty());
     }
 
     /// No home configured: every point stays.
@@ -334,7 +353,7 @@ mod tests {
             flight("LHR", "AMS", "2026-05-14T08:00:00Z", "2026-05-14T10:00:00Z"),
             flight("AMS", "LHR", "2026-05-15T18:00:00Z", "2026-05-15T20:00:00Z"),
         ]);
-        let stops = stops(&trip, &Home::default());
+        let stops = plot(&trip, &Home::default());
         let labels: Vec<&str> = stops.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(labels, ["LHR", "AMS", "LHR"]);
     }

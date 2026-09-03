@@ -686,7 +686,7 @@ async fn show_trip(
         ical = esc(&state.url(&format!("/trip/{}/ical", trip.id))),
     );
 
-    let stops = map::stops(trip, &state.grouping.home);
+    let stops = map::stops(trip, &state.grouping.home, &state.geocode).await;
     if !stops.is_empty() {
         body.push_str(&map_panel(&stops, &state));
     }

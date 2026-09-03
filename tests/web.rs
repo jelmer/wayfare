@@ -1476,6 +1476,7 @@ async fn home_endpoints_drop_from_the_map() {
             base_path: String::new(),
             csrf: Default::default(),
             flight_status: None,
+            geocode: Default::default(),
         })
     };
 
