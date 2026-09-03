@@ -143,6 +143,30 @@ works as-is and there's one place to change a path. tripmate looks for
 converted reservations to calendar events and kept no JSON, and the
 booking reference, passenger name and price only survive on this path.
 
+## Other travellers
+
+A trip can carry bookings for people you're travelling with - a
+partner's flight, a friend's dinner. tripmate tells them apart from
+your own by matching the `underName` on each booking against your
+configured names:
+
+```toml
+[user]
+names = ["Jelmer Vernooij"]
+```
+
+Names are matched as case-insensitive tokens, so one entry catches
+`VERNOOIJ/JELMER` (airlines), `Vernooij, Jelmer` (hotels) and
+`J Vernooij` (rail). If `[user] names` is unset, tripmate falls back
+to the current OS user's GECOS "real name" - the one set at account
+creation - so single-user installs need no configuration at all.
+
+Segments booked entirely for someone else are hidden from the
+timeline by default and can be revealed with a link on the trip page,
+or `tripmate list --show-others`. The trip page also lists other
+travellers on the trip separately ("Also travelling: ..."), and
+tickets whose holder isn't you are labelled with their name.
+
 ## Run
 
 ```sh

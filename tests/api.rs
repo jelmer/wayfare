@@ -56,6 +56,7 @@ fn app(root: &Path) -> axum::Router {
         reservations_dir: Some(root.join("reservations")),
         tickets_dir: Some(root.join("tickets")),
         grouping: Grouper::default(),
+        user: Default::default(),
         base_path: String::new(),
         csrf: Default::default(),
     })
@@ -453,6 +454,7 @@ async fn a_readonly_deployment_refuses_trip_writes() {
         reservations_dir: Some(tmp.path().join("reservations")),
         tickets_dir: None,
         grouping: Grouper::default(),
+        user: Default::default(),
         base_path: String::new(),
         csrf: Default::default(),
     });
@@ -469,6 +471,7 @@ async fn without_a_reservations_dir_uploads_are_refused() {
         reservations_dir: None,
         tickets_dir: None,
         grouping: Grouper::default(),
+        user: Default::default(),
         base_path: String::new(),
         csrf: Default::default(),
     });

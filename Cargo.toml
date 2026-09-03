@@ -34,6 +34,10 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xdg = "3.0.0"
+# Safe wrapper around getpwuid, used to default [user] names to the
+# current OS user's GECOS "real name" field.
+[target.'cfg(unix)'.dependencies]
+pwd = "1"
 
 [dev-dependencies]
 tempfile = "3"

@@ -92,6 +92,10 @@ pub struct AppState {
     /// write, the buttons would be a lie.
     pub trips_dir: Option<PathBuf>,
     pub grouping: Grouper,
+    /// Whose bookings count as "yours" - anyone else on the same trip
+    /// is an "other traveller". Empty means no filtering: every
+    /// booking is shown as-is.
+    pub user: crate::config::User,
     /// URL prefix this app is mounted under, without a trailing
     /// slash; empty when served at the root. The reverse proxy strips
     /// the prefix before forwarding, so every generated link has to
@@ -298,6 +302,33 @@ struct IndexParams {
     q: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct TripParams {
+    /// Show segments booked entirely for other travellers on this
+    /// trip. Off by default: a personal timeline shouldn't be padded
+    /// with bookings the user isn't on.
+    #[serde(default, deserialize_with = "truthy")]
+    others: bool,
+}
+
+/// Parse the query-string flag as truthy: `?others`, `?others=1`,
+/// `?others=true`. Anything else (or an absent key) is false. Kept
+/// permissive because the value is set by clicking a link in the UI
+/// as often as by hand-editing the URL.
+fn truthy<'de, D>(de: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(de)?;
+    let Some(v) = raw else {
+        return Ok(true);
+    };
+    Ok(matches!(
+        v.to_ascii_lowercase().as_str(),
+        "" | "1" | "true" | "yes" | "on"
+    ))
+}
+
 /// The search box at the top of the index. A GET-only form so the URL
 /// carries the query and the result can be bookmarked or linked to.
 fn search_form(query: &str, state: &AppState) -> String {
@@ -498,9 +529,49 @@ fn bookings_panel(bookings: &[Booking<'_>]) -> String {
     out
 }
 
+/// The travellers line under the trip title. "You" comes first,
+/// and "Also travelling" lists everyone else. An entirely-untagged
+/// trip renders no line at all: adding one would be inventing a
+/// party where the archive just didn't say.
+fn party_subtitle(yours: &[String], others: &[String]) -> String {
+    if yours.is_empty() && others.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !yours.is_empty() {
+        parts.push(format!(
+            "<span class=you>You: {}</span>",
+            esc(&yours.join(", "))
+        ));
+    }
+    if !others.is_empty() {
+        parts.push(format!(
+            "<span class=others>Also travelling: {}</span>",
+            esc(&others.join(", "))
+        ));
+    }
+    format!(" &middot; {}", parts.join(" &middot; "))
+}
+
+/// Group already-selected segments by the day they start on, in the
+/// same order [`Trip::by_day`] does. Used when the caller has already
+/// filtered the list.
+fn by_day<'a>(segments: &[&'a Segment]) -> Vec<(NaiveDate, Vec<&'a Segment>)> {
+    let mut days: Vec<(NaiveDate, Vec<&'a Segment>)> = Vec::new();
+    for &segment in segments {
+        let date = segment.start.date();
+        match days.last_mut() {
+            Some((d, list)) if *d == date => list.push(segment),
+            _ => days.push((date, vec![segment])),
+        }
+    }
+    days
+}
+
 async fn show_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    Query(params): Query<TripParams>,
 ) -> Result<Html<String>, Error> {
     let trips = state.trips()?;
     let trip = trips
@@ -508,19 +579,16 @@ async fn show_trip(
         .find(|t| t.id == id)
         .ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
 
+    let visible = trip.visible_segments(&state.user, params.others);
+    let hidden = trip.segments.len() - visible.len();
+
     let mut body = String::new();
     let countdown = match trip.countdown(Utc::now().date_naive()) {
         Some(c) => format!(" <span class=eta>{}</span>", esc(&c)),
         None => String::new(),
     };
-    let party = trip.party();
-    let party_line = match party.is_empty() {
-        true => String::new(),
-        false => format!(
-            " &middot; <span class=party>{}</span>",
-            esc(&party.join(", "))
-        ),
-    };
+    let (yours, others) = trip.party_split(&state.user);
+    let party_line = party_subtitle(&yours, &others);
     let _ = write!(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
@@ -533,16 +601,21 @@ async fn show_trip(
     );
 
     body.push_str("<ol class=timeline>");
-    let mut cursor = 0;
-    for (date, segments) in trip.by_day() {
+    for (date, segments) in by_day(&visible) {
         let _ = write!(
             body,
             "<li class=day><h2>{}</h2><ul class=segments>",
             esc(&date.format("%A %-d %B %Y").to_string())
         );
         for segment in segments {
-            let index = cursor;
-            cursor += 1;
+            // Layover-before is answered against the full segment list
+            // so a hidden layover doesn't reappear when its neighbour
+            // filters out.
+            let index = trip
+                .segments
+                .iter()
+                .position(|s| std::ptr::eq(s, segment))
+                .unwrap_or(0);
             if let Some(layover) = trip.layover_before(index) {
                 body.push_str(&layover_entry(&layover));
             }
@@ -552,10 +625,36 @@ async fn show_trip(
     }
     body.push_str("</ol>");
 
+    // Offer to reveal segments booked entirely for other travellers,
+    // and to hide them again once shown. Only appears when there is
+    // actually something to toggle.
+    if params.others && !state.user.is_empty() {
+        let _ = write!(
+            body,
+            "<p class=others-toggle><a href=\"{href}\">Hide other travellers' bookings</a></p>",
+            href = esc(&state.url(&format!("/trip/{}", trip.id))),
+        );
+    } else if hidden > 0 {
+        let _ = write!(
+            body,
+            "<p class=others-toggle><a href=\"{href}\">Show {hidden} booking{s} for other travellers</a></p>",
+            href = esc(&state.url(&format!("/trip/{}?others=1", trip.id))),
+            s = if hidden == 1 { "" } else { "s" },
+        );
+    }
+
     let bookings = trip.bookings();
-    if !bookings.is_empty() {
+    let visible_bookings: Vec<Booking<'_>> = bookings
+        .into_iter()
+        .filter(|b| {
+            b.segments
+                .iter()
+                .any(|s| visible.iter().any(|v| std::ptr::eq(*v, *s)))
+        })
+        .collect();
+    if !visible_bookings.is_empty() {
         body.push_str("<h2>Bookings</h2>");
-        body.push_str(&bookings_panel(&bookings));
+        body.push_str(&bookings_panel(&visible_bookings));
     }
 
     if state.editable() {
@@ -683,8 +782,10 @@ fn layover_entry(layover: &Layover) -> String {
 }
 
 fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
+    let others_only = trip::is_others_only(segment, &state.user);
+    let extra_class = if others_only { " for-others" } else { "" };
     let mut out = format!(
-        "<li class=\"segment {kind}\"><span class=time>{time}</span>\
+        "<li class=\"segment {kind}{extra_class}\"><span class=time>{time}</span>\
          <div class=detail><span class=summary>{summary}</span>",
         kind = segment.kind.as_str(),
         time = esc(&time_range(segment)),
@@ -710,7 +811,11 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
         notes.push(format!("Ref <code>{}</code>", esc(number)));
     }
     if !segment.under_name.is_empty() {
-        notes.push(esc(&segment.under_name.join(", ")));
+        // Prefix with "For:" when the segment is booked for someone
+        // else on the trip, so it doesn't read as though the user is
+        // travelling under that name.
+        let label = if others_only { "For: " } else { "" };
+        notes.push(format!("{label}{}", esc(&segment.under_name.join(", "))));
     }
     if !notes.is_empty() {
         let _ = write!(out, "<span class=notes>{}</span>", notes.join(" &middot; "));
@@ -770,8 +875,21 @@ fn segment_entry(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip
 }
 
 fn ticket_link(ticket: &Ticket, state: &AppState) -> String {
+    // A ticket is "for someone else" only when we know both who and
+    // who *you* are, and the two don't match. An unknown holder or an
+    // unconfigured user renders neutrally rather than flagging every
+    // ticket in the archive.
+    let for_other = match (&ticket.under_name, state.user.is_empty()) {
+        (Some(name), false) => !state.user.matches(name),
+        _ => false,
+    };
+    let class = if for_other { " class=for-others" } else { "" };
+    let suffix = match (&ticket.under_name, for_other) {
+        (Some(name), true) => format!(" <span class=for>(for {})</span>", esc(name)),
+        _ => String::new(),
+    };
     format!(
-        "<li><a href=\"{href}\">{label}</a></li>",
+        "<li{class}><a href=\"{href}\">{label}</a>{suffix}</li>",
         href = esc(&state.url(&format!("/ticket/{}", ticket.slug))),
         label = esc(&ticket.slug),
     )
@@ -981,6 +1099,11 @@ background:var(--card);border:1px solid var(--line);border-left:3px solid var(--
 .tickets{margin-top:.35rem;font-size:.85rem}\
 .tickets li{margin-top:.15rem}\
 .subtitle .party{color:var(--dim)}\
+.subtitle .you{color:var(--dim)}\
+.subtitle .others{color:var(--dim)}\
+.segment.for-others{opacity:.7;border-left-style:dashed}\
+.others-toggle{margin:1rem 0;font-size:.9rem}\
+.tickets .for-others .for{color:var(--dim);font-style:italic}\
 .bookings{display:flex;flex-direction:column;gap:.5rem}\
 .bookings>li{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.6rem .85rem}\
 .bookings .ref{font-size:.85rem;color:var(--dim)}\

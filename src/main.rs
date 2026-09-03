@@ -74,6 +74,11 @@ enum Command {
         /// Only show trips that haven't finished yet.
         #[arg(long)]
         upcoming: bool,
+        /// Also print segments booked entirely for other travellers.
+        /// Hidden by default: a personal timeline shouldn't be padded
+        /// with bookings the user isn't on.
+        #[arg(long)]
+        show_others: bool,
     },
     /// Sum nights, flights, mileage and countries across the trips.
     Stats {
@@ -157,6 +162,7 @@ fn main() -> Result<()> {
     if cli.tickets_dir.is_some() {
         config.tickets_dir = cli.tickets_dir.clone();
     }
+    config.user = std::mem::take(&mut config.user).with_gecos_default();
     config.validate()?;
 
     // Flags win over the config file, each list independently: naming
@@ -182,7 +188,10 @@ fn main() -> Result<()> {
         base_path: String::new(),
         socket_mode: None,
     }) {
-        Command::List { upcoming } => list(&config, &grouping, upcoming),
+        Command::List {
+            upcoming,
+            show_others,
+        } => list(&config, &grouping, upcoming, show_others),
         Command::Stats { upcoming, past } => stats(&config, &grouping, upcoming, past),
         Command::Create {
             trip,
@@ -229,6 +238,7 @@ fn main() -> Result<()> {
                 reservations_dir: config.reservations_dir,
                 tickets_dir: config.tickets_dir,
                 grouping,
+                user: config.user,
                 base_path: normalise_base_path(&base_path),
                 csrf: Default::default(),
             };
@@ -249,7 +259,7 @@ fn main() -> Result<()> {
 /// trips, so filtering to the upcoming ones would leave the common
 /// case - pointing this at a directory to see what's in it - printing
 /// almost nothing.
-fn list(config: &Config, grouping: &Grouper, upcoming_only: bool) -> Result<()> {
+fn list(config: &Config, grouping: &Grouper, upcoming_only: bool, show_others: bool) -> Result<()> {
     let (_store, trips) = current(config, grouping)?;
     let scan = store::scan(
         config.reservations_dir.as_deref(),
@@ -266,9 +276,9 @@ fn list(config: &Config, grouping: &Grouper, upcoming_only: bool) -> Result<()> 
 
     // Upcoming first, since that's the one you're usually asking
     // about.
-    print_section("Upcoming", &upcoming);
+    print_section("Upcoming", &upcoming, &config.user, show_others);
     if !upcoming_only {
-        print_section("Past", &past);
+        print_section("Past", &past, &config.user, show_others);
     }
 
     let mut summary = format!(
@@ -350,17 +360,17 @@ fn print_totals(totals: &Totals) {
     println!("  Countries: {countries}");
 }
 
-fn print_section(heading: &str, trips: &[Trip]) {
+fn print_section(heading: &str, trips: &[Trip], user: &tripmate::config::User, show_others: bool) {
     if trips.is_empty() {
         return;
     }
     println!("{heading}:");
     for trip in trips {
-        print_trip(trip);
+        print_trip(trip, user, show_others);
     }
 }
 
-fn print_trip(trip: &Trip) {
+fn print_trip(trip: &Trip, user: &tripmate::config::User, show_others: bool) {
     let nights = match trip.nights() {
         0 => "day trip".to_string(),
         n => format!("{n} {}", plural(n as usize, "night", "nights")),
@@ -378,13 +388,24 @@ fn print_trip(trip: &Trip) {
     if destinations.len() > 1 {
         println!("  destinations: {}", destinations.join(", "));
     }
+    let (yours, others) = trip.party_split(user);
+    if !yours.is_empty() {
+        println!("  you: {}", yours.join(", "));
+    }
+    if !others.is_empty() {
+        println!("  also travelling: {}", others.join(", "));
+    }
 
-    let mut cursor = 0;
-    for (date, segments) in trip.by_day() {
+    let visible = trip.visible_segments(user, show_others);
+    let hidden = trip.segments.len() - visible.len();
+    for (date, segments) in group_by_day(&visible) {
         println!("    {}", date.format("%a %-d %b %Y"));
         for segment in segments {
-            let index = cursor;
-            cursor += 1;
+            let index = trip
+                .segments
+                .iter()
+                .position(|s| std::ptr::eq(s, segment))
+                .unwrap_or(0);
             if let Some(layover) = trip.layover_before(index) {
                 println!(
                     "      {:<14} {:<10} ({} in {})",
@@ -397,6 +418,26 @@ fn print_trip(trip: &Trip) {
             print_segment(trip, segment);
         }
     }
+    if hidden > 0 {
+        println!(
+            "    ({hidden} {} for other travellers hidden; pass --show-others to reveal)",
+            plural(hidden, "booking", "bookings"),
+        );
+    }
+}
+
+/// Group already-selected segments by their start date, in order.
+/// Matches [`crate::trip::Trip::by_day`] but for a pre-filtered slice.
+fn group_by_day<'a>(segments: &[&'a Segment]) -> Vec<(NaiveDate, Vec<&'a Segment>)> {
+    let mut days: Vec<(NaiveDate, Vec<&'a Segment>)> = Vec::new();
+    for &segment in segments {
+        let date = segment.start.date();
+        match days.last_mut() {
+            Some((d, list)) if *d == date => list.push(segment),
+            _ => days.push((date, vec![segment])),
+        }
+    }
+    days
 }
 
 fn print_segment(trip: &Trip, segment: &Segment) {

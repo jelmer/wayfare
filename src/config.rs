@@ -24,6 +24,10 @@ pub struct Config {
     /// without it, trips are inferred from timing alone.
     #[serde(default)]
     pub home: Home,
+    /// Who "you" are on the tickets. Used to tell your bookings apart
+    /// from those of anyone else on the same trip.
+    #[serde(default)]
+    pub user: User,
 }
 
 /// Where the stored trips live: one YAML file each, under
@@ -100,6 +104,87 @@ impl Home {
     }
 }
 
+/// Names the user goes by on tickets.
+///
+/// Airline PNRs, boarding passes and hotel confirmations spell names
+/// half a dozen different ways: `Jelmer Vernooij`, `VERNOOIJ/JELMER`,
+/// `J Vernooij`, `Vernooij, Jelmer`. Rather than list every spelling,
+/// entries are matched as case-insensitive tokens: a configured
+/// `Jelmer` is a hit against any of those. Adding a surname on its
+/// own catches records that only carry it. A configured full name
+/// matches when every word of it appears in the traveller's name.
+///
+/// When no names are configured, the GECOS field for the current OS
+/// user is used - the "real name" set at account creation. That
+/// covers the common case (one user, one account, name matches
+/// what's on their tickets) without asking for any setup at all.
+#[derive(Debug, Default, Deserialize, Clone)]
+pub struct User {
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+impl User {
+    /// Fill in a default `names` from the OS user's GECOS field when
+    /// none was configured. Silently leaves an empty list on systems
+    /// without `/etc/passwd`, on containers where the user is missing,
+    /// or when the field itself is blank; the caller then falls back
+    /// to treating every traveller as an "other".
+    pub fn with_gecos_default(mut self) -> Self {
+        if self.names.is_empty()
+            && let Some(name) = gecos_name()
+        {
+            self.names.push(name);
+        }
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Whether `name` looks like one of the configured user names.
+    ///
+    /// Each configured entry is split on whitespace, commas and
+    /// slashes into tokens; a candidate matches when every token
+    /// appears (as a case-insensitive substring) somewhere in it. So
+    /// `Jelmer Vernooij` in the config matches `VERNOOIJ/JELMER`,
+    /// `Vernooij, Jelmer` and `J Vernooij`, but not a bare `Jelmer
+    /// Ashton` who shares only one name.
+    pub fn matches(&self, name: &str) -> bool {
+        let candidate = name.to_lowercase();
+        self.names.iter().any(|configured| {
+            let tokens: Vec<String> = configured
+                .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+                .map(|t| t.trim().to_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            !tokens.is_empty() && tokens.iter().all(|t| candidate.contains(t.as_str()))
+        })
+    }
+}
+
+/// The GECOS "real name" field for the current OS user, via the
+/// `pwd` crate's safe wrapper around `getpwuid`. GECOS is by
+/// convention `Full Name,Office,Phone,...`, so only the first
+/// comma-separated component is kept.
+///
+/// `None` when there is no matching passwd entry, when the field is
+/// blank, or on a platform where `pwd` can't reach a user database -
+/// in each case the caller falls back to "no configured names".
+#[cfg(unix)]
+fn gecos_name() -> Option<String> {
+    let entry = pwd::Passwd::current_user()?;
+    let gecos = entry.gecos?;
+    let name = gecos.split(',').next()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+#[cfg(not(unix))]
+fn gecos_name() -> Option<String> {
+    None
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let body = std::fs::read_to_string(path)
@@ -150,4 +235,49 @@ fn default_paths() -> Vec<PathBuf> {
         home.join("tripmate/config.toml"),
         home.join("mailsift/config.toml"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(names: &[&str]) -> User {
+        User {
+            names: names.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn matches_case_insensitively() {
+        assert!(user(&["Jelmer"]).matches("JELMER VERNOOIJ"));
+        assert!(user(&["Jelmer"]).matches("jelmer"));
+        assert!(!user(&["Jelmer"]).matches("Ada Lovelace"));
+    }
+
+    /// Airlines print `VERNOOIJ/JELMER` and hotels write
+    /// `Vernooij, Jelmer`; a configured full name should read them
+    /// as the same person as `Jelmer Vernooij`.
+    #[test]
+    fn matches_across_common_name_orderings() {
+        let u = user(&["Jelmer Vernooij"]);
+        assert!(u.matches("Jelmer Vernooij"));
+        assert!(u.matches("VERNOOIJ/JELMER"));
+        assert!(u.matches("Vernooij, Jelmer"));
+        assert!(!u.matches("Jelmer Ashton"));
+    }
+
+    #[test]
+    fn empty_user_matches_nothing() {
+        assert!(!User::default().matches("Jelmer"));
+        assert!(User::default().is_empty());
+    }
+
+    /// The GECOS fallback should not overwrite a configured list, so
+    /// an explicit `names = []` in the TOML stays empty when the user
+    /// meant "no configured names".
+    #[test]
+    fn with_gecos_default_leaves_a_configured_list_alone() {
+        let u = user(&["Ada"]).with_gecos_default();
+        assert_eq!(u.names, vec!["Ada".to_string()]);
+    }
 }
