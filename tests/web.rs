@@ -1413,6 +1413,114 @@ async fn distant_flights_get_no_pill() {
     );
 }
 
+/// The trip page renders an embedded map with the stops encoded as
+/// JSON, and pulls in Leaflet from the tripmate binary rather than a
+/// third-party CDN.
+#[tokio::test]
+async fn the_trip_page_shows_a_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(body.contains("id=trip-map"), "no map container: {body}");
+    // AMS and LIS both resolve through the IATA lookup, and both are
+    // in the embedded stops payload.
+    assert!(body.contains("&quot;AMS&quot;"), "no AMS in stops: {body}");
+    assert!(body.contains("&quot;LIS&quot;"), "no LIS in stops: {body}");
+    // Leaflet is served from the app itself.
+    assert!(
+        body.contains("/assets/leaflet.js"),
+        "no local leaflet: {body}"
+    );
+    assert!(
+        body.contains("/assets/leaflet.css"),
+        "no local leaflet css: {body}"
+    );
+}
+
+/// With home configured, the home endpoints drop from the map so the
+/// destination isn't lost in the wider view. For the Lisbon trip with
+/// AMS as home, that means the AMS legs vanish from the stops payload
+/// and only LIS is left.
+#[tokio::test]
+async fn home_endpoints_drop_from_the_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // A third stop, so dropping home doesn't collapse to a single
+    // point and suppress the map entirely.
+    write(
+        tmp.path(),
+        "reservations/2026/klm-xk9p2r-porto.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"XK9P2R",
+            "reservationFor":{"flightNumber":"1500",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"LIS"},
+              "arrivalAirport":{"iataCode":"OPO"},
+              "departureTime":"2026-05-15T09:00:00+01:00",
+              "arrivalTime":"2026-05-15T10:00:00+01:00"}}"#,
+    );
+
+    let make_app = || {
+        router(AppState {
+            trips_dir: Some(tmp.path().join("trips")),
+            reservations_dir: Some(tmp.path().join("reservations")),
+            tickets_dir: Some(tmp.path().join("tickets")),
+            grouping: Grouper {
+                grouping: Default::default(),
+                home: tripmate::config::Home {
+                    locations: vec![],
+                    codes: vec!["AMS".to_string()],
+                },
+            },
+            user: Default::default(),
+            base_path: String::new(),
+            csrf: Default::default(),
+            flight_status: None,
+        })
+    };
+
+    // Find the trip: the id depends on the destination, which the
+    // grouper picks with home in mind, so hard-coding it would drift
+    // with the naming logic.
+    let (_, index) = get_text_with(make_app(), "/").await;
+    let trip_url = index
+        .split("href=\"")
+        .find_map(|s| {
+            s.strip_prefix("/trip/")
+                .map(|s| s.split('"').next().unwrap())
+        })
+        .expect("index should link to at least one trip");
+
+    let (_, body) = get_text_with(make_app(), &format!("/trip/{trip_url}")).await;
+    assert!(body.contains("id=trip-map"), "map missing: {body}");
+    assert!(body.contains("&quot;LIS&quot;"), "no LIS: {body}");
+    assert!(body.contains("&quot;OPO&quot;"), "no OPO: {body}");
+    assert!(
+        !body.contains("&quot;AMS&quot;"),
+        "AMS still on map: {body}"
+    );
+}
+
+/// The bundled Leaflet assets are served with a stable content-type
+/// and a long cache header, from the tripmate process itself.
+#[tokio::test]
+async fn the_bundled_leaflet_assets_are_served() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body, ct) = get(tmp.path(), "/assets/leaflet.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ct.as_deref(), Some("application/javascript; charset=utf-8"));
+    assert!(
+        String::from_utf8_lossy(&body).contains("Leaflet 1.9.4"),
+        "leaflet header missing"
+    );
+
+    let (status, _, ct) = get(tmp.path(), "/assets/leaflet.css").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ct.as_deref(), Some("text/css; charset=utf-8"));
+}
+
 /// The read-only search form on the index is exempt: a GET form
 /// doesn't change state, so cross-site posts don't apply.
 #[tokio::test]

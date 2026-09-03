@@ -38,6 +38,7 @@ use tracing::warn;
 
 use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
+use crate::map::{self, Stop};
 use crate::model::{Money, Seat, Segment, SegmentKind};
 use crate::stats::Totals;
 use crate::store::{self, Reservations, Ticket};
@@ -197,6 +198,8 @@ pub fn router(state: AppState) -> Router {
         .route("/trip/:id", get(show_trip))
         .route("/trip/:id/ical", get(trip_ical))
         .route("/ticket/:slug", get(ticket))
+        .route("/assets/leaflet.js", get(leaflet_js))
+        .route("/assets/leaflet.css", get(leaflet_css))
         .route("/trip/:id/update", post(update_trip))
         .route("/trip/:id/delete", post(delete_trip))
         .route("/trip/:id/remove", post(remove_reservation))
@@ -205,6 +208,34 @@ pub fn router(state: AppState) -> Router {
         .route("/create", post(create_trip))
         .merge(crate::api::routes())
         .with_state(Arc::new(state))
+}
+
+/// Serve the bundled Leaflet JavaScript. Compiled into the binary
+/// (`include_str!`) so the map works without a network connection to
+/// a CDN.
+async fn leaflet_js() -> Response {
+    static JS: &str = include_str!("../assets/leaflet.js");
+    asset(JS, "application/javascript; charset=utf-8")
+}
+
+/// Serve the bundled Leaflet stylesheet.
+async fn leaflet_css() -> Response {
+    static CSS: &str = include_str!("../assets/leaflet.css");
+    asset(CSS, "text/css; charset=utf-8")
+}
+
+/// Common response shape for the bundled assets: fixed content-type
+/// and a long cache header, since the bytes only change on a tripmate
+/// upgrade.
+fn asset(body: &'static str, content_type: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 pub async fn serve(state: AppState, listen: Listen, socket_mode: Option<u32>) -> Result<()> {
@@ -655,6 +686,11 @@ async fn show_trip(
         ical = esc(&state.url(&format!("/trip/{}/ical", trip.id))),
     );
 
+    let stops = map::stops(trip, &state.grouping.home);
+    if !stops.is_empty() {
+        body.push_str(&map_panel(&stops, &state));
+    }
+
     body.push_str("<ol class=timeline>");
     for (date, segments) in by_day(&visible) {
         let _ = write!(
@@ -834,6 +870,36 @@ fn trip_options(trips: &[&Trip]) -> String {
         );
     }
     out
+}
+
+/// The map panel: an OpenStreetMap tile container plus the trip's
+/// stops encoded as JSON for the Leaflet init script to plot. Leaflet's
+/// CSS and JS are bundled in the binary and only referenced on pages
+/// that actually draw a map, so the index and map-less trips don't
+/// pay for them.
+///
+/// Tiles come from OpenStreetMap's public tile server at page-view
+/// time, which is what the OSM attribution requires acknowledging.
+fn map_panel(stops: &[Stop], state: &AppState) -> String {
+    let points: Vec<serde_json::Value> = stops
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "lat": s.coord.lat,
+                "lon": s.coord.lon,
+                "label": s.label,
+            })
+        })
+        .collect();
+    let payload = serde_json::to_string(&points).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "<link rel=stylesheet href=\"{css}\">\
+         <div class=trip-map id=trip-map data-stops='{payload}'></div>\
+         <script src=\"{js}\" defer></script>",
+        css = esc(&state.url("/assets/leaflet.css")),
+        js = esc(&state.url("/assets/leaflet.js")),
+        payload = esc(&payload),
+    )
 }
 
 /// The "3h 15m in AMS" row shown between two connecting travel legs.
@@ -1440,6 +1506,10 @@ button:hover{border-color:var(--accent)}\
 .search label{flex:1;display:flex}\
 .search input{flex:1;width:100%;padding:.4rem .6rem}\
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}\
+.trip-map{height:20rem;margin:0 0 1.25rem;border:1px solid var(--line);border-radius:8px;background:var(--card);overflow:hidden}\
+.trip-map .leaflet-container{background:var(--card);height:100%;width:100%;font:inherit}\
+.trip-map .trip-map-dot{width:.7rem;height:.7rem;background:var(--accent);border:2px solid var(--card);border-radius:99px;box-shadow:0 0 0 1px var(--accent)}\
+.trip-map .trip-map-label{font:600 .75rem/1.1 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--fg);padding:.15rem .4rem;background:var(--card);border:1px solid var(--line);border-radius:4px;white-space:nowrap}\
 ";
 
 /// Turns the per-segment `<details>` popovers into floating popups:
@@ -1460,6 +1530,24 @@ if(p!==e.target)p.open=false;\
 document.addEventListener('keydown',e=>{\
 if(e.key!=='Escape')return;\
 for(let p of document.querySelectorAll('details.popover[open]'))p.open=false;\
+});\
+window.addEventListener('load',()=>{\
+let el=document.getElementById('trip-map');\
+if(!el||typeof L==='undefined')return;\
+let stops;try{stops=JSON.parse(el.dataset.stops||'[]')}catch(e){return}\
+if(stops.length<2)return;\
+let map=L.map(el,{scrollWheelZoom:false,attributionControl:true});\
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',\
+{maxZoom:19,attribution:'&copy; <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a>'}).addTo(map);\
+let latlngs=stops.map(s=>[s.lat,s.lon]);\
+L.polyline(latlngs,{color:'#3d7ebd',weight:3,opacity:.8}).addTo(map);\
+for(let s of stops){\
+let icon=L.divIcon({className:'',iconSize:null,\
+html:'<div class=trip-map-dot></div><div class=trip-map-label>'+\
+s.label.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))+'</div>'});\
+L.marker([s.lat,s.lon],{icon}).addTo(map);\
+}\
+map.fitBounds(L.latLngBounds(latlngs),{padding:[24,24]});\
 });\
 ";
 
