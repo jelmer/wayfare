@@ -210,6 +210,22 @@ impl Place {
             && self.locality.is_none()
             && self.address.is_none()
     }
+
+    /// Whether two places name the same location. The code (an IATA or
+    /// station id) is definitive when both sides have one; failing
+    /// that, an exact match of locality or name has to do. Used to
+    /// spot a connection: you arrive at AMS and depart from AMS.
+    pub fn same_as(&self, other: &Place) -> bool {
+        fn eq(a: Option<&str>, b: Option<&str>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            }
+        }
+        eq(self.code.as_deref(), other.code.as_deref())
+            || eq(self.locality.as_deref(), other.locality.as_deref())
+            || eq(self.name.as_deref(), other.name.as_deref())
+    }
 }
 
 /// A reservation timestamp, which may or may not carry a UTC offset.

@@ -11,7 +11,7 @@ use tripmate::config::Config;
 use tripmate::edit;
 use tripmate::model::Segment;
 use tripmate::store;
-use tripmate::trip::{self, Grouper, Grouping, Trip};
+use tripmate::trip::{self, Grouper, Grouping, Trip, format_duration};
 use tripmate::trips::Store;
 use tripmate::web::{AppState, Listen, normalise_base_path, serve};
 
@@ -310,9 +310,21 @@ fn print_trip(trip: &Trip) {
         println!("  destinations: {}", destinations.join(", "));
     }
 
+    let mut cursor = 0;
     for (date, segments) in trip.by_day() {
         println!("    {}", date.format("%a %-d %b %Y"));
         for segment in segments {
+            let index = cursor;
+            cursor += 1;
+            if let Some(layover) = trip.layover_before(index) {
+                println!(
+                    "      {:<14} {:<10} ({} in {})",
+                    "",
+                    "",
+                    format_duration(layover.duration),
+                    layover.at.label(),
+                );
+            }
             print_segment(trip, segment);
         }
     }
