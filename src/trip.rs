@@ -164,7 +164,8 @@ impl Trip {
     /// The non-home destinations the trip visited, in order. Lodging
     /// stops win when there are any *and they carry a locality* (a
     /// Boston hotel plus a San Francisco hotel yields both cities);
-    /// otherwise the trip is named by the travel arrivals.
+    /// otherwise the trip is named by whichever non-home travel
+    /// point is furthest from home.
     ///
     /// Only lodging places with a locality count: "Trip to Hotel
     /// Alegria" says less than "Trip to Lisbon" and the hotel is
@@ -188,10 +189,36 @@ impl Trip {
             return out;
         }
 
-        // No lodging with a locality: fall back to the travel
-        // arrivals, same rule as before (with home known, the last
-        // non-home arrival is the destination; without it, the
-        // first).
+        // No lodging: the destination is the non-home place furthest
+        // from home. Considers both origins and destinations of
+        // travel segments so a return-only trip (Harwich -> London,
+        // outbound missing from the archive) still names Harwich
+        // rather than home. Falls back to the last arrival when no
+        // coord resolves, so archives without geocode data name a
+        // trip roughly the way they used to.
+        let mut travel_places: Vec<&Place> = Vec::new();
+        for segment in self.segments.iter().filter(|s| s.kind.is_travel()) {
+            for place in [segment.origin.as_ref(), segment.destination.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|p| !self.is_home(p))
+            {
+                if !travel_places.iter().any(|existing| existing.same_as(place)) {
+                    travel_places.push(place);
+                }
+            }
+        }
+        if travel_places.is_empty() {
+            return Vec::new();
+        }
+        if let Some(furthest) = self.furthest_from_home(&travel_places) {
+            return vec![furthest];
+        }
+        // No coord resolved for anything, so we can't measure
+        // distance. Fall back to the previous rule: with home known,
+        // the last non-home arrival is the destination (the outbound
+        // legs of a multi-hop trip are just connections); without it,
+        // the first arrival is the most plausible name.
         let arrivals: Vec<&Place> = self
             .segments
             .iter()
@@ -199,14 +226,35 @@ impl Trip {
             .filter_map(|s| s.destination.as_ref())
             .filter(|p| !self.is_home(p))
             .collect();
-        if arrivals.is_empty() {
-            return Vec::new();
-        }
         let pick = match self.home.is_empty() {
             true => arrivals.first().copied(),
             false => arrivals.last().copied(),
         };
         pick.into_iter().collect()
+    }
+
+    /// Whichever of `candidates` is furthest from any configured
+    /// home coordinate, by great-circle distance. Returns `None`
+    /// when no place resolves or when the trip has no home coords
+    /// to measure against.
+    fn furthest_from_home<'a>(&self, candidates: &[&'a Place]) -> Option<&'a Place> {
+        if self.home.coords.is_empty() {
+            return None;
+        }
+        candidates
+            .iter()
+            .filter_map(|place| {
+                let coord = crate::map::coord_of(place, &self.geocode)?;
+                let nearest_home = self
+                    .home
+                    .coords
+                    .iter()
+                    .map(|h| coord.distance_km(h))
+                    .fold(f64::INFINITY, f64::min);
+                Some((*place, nearest_home))
+            })
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(place, _)| place)
     }
 
     fn is_home(&self, place: &Place) -> bool {
@@ -2382,6 +2430,68 @@ mod tests {
         );
         let trip = single_trip(vec![hotel]);
         assert_eq!(trip.title(), "Trip to Utrecht");
+    }
+
+    /// A trip whose only segment is a return leg from a faraway
+    /// port should be named after where it came from, not the home
+    /// station it arrives at. Reproduces the case where an outbound
+    /// leg is missing from the archive and only the return is on
+    /// file.
+    #[test]
+    fn a_return_only_trip_names_the_furthest_place() {
+        // Home coords for London.
+        let home_coord = crate::model::Coord {
+            lat: 51.5074,
+            lon: -0.1278,
+        };
+        // A single train from Harwich to London Liverpool Street
+        // (both non-lodging). Harwich is far; Liverpool Street is
+        // home. Neither carries a coord in the JSON, but we seed the
+        // geocode Snapshot with Harwich's coord so the "furthest"
+        // rule can measure the distance.
+        let mut train = travel(
+            "T",
+            "Harwich International",
+            "London Liverpool Street",
+            "2024-05-09T06:33:00Z",
+            "2024-05-09T08:00:00Z",
+        );
+        train.kind = SegmentKind::Train;
+        // Harwich is ~110km east of London.
+        train.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.9472,
+            lon: 1.2560,
+        });
+        // The destination is home; matched by locality substring.
+
+        let scan = scan_of(vec![train], Vec::new());
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            home: Home {
+                locations: vec!["London".to_string()],
+                codes: vec![],
+                // Pre-resolved home coord, as if with_resolved_coords
+                // had run against a warm cache.
+                coords: vec![home_coord],
+            },
+            geocode: crate::geocode::Snapshot::default(),
+        };
+        let trips = group(&scan, &ctx);
+        assert_eq!(trips.len(), 1);
+        // Should name the trip after Harwich, not the home
+        // Liverpool Street destination.
+        let title = trips[0].title();
+        assert!(
+            title.contains("Harwich"),
+            "expected the trip to name Harwich, got {title:?}"
+        );
+        assert!(
+            !title.contains("Liverpool"),
+            "trip shouldn't name a home station: {title:?}"
+        );
     }
 
     /// One city reaches the data under many names, so a home location
