@@ -167,15 +167,94 @@ pub struct Home {
     pub locations: Vec<String>,
     #[serde(default)]
     pub codes: Vec<String>,
+    /// Resolved coordinates for the entries in `locations` and
+    /// `codes`. Not deserialised from the config; filled in via
+    /// [`Home::with_resolved_coords`] once the geocode cache exists.
+    /// Left empty when no coord lookup is available, in which case
+    /// [`Home::matches`] falls back to the substring rules.
+    #[serde(skip)]
+    pub coords: Vec<crate::model::Coord>,
 }
+
+/// Radius in km around each configured home coordinate that counts
+/// as home. Wide enough for London's metropolitan sprawl - Heathrow
+/// to Marylebone is ~25 km, Gatwick to central London is ~40 km -
+/// without reaching into neighbouring cities.
+pub const HOME_RADIUS_KM: f64 = 40.0;
 
 impl Home {
     pub fn is_empty(&self) -> bool {
         self.locations.is_empty() && self.codes.is_empty()
     }
 
+    /// Return a copy of `self` with `coords` filled in from the
+    /// bundled airport data (for `codes`) and the geocode
+    /// `snapshot` (for `locations`). Anything that doesn't resolve
+    /// falls through to the substring rules at [`matches`] time, so
+    /// an empty snapshot is safe.
+    pub fn with_resolved_coords(&self, snapshot: &crate::geocode::Snapshot) -> Self {
+        let mut coords: Vec<crate::model::Coord> = Vec::new();
+        for code in &self.codes {
+            let code = code.trim().to_ascii_uppercase();
+            if code.is_empty() {
+                continue;
+            }
+            if let Some(c) = airport_coord(&code) {
+                coords.push(c);
+            }
+        }
+        for location in &self.locations {
+            let location = location.trim();
+            if location.is_empty() {
+                continue;
+            }
+            // Build a Place that carries this location as both name
+            // and locality, so the snapshot's query_for matches how
+            // the warm-up recorded it.
+            let stand_in = crate::model::Place {
+                name: Some(location.to_string()),
+                locality: Some(location.to_string()),
+                ..Default::default()
+            };
+            if let Some(Some(c)) = snapshot.get(&stand_in) {
+                coords.push(c);
+            }
+        }
+        Self {
+            locations: self.locations.clone(),
+            codes: self.codes.clone(),
+            coords,
+        }
+    }
+
     /// Whether a place is one of the configured home locations.
-    pub fn matches(&self, place: &crate::model::Place) -> bool {
+    ///
+    /// Coordinate match wins when both sides resolve: a place
+    /// within [`HOME_RADIUS_KM`] of any home coord is home,
+    /// regardless of what its name says. That's what catches "West
+    /// Hampstead Thameslink" and "Marylebone" as London even
+    /// though neither string mentions the town.
+    ///
+    /// Falls back to the substring rules when either side hasn't
+    /// been geocoded: `locations` are matched as substrings of the
+    /// place's name/locality/code/address, `codes` are matched
+    /// whole against name/locality/code. Case-insensitive
+    /// throughout.
+    pub fn matches(
+        &self,
+        place: &crate::model::Place,
+        snapshot: &crate::geocode::Snapshot,
+    ) -> bool {
+        if !self.coords.is_empty()
+            && let Some(place_coord) = crate::map::coord_of(place, snapshot)
+            && self
+                .coords
+                .iter()
+                .any(|home| place_coord.distance_km(home) <= HOME_RADIUS_KM)
+        {
+            return true;
+        }
+
         let scalar_fields: Vec<&str> = [
             place.name.as_deref(),
             place.locality.as_deref(),
@@ -216,6 +295,16 @@ impl Home {
                     .any(|f| f.trim().eq_ignore_ascii_case(code))
         })
     }
+}
+
+fn airport_coord(code: &str) -> Option<crate::model::Coord> {
+    static DATA: std::sync::OnceLock<airport_data::AirportData> = std::sync::OnceLock::new();
+    let data = DATA.get_or_init(airport_data::AirportData::new);
+    let airport = data.get_airport_by_iata(code).ok()?;
+    Some(crate::model::Coord {
+        lat: airport.latitude,
+        lon: airport.longitude,
+    })
 }
 
 /// Names the user goes by on tickets.
@@ -399,6 +488,7 @@ mod tests {
         Home {
             locations: locations.iter().map(|s| (*s).to_string()).collect(),
             codes: codes.iter().map(|s| (*s).to_string()).collect(),
+            coords: Vec::new(),
         }
     }
 
@@ -413,7 +503,9 @@ mod tests {
             address: Some("London".to_string()),
             ..Default::default()
         };
-        assert!(home_with(&["London"], &[]).matches(&heathrow));
+        assert!(
+            home_with(&["London"], &[]).matches(&heathrow, &crate::geocode::Snapshot::default())
+        );
     }
 
     /// The `codes` list keeps its whole-string rule - we don't want
@@ -426,6 +518,46 @@ mod tests {
             address: Some("100 High Street, Camden".to_string()),
             ..Default::default()
         };
-        assert!(!home_with(&[], &["100"]).matches(&numeric_address));
+        assert!(
+            !home_with(&[], &["100"])
+                .matches(&numeric_address, &crate::geocode::Snapshot::default())
+        );
+    }
+
+    /// A place with a known coordinate matches home when it falls
+    /// inside HOME_RADIUS_KM of a home coordinate - catches
+    /// "Marylebone" and "West Hampstead Thameslink" as London
+    /// without the user having to enumerate every station name.
+    #[test]
+    fn home_matches_by_coordinate_proximity() {
+        // A home whose LHR entry resolves via airport-data.
+        let mut home = home_with(&[], &["LHR"]);
+        home = home.with_resolved_coords(&crate::geocode::Snapshot::default());
+        assert!(
+            !home.coords.is_empty(),
+            "LHR should resolve via airport-data"
+        );
+        // Central London (Marylebone-ish), ~20 km from Heathrow.
+        let marylebone = crate::model::Place {
+            name: Some("Marylebone".to_string()),
+            coord: Some(crate::model::Coord {
+                lat: 51.5223,
+                lon: -0.1633,
+            }),
+            ..Default::default()
+        };
+        assert!(home.matches(&marylebone, &crate::geocode::Snapshot::default()));
+
+        // Somewhere well outside 40 km, e.g. Cambridge - shouldn't
+        // match.
+        let cambridge = crate::model::Place {
+            name: Some("Cambridge".to_string()),
+            coord: Some(crate::model::Coord {
+                lat: 52.2053,
+                lon: 0.1218,
+            }),
+            ..Default::default()
+        };
+        assert!(!home.matches(&cambridge, &crate::geocode::Snapshot::default()));
     }
 }

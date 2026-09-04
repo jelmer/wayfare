@@ -48,10 +48,12 @@ pub struct Stop {
 /// there is only one distinct location: a single dot in the middle of
 /// an ocean isn't a map.
 pub async fn stops(trip: &Trip, home: &Home, geocode: &Cache) -> Vec<Stop> {
+    let snapshot = geocode.snapshot().await;
+    let home = home.with_resolved_coords(&snapshot);
     let mut collected: Vec<Stop> = Vec::new();
     for segment in &trip.segments {
         for place in segment_places(segment) {
-            if let Some(stop) = resolve(place, home, geocode).await {
+            if let Some(stop) = resolve(place, &home, geocode, &snapshot).await {
                 push_dedup(&mut collected, stop);
             }
         }
@@ -91,12 +93,17 @@ fn segment_places(segment: &Segment) -> Vec<&Place> {
 
 /// Turn a [`Place`] into a [`Stop`]. Delegates to [`coord_of`] for
 /// the coordinate, then wraps in a label + home flag.
-async fn resolve(place: &Place, home: &Home, geocode: &Cache) -> Option<Stop> {
+async fn resolve(
+    place: &Place,
+    home: &Home,
+    geocode: &Cache,
+    snapshot: &crate::geocode::Snapshot,
+) -> Option<Stop> {
     let coord = coord_of_async(place, geocode).await?;
     Some(Stop {
         coord,
         label: place.label().to_string(),
-        is_home: !home.is_empty() && home.matches(place),
+        is_home: !home.is_empty() && home.matches(place, snapshot),
     })
 }
 
@@ -259,6 +266,7 @@ mod tests {
         Home {
             locations: vec!["London".to_string()],
             codes: vec!["LGW".to_string(), "LHR".to_string()],
+            coords: Vec::new(),
         }
     }
 

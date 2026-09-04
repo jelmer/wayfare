@@ -83,6 +83,10 @@ pub struct Trip {
     /// Home locations, so the trip can avoid naming itself after the
     /// place you left from or came back to.
     home: Home,
+    /// A snapshot of the geocode cache the trip was grouped with, so
+    /// `is_home` can resolve places by coordinate at title time. An
+    /// empty snapshot falls through to the substring rules.
+    geocode: crate::geocode::Snapshot,
     /// The stored record this trip came from, when it was read from
     /// the store rather than inferred. Its name and destinations
     /// override what would otherwise be guessed.
@@ -206,7 +210,7 @@ impl Trip {
     }
 
     fn is_home(&self, place: &Place) -> bool {
-        !self.home.is_empty() && self.home.matches(place)
+        !self.home.is_empty() && self.home.matches(place, &self.geocode)
     }
 
     /// Whether this trip was read from the store rather than inferred.
@@ -640,6 +644,7 @@ pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
             segments,
             tickets: trip_tickets,
             home: ctx.home.clone(),
+            geocode: ctx.geocode.clone(),
             stored: Some(stored.clone()),
         });
     }
@@ -851,7 +856,7 @@ fn infer(
     // there rather than interleave arbitrarily.
     segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
 
-    let groups = split_into_groups(segments, &ctx.grouping, &ctx.home);
+    let groups = split_into_groups(segments, &ctx.grouping, &ctx.home, &ctx.geocode);
     let groups = merge_by_proximity(groups, &ctx.grouping, &ctx.geocode);
 
     groups
@@ -864,6 +869,7 @@ fn infer(
                 segments,
                 tickets: trip_tickets,
                 home: ctx.home.clone(),
+                geocode: ctx.geocode.clone(),
                 stored: None,
             }
         })
@@ -877,19 +883,24 @@ fn infer(
 ///
 /// `segments` must already be sorted by start (then by end); [`infer`]
 /// is the only caller and enforces that.
-fn split_into_groups(segments: Vec<Segment>, opts: &Grouping, home: &Home) -> Vec<Vec<Segment>> {
+fn split_into_groups(
+    segments: Vec<Segment>,
+    opts: &Grouping,
+    home: &Home,
+    geocode: &crate::geocode::Snapshot,
+) -> Vec<Vec<Segment>> {
     let mut groups: Vec<Vec<Segment>> = Vec::new();
     let mut running: Option<Running> = None;
 
     for segment in segments {
-        let decision = decide_split(&segment, running.as_ref(), opts, home);
+        let decision = decide_split(&segment, running.as_ref(), opts, home, geocode);
         if decision.starts_new_group {
             groups.push(Vec::new());
             running = Some(Running::default());
         }
         let group = groups.last_mut().expect("first segment starts a group");
         let state = running.as_mut().expect("state initialised alongside group");
-        state.observe(&segment, opts, home);
+        state.observe(&segment, opts, home, geocode);
         group.push(segment);
     }
 
@@ -916,7 +927,13 @@ struct Running {
 impl Running {
     /// Extend the running state to reflect `segment` having been
     /// added to the current group.
-    fn observe(&mut self, segment: &Segment, opts: &Grouping, home: &Home) {
+    fn observe(
+        &mut self,
+        segment: &Segment,
+        opts: &Grouping,
+        home: &Home,
+        geocode: &crate::geocode::Snapshot,
+    ) {
         let segment_end = segment
             .end
             .unwrap_or(segment.start)
@@ -936,7 +953,7 @@ impl Running {
         // Home closes the group; anything that reaches this point has
         // been decided in `decide_split` already, but observing it
         // here keeps the state authoritative in one place.
-        self.closed = self.closed || returns_home(segment, home);
+        self.closed = self.closed || returns_home(segment, home, geocode);
     }
 }
 
@@ -983,6 +1000,7 @@ fn decide_split(
     running: Option<&Running>,
     opts: &Grouping,
     home: &Home,
+    geocode: &crate::geocode::Snapshot,
 ) -> SplitDecision {
     let Some(state) = running else {
         return SplitDecision {
@@ -996,7 +1014,7 @@ fn decide_split(
             reason: SplitReason::PreviousClosed,
         };
     }
-    let returning = returns_home(segment, home) && !leaves_home(segment, home);
+    let returning = returns_home(segment, home, geocode) && !leaves_home(segment, home, geocode);
     if returning {
         // Arriving home extends the current group only while its
         // tail is recent. Departing home falls through to the
@@ -1015,7 +1033,7 @@ fn decide_split(
             },
         };
     }
-    if leaves_home(segment, home) {
+    if leaves_home(segment, home, geocode) {
         return SplitDecision {
             starts_new_group: true,
             reason: SplitReason::LeavesHome,
@@ -1180,22 +1198,25 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 /// Only travel counts: a hotel or a dinner in your own city doesn't
 /// end anything, and a trip that starts at home would otherwise close
 /// on its own first leg.
-fn returns_home(segment: &Segment, home: &Home) -> bool {
+fn returns_home(segment: &Segment, home: &Home, geocode: &crate::geocode::Snapshot) -> bool {
     if home.is_empty() || !segment.kind.is_travel() {
         return false;
     }
     segment
         .destination
         .as_ref()
-        .is_some_and(|p| home.matches(p))
+        .is_some_and(|p| home.matches(p, geocode))
 }
 
 /// Whether this segment sets out from home, which starts a trip.
-fn leaves_home(segment: &Segment, home: &Home) -> bool {
+fn leaves_home(segment: &Segment, home: &Home, geocode: &crate::geocode::Snapshot) -> bool {
     if home.is_empty() || !segment.kind.is_travel() {
         return false;
     }
-    segment.origin.as_ref().is_some_and(|p| home.matches(p))
+    segment
+        .origin
+        .as_ref()
+        .is_some_and(|p| home.matches(p, geocode))
 }
 
 /// Index tickets by the booking reference in their sidecar. Tickets
@@ -1302,6 +1323,7 @@ pub fn default_id(source: &Trip, segments: &[&Segment], existing: &[Trip]) -> St
         segments: segments.iter().map(|s| (*s).clone()).collect(),
         tickets: Vec::new(),
         home: source.home.clone(),
+        geocode: source.geocode.clone(),
         stored: None,
     };
     let destination = stand_in
@@ -1455,6 +1477,7 @@ pub fn suggested_for(item: &Unfiled, home: &Home, existing: &[Trip]) -> Suggeste
         segments: item.segments.clone(),
         tickets: Vec::new(),
         home: home.clone(),
+        geocode: crate::geocode::Snapshot::default(),
         stored: None,
     };
     let title = stand_in.destination().map(|d| format!("Trip to {d}"));
@@ -2097,6 +2120,7 @@ mod tests {
             home: Home {
                 locations: locations.iter().map(|s| s.to_string()).collect(),
                 codes: codes.iter().map(|s| s.to_string()).collect(),
+                coords: Vec::new(),
             },
             ..Grouper::default()
         }
@@ -2305,7 +2329,9 @@ mod tests {
         let home = Home {
             locations: vec!["London".to_string()],
             codes: Vec::new(),
+            coords: Vec::new(),
         };
+        let snap = crate::geocode::Snapshot::default();
         for spelling in [
             "London St Pancras Int'l",
             "London Kings Cross",
@@ -2316,13 +2342,13 @@ mod tests {
                 name: Some(spelling.to_string()),
                 ..Default::default()
             };
-            assert!(home.matches(&place), "should match {spelling:?}");
+            assert!(home.matches(&place, &snap), "should match {spelling:?}");
         }
         let away = Place {
             name: Some("Paris Nord".to_string()),
             ..Default::default()
         };
-        assert!(!home.matches(&away));
+        assert!(!home.matches(&away, &snap));
     }
 
     /// A code is matched whole: as a substring "LGW" would hit
@@ -2332,18 +2358,20 @@ mod tests {
         let home = Home {
             locations: Vec::new(),
             codes: vec!["LGW".to_string()],
+            coords: Vec::new(),
         };
+        let snap = crate::geocode::Snapshot::default();
         let gatwick = Place {
             code: Some("LGW".to_string()),
             ..Default::default()
         };
-        assert!(home.matches(&gatwick));
+        assert!(home.matches(&gatwick, &snap));
 
         let other = Place {
             name: Some("LGWX Terminal".to_string()),
             ..Default::default()
         };
-        assert!(!home.matches(&other));
+        assert!(!home.matches(&other, &snap));
     }
 
     /// A hotel or dinner in your own city doesn't end a trip - only
@@ -2803,6 +2831,7 @@ mod tests {
                 segments: Vec::new(),
                 tickets: Vec::new(),
                 home: Home::default(),
+                geocode: crate::geocode::Snapshot::default(),
                 stored: None,
             },
             Trip {
@@ -2810,6 +2839,7 @@ mod tests {
                 segments: Vec::new(),
                 tickets: Vec::new(),
                 home: Home::default(),
+                geocode: crate::geocode::Snapshot::default(),
                 stored: None,
             },
         ];
@@ -3011,6 +3041,7 @@ mod tests {
             segments: vec![out, onward],
             tickets: Vec::new(),
             home: Home::default(),
+            geocode: crate::geocode::Snapshot::default(),
             stored: None,
         };
         assert!(trip.layover_before(0).is_none());
@@ -3042,6 +3073,7 @@ mod tests {
             segments: vec![a, b],
             tickets: Vec::new(),
             home: Home::default(),
+            geocode: crate::geocode::Snapshot::default(),
             stored: None,
         };
         assert!(trip.layover_before(1).is_none());
@@ -3071,6 +3103,7 @@ mod tests {
             segments: vec![out, hotel, back],
             tickets: Vec::new(),
             home: Home::default(),
+            geocode: crate::geocode::Snapshot::default(),
             stored: None,
         };
         assert!(trip.layover_before(2).is_none());
@@ -3099,6 +3132,7 @@ mod tests {
             segments: vec![out, onward],
             tickets: Vec::new(),
             home: Home::default(),
+            geocode: crate::geocode::Snapshot::default(),
             stored: None,
         };
         assert!(trip.layover_before(1).is_none());
@@ -3397,7 +3431,13 @@ mod tests {
             "2026-05-14T07:00:00Z",
             "2026-05-14T09:00:00Z",
         );
-        let out = decide_split(&seg, None, &Grouping::default(), &Home::default());
+        let out = decide_split(
+            &seg,
+            None,
+            &Grouping::default(),
+            &Home::default(),
+            &crate::geocode::Snapshot::default(),
+        );
         assert_eq!(out.reason, SplitReason::NoRunningGroup);
         assert!(out.starts_new_group);
     }
@@ -3422,6 +3462,7 @@ mod tests {
             Some(&state),
             &Grouping::default(),
             &home_of(&["AMS"], &[]).home,
+            &crate::geocode::Snapshot::default(),
         );
         assert_eq!(out.reason, SplitReason::PreviousClosed);
         assert!(out.starts_new_group);
@@ -3447,6 +3488,7 @@ mod tests {
             Some(&state),
             &Grouping::default(),
             &home_of(&["AMS"], &[]).home,
+            &crate::geocode::Snapshot::default(),
         );
         assert_eq!(out.reason, SplitReason::LeavesHome);
         assert!(out.starts_new_group);
@@ -3467,7 +3509,13 @@ mod tests {
             open_until: Some(seg.start.instant() - chrono::Duration::hours(4)),
             closed: false,
         };
-        let out = decide_split(&seg, Some(&state), &Grouping::default(), &Home::default());
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &Home::default(),
+            &crate::geocode::Snapshot::default(),
+        );
         assert_eq!(out.reason, SplitReason::Continue);
         assert!(!out.starts_new_group);
     }
@@ -3486,7 +3534,13 @@ mod tests {
             open_until: Some(seg.start.instant() - chrono::Duration::days(30)),
             closed: false,
         };
-        let out = decide_split(&seg, Some(&state), &Grouping::default(), &Home::default());
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &Home::default(),
+            &crate::geocode::Snapshot::default(),
+        );
         assert_eq!(out.reason, SplitReason::GapTooLong);
         assert!(out.starts_new_group);
     }
@@ -3510,6 +3564,7 @@ mod tests {
             Some(&state),
             &Grouping::default(),
             &home_of(&["AMS"], &[]).home,
+            &crate::geocode::Snapshot::default(),
         );
         assert_eq!(out.reason, SplitReason::Continue);
         assert!(!out.starts_new_group);
@@ -3579,6 +3634,7 @@ mod tests {
             home: Home {
                 locations: vec!["London".to_string()],
                 codes: vec!["LHR".to_string()],
+                coords: Vec::new(),
             },
             geocode: crate::geocode::Snapshot::default(),
         };
@@ -3693,6 +3749,7 @@ mod tests {
             Some(&state),
             &Grouping::default(),
             &home_of(&["AMS"], &[]).home,
+            &crate::geocode::Snapshot::default(),
         );
         assert_eq!(out.reason, SplitReason::StaleHomeArrival);
         assert!(out.starts_new_group);

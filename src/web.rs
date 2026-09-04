@@ -156,12 +156,17 @@ impl AppState {
         }
         let mut store = self.store()?;
         // Grouper needs a snapshot of the geocode cache so the merge
-        // pass can reason about how close hotels are. Taken per
-        // request: the warm-up populates the cache over time and a
-        // later request should see the richer data.
+        // pass can reason about how close hotels are, and Home needs
+        // resolved coordinates so a place like West Hampstead
+        // Thameslink counts as London without the user having to
+        // enumerate every station name. Taken per request: the
+        // warm-up populates the cache over time and a later request
+        // should see the richer data.
+        let snapshot = self.geocode.snapshot().await;
         let grouper = Grouper {
-            geocode: self.geocode.snapshot().await,
-            ..self.grouping.clone()
+            grouping: self.grouping.grouping,
+            home: self.grouping.home.with_resolved_coords(&snapshot),
+            geocode: snapshot,
         };
         // Trips are filed as they are worked out, so a booking that
         // has just arrived joins its trip without anyone asking. With

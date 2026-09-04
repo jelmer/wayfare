@@ -248,6 +248,21 @@ impl PartialEq for Coord {
     }
 }
 
+impl Coord {
+    /// Great-circle distance in km between two coordinates. Uses the
+    /// mean Earth radius (6371 km), which is what aviation distances
+    /// are quoted against.
+    pub fn distance_km(&self, other: &Coord) -> f64 {
+        let r = 6371.0_f64;
+        let (phi1, phi2) = (self.lat.to_radians(), other.lat.to_radians());
+        let dphi = (other.lat - self.lat).to_radians();
+        let dlambda = (other.lon - self.lon).to_radians();
+        let a =
+            (dphi / 2.0).sin().powi(2) + phi1.cos() * phi2.cos() * (dlambda / 2.0).sin().powi(2);
+        2.0 * r * a.sqrt().asin()
+    }
+}
+
 impl Place {
     /// Human-readable name for a trip title: the town when known,
     /// else the place's own name with station/terminal suffixes

@@ -1470,6 +1470,7 @@ async fn home_endpoints_drop_from_the_map() {
                 home: tripmate::config::Home {
                     locations: vec![],
                     codes: vec!["AMS".to_string()],
+                    coords: Vec::new(),
                 },
                 geocode: Default::default(),
             },
