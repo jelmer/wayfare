@@ -738,7 +738,7 @@ pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip
         // yet. Either it belongs to a trip already on file - the
         // hotel that arrives days after the flight - or it is a trip
         // in its own right.
-        match absorbing_trip(store, trip) {
+        match absorbing_trip(store, trip, scan, ctx) {
             Some(id) => {
                 let mut updated = store.get(&id).cloned().expect("id came from the store");
                 updated.reservations.extend(sources);
@@ -773,13 +773,32 @@ pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip
 /// weeks after the flight land in the right place. Merely adjacent
 /// trips are left alone - deciding that two neighbouring trips are
 /// really one is the user's call, not the automation's.
-fn absorbing_trip(store: &Store, trip: &Trip) -> Option<String> {
+/// Which stored trip should absorb the newly-grouped `trip`, if any.
+///
+/// The new trip must fall inside the stored trip's dates - a lone
+/// hotel that arrived days after the flight and happens to fall on
+/// the same days as the trip's stored reservations. Merely
+/// overlapping by one shared endpoint isn't enough: a Prague flight
+/// that leaves the same day a Netherlands trip ends touches at one
+/// day but is a different journey.
+///
+/// A group carrying travel additionally requires the stored trip
+/// still to be open (no returning-home leg on file yet). Once
+/// sealed, later flights start their own journey; a return leg
+/// arriving later still extends its outbound because the outbound
+/// stored trip hasn't seen a home-return until then.
+fn absorbing_trip(store: &Store, trip: &Trip, scan: &Scan, ctx: &Grouper) -> Option<String> {
     let (start, end) = (trip.start_date(), trip.end_date());
-    store
+    let candidate = store
         .trips()
         .iter()
-        .find(|stored| stored.start <= end && start <= stored.end)
-        .map(|stored| stored.id.clone())
+        .find(|stored| stored.start <= start && end <= stored.end);
+    let stored = candidate?;
+    let has_travel = trip.segments.iter().any(|s| s.kind.is_travel());
+    if has_travel && stored_is_closed(stored, scan, &ctx.home, &ctx.geocode) {
+        return None;
+    }
+    Some(stored.id.clone())
 }
 
 /// The reservation files a trip's segments came from, deduplicated:
@@ -808,7 +827,26 @@ fn strays<'a>(
     // The same tolerance the grouper uses, so a booking joins a
     // stored trip exactly when it would have grouped with it had both
     // arrived together.
+    //
+    // Travel segments only absorb into stored trips that are still
+    // "open" - i.e., whose latest known segment isn't a leg arriving
+    // home. Once a trip has been sealed by a returning-home leg,
+    // adding a later flight to it would extend it into a second
+    // journey. A Prague flight leaving the day a Netherlands trip
+    // ends must not merge with the Netherlands trip; a return flight
+    // arriving after the outbound (before any home-return exists yet)
+    // still does the right thing.
+    //
+    // Stationary segments always absorb: a lone hotel booking is
+    // just a hotel, and if it fell inside a trip's dates it belongs
+    // there regardless of the trip's shape.
     let slack = ctx.grouping.max_gap;
+    let closed: BTreeSet<&str> = store
+        .trips()
+        .iter()
+        .filter(|t| stored_is_closed(t, scan, &ctx.home, &ctx.geocode))
+        .map(|t| t.id.as_str())
+        .collect();
     let mut out = Vec::new();
     for segment in scan.segments() {
         if claimed.contains(segment.source.as_str()) {
@@ -818,15 +856,37 @@ fn strays<'a>(
             segment.start.date(),
             segment.end.unwrap_or(segment.start).date(),
         );
-        if let Some(stored) = store
+        let candidate = store
             .trips()
             .iter()
-            .find(|t| t.start - slack <= end && start <= t.end + slack)
-        {
+            .find(|t| t.start - slack <= start && end <= t.end + slack);
+        if let Some(stored) = candidate {
+            if segment.kind.is_travel() && closed.contains(stored.id.as_str()) {
+                continue;
+            }
             out.push((segment, stored.id.clone()));
         }
     }
     out
+}
+
+/// Whether the stored trip's known segments look like a completed
+/// journey - the last-in-time is a leg arriving home. Once closed,
+/// [`strays`] refuses to fold a new travel segment into it.
+fn stored_is_closed(
+    stored: &StoredTrip,
+    scan: &Scan,
+    home: &Home,
+    geocode: &crate::geocode::Snapshot,
+) -> bool {
+    let mut segments: Vec<&Segment> = scan
+        .segments()
+        .filter(|s| stored.reservations.iter().any(|r| r == &s.source))
+        .collect();
+    segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
+    segments
+        .last()
+        .is_some_and(|s| returns_home(s, home, geocode))
 }
 
 /// Infer trips from the reservations no stored trip has claimed.
@@ -3688,6 +3748,109 @@ mod tests {
             trips.len(),
             1,
             "shared-city merge should collapse to one trip"
+        );
+    }
+
+    /// Regression for the Krakow deploy: a Netherlands hotel run
+    /// followed by a return home followed by a Prague flight the
+    /// same day. `persist`'s absorb rule used to fold the Prague
+    /// trip into the Netherlands one on the day-overlap alone. The
+    /// tightened rule only absorbs stationary strays, so a
+    /// travel-carrying new trip stays separate.
+    #[test]
+    fn persist_does_not_absorb_a_travelling_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let ctx = Grouper {
+            home: Home {
+                locations: vec!["London".to_string()],
+                codes: vec!["LHR".to_string()],
+                coords: Vec::new(),
+            },
+            ..Grouper::default()
+        };
+
+        // First run: only the Netherlands hotels + train home.
+        // Groups into one trip and stores it.
+        let mut nl_train = travel(
+            "T",
+            "Harwich",
+            "London Liverpool Street",
+            "2024-05-09T06:33:00Z",
+            "2024-05-09T08:00:00Z",
+        );
+        nl_train.kind = SegmentKind::Train;
+        let scan1 = scan_of(
+            vec![
+                stay(
+                    "N1",
+                    "Bastion Almere",
+                    "2024-04-29T14:00:00",
+                    "2024-04-30T12:00:00",
+                ),
+                stay(
+                    "N2",
+                    "Holtmuhle",
+                    "2024-05-02T15:00:00",
+                    "2024-05-03T11:00:00",
+                ),
+                nl_train,
+            ],
+            Vec::new(),
+        );
+        let trips = persist(&scan1, &ctx, &mut store).unwrap();
+        assert_eq!(trips.len(), 1, "one Netherlands trip after first run");
+
+        // Second run: adds a Prague flight+bus arriving May 9-11.
+        // Under the old rule these dates overlap the stored NL
+        // trip so they'd get folded in. Under the new rule the
+        // Prague pair carries travel, so absorption is refused and
+        // the Prague pair becomes its own trip.
+        let mut bus = travel(
+            "B",
+            "Prague",
+            "Krumlov",
+            "2024-05-11T11:25:00Z",
+            "2024-05-11T14:15:00Z",
+        );
+        bus.kind = SegmentKind::Bus;
+        let scan2 = scan_of(
+            vec![
+                stay(
+                    "N1",
+                    "Bastion Almere",
+                    "2024-04-29T14:00:00",
+                    "2024-04-30T12:00:00",
+                ),
+                stay(
+                    "N2",
+                    "Holtmuhle",
+                    "2024-05-02T15:00:00",
+                    "2024-05-03T11:00:00",
+                ),
+                travel(
+                    "T",
+                    "Harwich",
+                    "London Liverpool Street",
+                    "2024-05-09T06:33:00Z",
+                    "2024-05-09T08:00:00Z",
+                ),
+                travel(
+                    "BA",
+                    "LHR",
+                    "PRG",
+                    "2024-05-09T20:00:00Z",
+                    "2024-05-09T23:00:00Z",
+                ),
+                bus,
+            ],
+            Vec::new(),
+        );
+        let trips = persist(&scan2, &ctx, &mut store).unwrap();
+        assert!(
+            trips.len() >= 2,
+            "the Prague trip should not be absorbed; got {} trip(s)",
+            trips.len(),
         );
     }
 
