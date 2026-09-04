@@ -30,7 +30,7 @@ use anyhow::Result;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 
 use crate::config::Home;
-use crate::model::{Place, Segment, SegmentKind};
+use crate::model::{Coord, Place, Segment, SegmentKind};
 use crate::store::{Scan, Ticket};
 use crate::trips::{Field, Store, StoredTrip};
 
@@ -57,10 +57,18 @@ impl Default for Grouping {
 
 /// Grouping plus the home locations that turn "some segments close
 /// together" into "a trip away and back".
+///
+/// The optional `geocode` snapshot lets the merge pass reason about
+/// place proximity - two hotels within 50 km of each other count as
+/// the same city even when the extractor spelled them differently
+/// ("Prague" vs "Praha") or spelled neither at all. An empty
+/// snapshot (the default) leaves the merge pass to do nothing,
+/// matching the pre-coordinate behaviour.
 #[derive(Debug, Clone, Default)]
 pub struct Grouper {
     pub grouping: Grouping,
     pub home: Home,
+    pub geocode: crate::geocode::Snapshot,
 }
 
 /// A group of segments that happen together, with the tickets that
@@ -844,6 +852,7 @@ fn infer(
     segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
 
     let groups = split_into_groups(segments, &ctx.grouping, &ctx.home);
+    let groups = merge_by_proximity(groups, &ctx.grouping, &ctx.geocode);
 
     groups
         .into_iter()
@@ -1025,6 +1034,145 @@ fn decide_split(
             reason: SplitReason::GapTooLong,
         },
     }
+}
+
+/// Second pass: stitch adjacent groups back together when their
+/// stationary places are close enough on the map to look like one
+/// trip. The split pass is deliberately conservative because it only
+/// looks one segment ahead; this pass reads whole-group evidence.
+///
+/// Only proximity matters here. Two adjacent groups merge when any
+/// stationary place in one is within [`MERGE_RADIUS_KM`] of any
+/// stationary place in the other, using coordinates the extractor
+/// carried, the bundled `airport-data` set, or the geocode cache
+/// (in that order). No coordinates on either side means no merge -
+/// we don't guess.
+///
+/// Bounded in time so two unrelated trips to the same city months
+/// apart stay separate.
+///
+/// Runs to a fixed point: after merging once, the rules are checked
+/// again in case that merge exposed a new pair.
+fn merge_by_proximity(
+    mut groups: Vec<Vec<Segment>>,
+    opts: &Grouping,
+    geocode: &crate::geocode::Snapshot,
+) -> Vec<Vec<Segment>> {
+    let mut merged_any = true;
+    while merged_any {
+        merged_any = false;
+        let mut i = 0;
+        while i + 1 < groups.len() {
+            if should_merge(&groups[i], &groups[i + 1], opts, geocode) {
+                let follower = groups.remove(i + 1);
+                groups[i].extend(follower);
+                // Both halves were already in start order and the
+                // second half starts after the first, so no re-sort
+                // is needed.
+                merged_any = true;
+                // Don't advance i - the newly-merged group might
+                // absorb the next one too.
+            } else {
+                i += 1;
+            }
+        }
+    }
+    groups
+}
+
+/// How close two stationary places have to be (in km) to count as
+/// the same city for merge purposes. Wide enough to catch an
+/// airport and its city centre (Prague vs PRG is about 15 km,
+/// London Heathrow to central London is about 25 km) but narrow
+/// enough that separate cities in a dense region stay separate
+/// (Amsterdam and Utrecht are 40 km apart).
+const MERGE_RADIUS_KM: f64 = 50.0;
+
+/// The gap between two groups within which the merge pass is
+/// willing to reunite them at all. Groups further apart than this in
+/// time are always kept separate, no matter how close their
+/// stationary places are - two Rotterdam trips six months apart
+/// aren't one trip.
+const MERGE_TIME_WINDOW: Duration = Duration::days(14);
+
+/// Whether the two adjacent groups look like fragments of one trip
+/// under the [`merge_by_proximity`] rules.
+fn should_merge(
+    left: &[Segment],
+    right: &[Segment],
+    _opts: &Grouping,
+    geocode: &crate::geocode::Snapshot,
+) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let right_start = right[0].start.instant();
+    let left_end = last_end(left);
+    if right_start - left_end > MERGE_TIME_WINDOW {
+        return false;
+    }
+    shares_a_nearby_place(left, right, geocode)
+}
+
+/// Whether the two groups have any pair of stationary places whose
+/// coordinates come within [`MERGE_RADIUS_KM`] of each other. Only
+/// stationary segments (lodging, event, food) count - a shared
+/// transit airport isn't evidence you were "in" the city.
+fn shares_a_nearby_place(
+    left: &[Segment],
+    right: &[Segment],
+    geocode: &crate::geocode::Snapshot,
+) -> bool {
+    let left_coords: Vec<Coord> = stationary_coords(left, geocode);
+    let right_coords: Vec<Coord> = stationary_coords(right, geocode);
+    for l in &left_coords {
+        for r in &right_coords {
+            if haversine_km(l.lat, l.lon, r.lat, r.lon) <= MERGE_RADIUS_KM {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The resolved coordinates of every stationary place in `group`
+/// that we can place on a map. Places without a coordinate drop out;
+/// travel origins/destinations are excluded because passing through
+/// an airport isn't evidence of being in that city.
+fn stationary_coords(group: &[Segment], geocode: &crate::geocode::Snapshot) -> Vec<Coord> {
+    let mut out: Vec<Coord> = Vec::new();
+    for segment in group {
+        if segment.kind.is_travel() {
+            continue;
+        }
+        if let Some(place) = segment.origin.as_ref()
+            && let Some(coord) = crate::map::coord_of(place, geocode)
+        {
+            out.push(coord);
+        }
+    }
+    out
+}
+
+/// Last instant covered by `group` (a segment's end, or its start
+/// if it has none). Panics on empty; callers filter.
+fn last_end(group: &[Segment]) -> DateTime<Utc> {
+    group
+        .iter()
+        .map(|s| s.end.unwrap_or(s.start).instant().max(s.start.instant()))
+        .max()
+        .expect("group is non-empty")
+}
+
+/// Great-circle distance between two `(lat, lon)` pairs in degrees,
+/// in km. Duplicated from `stats.rs` for now; see [`crate::stats`].
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6371.0_f64;
+    let (phi1, phi2) = (lat1.to_radians(), lat2.to_radians());
+    let dphi = (lat2 - lat1).to_radians();
+    let dlambda = (lon2 - lon1).to_radians();
+    let a = (dphi / 2.0).sin().powi(2) + phi1.cos() * phi2.cos() * (dlambda / 2.0).sin().powi(2);
+    2.0 * r * a.sqrt().asin()
 }
 
 /// Whether this segment ends the trip by bringing you home.
@@ -3365,6 +3513,164 @@ mod tests {
         );
         assert_eq!(out.reason, SplitReason::Continue);
         assert!(!out.starts_new_group);
+    }
+
+    /// A Netherlands trip followed by a Prague trip in the same
+    /// week shouldn't collapse into one, even without a home leg
+    /// between them. Reproduces the false merge seen on the deployed
+    /// data (Krumlov trip absorbing two Almere/Holtmühle hotels).
+    #[test]
+    fn a_dutch_trip_then_a_czech_one_stays_split() {
+        // Netherlands hotels (Almere and Venlo), coordinates seeded
+        // by hand so the test doesn't depend on the geocode cache.
+        let mut hotel_nl_1 = stay(
+            "N1",
+            "Bastion Hotel Almere",
+            "2024-04-29T14:00:00",
+            "2024-04-30T12:00:00",
+        );
+        hotel_nl_1.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 52.376,
+            lon: 5.221,
+        });
+        let mut hotel_nl_2 = stay(
+            "N2",
+            "Bilderberg Château Holtmühle",
+            "2024-05-02T15:00:00",
+            "2024-05-03T11:00:00",
+        );
+        hotel_nl_2.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.379,
+            lon: 6.104,
+        });
+
+        // Czech hotel with a Prague coordinate.
+        let mut hotel_cz = stay(
+            "C1",
+            "Congress & Wellness Hotel Olsanka",
+            "2024-05-09T14:00:00",
+            "2024-05-11T00:00:00",
+        );
+        hotel_cz.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 50.079,
+            lon: 14.454,
+        });
+
+        // Return-home train from Harwich to London (home). Fires the
+        // split pass's PreviousClosed rule at the Prague hotel.
+        let mut train_home = travel(
+            "T",
+            "Harwich",
+            "London Liverpool Street",
+            "2024-05-09T06:33:00Z",
+            "2024-05-09T08:00:00Z",
+        );
+        train_home.kind = SegmentKind::Train;
+
+        let scan = scan_of(
+            vec![hotel_nl_1, hotel_nl_2, train_home, hotel_cz],
+            Vec::new(),
+        );
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            home: Home {
+                locations: vec!["London".to_string()],
+                codes: vec!["LHR".to_string()],
+            },
+            geocode: crate::geocode::Snapshot::default(),
+        };
+        let trips = group(&scan, &ctx);
+        assert!(
+            trips.len() >= 2,
+            "Netherlands and Czech trips should stay separate, got {} trip(s)",
+            trips.len(),
+        );
+    }
+
+    /// A Rotterdam hotel and a Rotterdam-arriving train days later
+    /// merge on shared coordinates - the split pass fragmented them
+    /// because of the intervening quiet stretch, and the merge pass
+    /// stitches them back on the map-proximity rule.
+    #[test]
+    fn a_shared_city_merges_on_coordinates() {
+        let mut hotel = stay(
+            "H",
+            "Rotterdam Hotel",
+            "2026-05-14T15:00:00",
+            "2026-05-16T11:00:00",
+        );
+        hotel.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.925,
+            lon: 4.469,
+        });
+
+        // A train days later arriving at Rotterdam via its IATA-coded
+        // airport (RTM). airport-data resolves that to Rotterdam
+        // The Hague Airport, ~5 km from central Rotterdam.
+        let mut train = travel(
+            "T",
+            "AMS",
+            "RTM",
+            "2026-05-19T09:00:00Z",
+            "2026-05-19T10:00:00Z",
+        );
+        train.kind = SegmentKind::Train;
+
+        let scan = scan_of(vec![hotel, train], Vec::new());
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            ..Grouper::default()
+        };
+        let trips = group(&scan, &ctx);
+        assert_eq!(
+            trips.len(),
+            1,
+            "shared-city merge should collapse to one trip"
+        );
+    }
+
+    /// Two Rotterdam hotels seven months apart don't merge, even
+    /// with identical coordinates. The MERGE_TIME_WINDOW bound
+    /// stops far-apart trips collapsing.
+    #[test]
+    fn far_apart_shared_cities_do_not_merge() {
+        let mut hotel_may = stay(
+            "H1",
+            "Rotterdam Hotel",
+            "2026-05-14T15:00:00",
+            "2026-05-16T11:00:00",
+        );
+        hotel_may.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.925,
+            lon: 4.469,
+        });
+        let mut hotel_dec = stay(
+            "H2",
+            "Rotterdam Hotel",
+            "2026-12-14T15:00:00",
+            "2026-12-16T11:00:00",
+        );
+        hotel_dec.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.925,
+            lon: 4.469,
+        });
+
+        let scan = scan_of(vec![hotel_may, hotel_dec], Vec::new());
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            ..Grouper::default()
+        };
+        let trips = group(&scan, &ctx);
+        assert_eq!(trips.len(), 2, "seven-month gap should stay split");
     }
 
     /// A returning-home leg attached to a group whose tail is too

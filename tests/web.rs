@@ -1471,6 +1471,7 @@ async fn home_endpoints_drop_from_the_map() {
                     locations: vec![],
                     codes: vec!["AMS".to_string()],
                 },
+                geocode: Default::default(),
             },
             user: Default::default(),
             base_path: String::new(),

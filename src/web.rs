@@ -131,22 +131,22 @@ impl AppState {
     /// Rescan the directories and regroup. Scan failures are logged
     /// rather than returned: one unreadable file shouldn't take the
     /// whole page down.
-    fn trips(&self) -> Result<Vec<Trip>> {
-        Ok(self.view()?.1)
+    async fn trips(&self) -> Result<Vec<Trip>> {
+        Ok(self.view().await?.1)
     }
 
     /// The store and the trips as the grouper sees them. Rebuilt per
     /// request: mailsift writes continuously and an edit made in
     /// another window shouldn't leave this one stale.
-    pub(crate) fn view(&self) -> Result<(Store, Vec<Trip>)> {
-        let (store, _scan, trips) = self.view_full()?;
+    pub(crate) async fn view(&self) -> Result<(Store, Vec<Trip>)> {
+        let (store, _scan, trips) = self.view_full().await?;
         Ok((store, trips))
     }
 
     /// Like [`view`], but also returns the raw scan. The unfiled page
     /// needs it to answer "what did mailsift file that isn't on any
     /// trip"; every other caller only wants the trips.
-    pub(crate) fn view_full(&self) -> Result<(Store, store::Scan, Vec<Trip>)> {
+    pub(crate) async fn view_full(&self) -> Result<(Store, store::Scan, Vec<Trip>)> {
         let scan = store::scan(
             self.reservations_dir.as_deref(),
             self.tickets_dir.as_deref(),
@@ -155,13 +155,21 @@ impl AppState {
             warn!(path = %path.display(), reason, "skipped unreadable artifact");
         }
         let mut store = self.store()?;
+        // Grouper needs a snapshot of the geocode cache so the merge
+        // pass can reason about how close hotels are. Taken per
+        // request: the warm-up populates the cache over time and a
+        // later request should see the richer data.
+        let grouper = Grouper {
+            geocode: self.geocode.snapshot().await,
+            ..self.grouping.clone()
+        };
         // Trips are filed as they are worked out, so a booking that
         // has just arrived joins its trip without anyone asking. With
         // nowhere to write, this still renders - it just can't keep
         // what it found.
         let trips = match self.trips_dir.is_some() {
-            true => trip::persist(&scan, &self.grouping, &mut store)?,
-            false => trip::group_with(&scan, &self.grouping, &store),
+            true => trip::persist(&scan, &grouper, &mut store)?,
+            false => trip::group_with(&scan, &grouper, &store),
         };
         Ok((store, scan, trips))
     }
@@ -400,7 +408,7 @@ async fn index(
 ) -> Result<Html<String>, Error> {
     let query = params.q.unwrap_or_default();
     let trimmed = query.trim();
-    let (_, scan, all_trips) = state.view_full()?;
+    let (_, scan, all_trips) = state.view_full().await?;
     let unfiled_count = trip::unfiled(&scan, &all_trips).len();
     let trips: Vec<Trip> = all_trips
         .into_iter()
@@ -662,7 +670,7 @@ async fn show_trip(
     AxumPath(id): AxumPath<String>,
     Query(params): Query<TripParams>,
 ) -> Result<Html<String>, Error> {
-    let trips = state.trips()?;
+    let trips = state.trips().await?;
     let trip = trips
         .iter()
         .find(|t| t.id == id)
@@ -1274,7 +1282,7 @@ fn ticket_link(ticket: &Ticket, state: &AppState) -> String {
 /// Read-only, so no CSRF. The forms it renders POST to
 /// `/unfiled/attach` and `/create`, which are token-checked.
 async fn unfiled_page(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error> {
-    let (_, scan, trips) = state.view_full()?;
+    let (_, scan, trips) = state.view_full().await?;
     let items = trip::unfiled(&scan, &trips);
 
     let mut body = String::new();
@@ -1404,7 +1412,7 @@ async fn trip_ical(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, Error> {
-    let trips = state.trips()?;
+    let trips = state.trips().await?;
     let trip = trips
         .iter()
         .find(|t| t.id == id)
@@ -1764,12 +1772,12 @@ fn require_store(state: &AppState) -> Result<(), Error> {
 }
 
 /// Run an edit against a freshly built view and write it through.
-fn with_store<F>(state: &AppState, f: F) -> Result<(), Error>
+async fn with_store<F>(state: &AppState, f: F) -> Result<(), Error>
 where
     F: FnOnce(&mut Store, &[Trip]) -> Result<()>,
 {
     require_store(state)?;
-    let (mut store, trips) = state.view()?;
+    let (mut store, trips) = state.view().await?;
     f(&mut store, &trips)?;
     Ok(())
 }
@@ -1866,7 +1874,8 @@ async fn update_trip(
                 end,
             },
         )
-    })?;
+    })
+    .await?;
     Ok(redirect(&state, &format!("/trip/{id}")))
 }
 
@@ -1877,7 +1886,7 @@ async fn delete_trip(
     Form(form): Form<Csrf>,
 ) -> Result<Response, Error> {
     check_csrf(&state, &headers, &form.csrf)?;
-    with_store(&state, |store, _| edit::delete(store, &id))?;
+    with_store(&state, |store, _| edit::delete(store, &id)).await?;
     Ok(redirect(&state, "/"))
 }
 
@@ -1897,13 +1906,14 @@ async fn remove_reservation(
     check_csrf(&state, &headers, &form.csrf.csrf)?;
     with_store(&state, |store, _| {
         edit::remove_reservation(store, &id, &form.reservation)
-    })?;
+    })
+    .await?;
     // If the removal emptied the trip, the record is gone; the show
     // handler will either redirect back to an inferred version or
     // 404. Sending the browser back to the trip is the right thing
     // either way - a 404 is honest, and an inferred trip is what the
     // user expects to see after nudging one booking out.
-    let target = match state.trips()?.iter().any(|t| t.id == id) {
+    let target = match state.trips().await?.iter().any(|t| t.id == id) {
         true => format!("/trip/{id}"),
         false => "/".to_string(),
     };
@@ -1940,7 +1950,7 @@ async fn move_reservation(
         ));
     }
     require_store(&state)?;
-    let (mut store, trips) = state.view()?;
+    let (mut store, trips) = state.view().await?;
     let target = match to {
         MOVE_TO_NEW_TRIP => {
             let from = store
@@ -2005,7 +2015,8 @@ async fn merge_trips(
             form.name.as_deref(),
         )
         .map(|_| ())
-    })?;
+    })
+    .await?;
     Ok(redirect(&state, &format!("/trip/{into}")))
 }
 
@@ -2059,7 +2070,7 @@ async fn create_trip(
     let id = match (explicit_id, reservation.as_deref()) {
         (Some(id), _) => id,
         (None, Some(source)) => {
-            let (_, scan, trips) = state.view_full()?;
+            let (_, scan, trips) = state.view_full().await?;
             let item = trip::unfiled(&scan, &trips)
                 .into_iter()
                 .find(|u| u.source == source)
@@ -2112,7 +2123,8 @@ async fn create_trip(
             )?;
         }
         Ok(())
-    })?;
+    })
+    .await?;
     Ok(redirect(&state, &format!("/trip/{id}")))
 }
 
@@ -2150,6 +2162,7 @@ async fn attach_unfiled(
             std::slice::from_ref(&form.reservation),
             &to_owned,
         )
-    })?;
+    })
+    .await?;
     Ok(redirect(&state, &format!("/trip/{to}")))
 }
