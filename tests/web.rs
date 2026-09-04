@@ -1522,6 +1522,120 @@ async fn the_bundled_leaflet_assets_are_served() {
     assert_eq!(ct.as_deref(), Some("text/css; charset=utf-8"));
 }
 
+/// The unfiled page lists reservations that no trip has claimed. A
+/// stray hotel booking with no travel around it is the classic case
+/// - the grouper drops it from the trip list, but it's still on disk.
+#[tokio::test]
+async fn the_unfiled_page_lists_stationary_reservations() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // A hotel months away from any trip in the fixture - no travel
+    // pulls it into a group, so it stays unfiled.
+    write(
+        tmp.path(),
+        "reservations/2026/hotel-solo-h-42.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"H-42",
+            "checkinDate":"2026-11-14","checkoutDate":"2026-11-16",
+            "reservationFor":{"name":"Hotel Solo",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/unfiled").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Hotel Solo"), "hotel not listed: {body}");
+    assert!(
+        body.contains("2026/hotel-solo-h-42.json"),
+        "source path missing: {body}"
+    );
+
+    // The index carries a link to the unfiled page when there's
+    // something to see there.
+    let (_, index) = get_text(tmp.path(), "/").await;
+    assert!(
+        index.contains("/unfiled"),
+        "index should link to unfiled: {index}"
+    );
+    assert!(
+        index.contains("not on any trip"),
+        "index should mention the count: {index}"
+    );
+}
+
+/// Attaching an unfiled reservation to an existing trip moves it in
+/// and redirects to the trip page. The reservation appears on the
+/// trip afterwards.
+#[tokio::test]
+async fn attaching_an_unfiled_reservation_moves_it_onto_the_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // Same solitary hotel, three days after the Lisbon trip ends -
+    // still stationary, so unfiled by default.
+    write(
+        tmp.path(),
+        "reservations/2026/late-hotel.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"L-1",
+            "checkinDate":"2026-05-20","checkoutDate":"2026-05-21",
+            "reservationFor":{"name":"Late Checkout Hotel",
+              "address":{"addressLocality":"Lisbon"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    let (status, location) = post_on(
+        &app,
+        "/unfiled/attach",
+        "reservation=2026/late-hotel.json&to=2026-05-lisbon",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/trip/2026-05-lisbon"));
+
+    let (_, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
+    assert!(
+        body.contains("Late Checkout Hotel"),
+        "hotel didn't appear on the trip: {body}"
+    );
+}
+
+/// The unfiled page lets you start a new trip from a reservation,
+/// prefilled with its dates. Submitting the create form moves the
+/// reservation into the new trip in one step.
+#[tokio::test]
+async fn creating_a_trip_from_an_unfiled_reservation_attaches_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2027/berlin-hotel.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"B-99",
+            "checkinDate":"2027-03-10","checkoutDate":"2027-03-14",
+            "reservationFor":{"name":"Berlin Retreat",
+              "address":{"addressLocality":"Berlin"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    let (status, location) = post_on(
+        &app,
+        "/create",
+        "id=2027-03-berlin&start=2027-03-10&end=2027-03-14\
+         &reservation=2027/berlin-hotel.json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/trip/2027-03-berlin"));
+
+    let (_, body) = get_text_with(app, "/trip/2027-03-berlin").await;
+    assert!(
+        body.contains("Berlin Retreat"),
+        "the reservation should be on the new trip: {body}"
+    );
+    // And it's off the unfiled list.
+    let (_, unfiled_body) = get_text(tmp.path(), "/unfiled").await;
+    assert!(
+        !unfiled_body.contains("Berlin Retreat"),
+        "reservation should no longer be unfiled: {unfiled_body}"
+    );
+}
+
 /// The read-only search form on the index is exempt: a GET form
 /// doesn't change state, so cross-site posts don't apply.
 #[tokio::test]

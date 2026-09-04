@@ -983,6 +983,118 @@ pub fn partition(trips: Vec<Trip>, now: DateTime<Utc>) -> (Vec<Trip>, Vec<Trip>)
     (upcoming, past)
 }
 
+/// A reservation on disk that isn't showing up on any trip page.
+///
+/// The scan finds every reservation mailsift has filed; some of them
+/// don't reach a trip - a solitary hotel booking with no travel
+/// around it, a segment the user has taken off a trip and left
+/// orphaned. The web UI would otherwise have nowhere to show them,
+/// so [`unfiled`] surfaces them together with the same segments the
+/// timeline would have rendered.
+#[derive(Debug, Clone)]
+pub struct Unfiled {
+    /// The reservation's source id (its path under the reservations
+    /// directory, like `2026/foo.json`) - what stored trips refer to
+    /// and what an attach action moves.
+    pub source: String,
+    /// The segments this reservation yielded, in scan order.
+    pub segments: Vec<Segment>,
+}
+
+impl Unfiled {
+    /// Earliest segment start, for sorting nearest-in-time first and
+    /// for suggesting trips.
+    pub fn start(&self) -> DateTime<Utc> {
+        self.segments
+            .iter()
+            .map(|s| s.start.instant())
+            .min()
+            .unwrap_or_else(Utc::now)
+    }
+
+    /// Latest segment end (or start), for the same suggest logic.
+    pub fn end(&self) -> DateTime<Utc> {
+        self.segments
+            .iter()
+            .map(|s| s.end.unwrap_or(s.start).instant())
+            .max()
+            .unwrap_or_else(|| self.start())
+    }
+}
+
+/// Every reservation the trip pages aren't showing.
+///
+/// Anything whose source path appears on some trip is filed. What's
+/// left is a mix of things: user-orphaned reservations
+/// ([`Store::orphans`]), stationary-only groups the grouper dropped
+/// (a solo hotel booking, a lone restaurant), and anything else the
+/// scan found but no trip claimed. All three read the same way to
+/// the user - "on disk, not on any trip" - so they land here
+/// together and can be attached from one place.
+///
+/// Sorted newest first, matching how the past trips read on the
+/// index.
+pub fn unfiled(scan: &Scan, trips: &[Trip]) -> Vec<Unfiled> {
+    let filed: std::collections::BTreeSet<&str> = trips
+        .iter()
+        .flat_map(|t| t.segments.iter())
+        .map(|s| s.source.as_str())
+        .collect();
+
+    // A reservation can produce more than one segment (a return
+    // booking, a multi-leg itinerary sold as one). Group by source so
+    // the UI shows one entry per reservation, not one per leg.
+    let mut by_source: std::collections::BTreeMap<String, Vec<Segment>> =
+        std::collections::BTreeMap::new();
+    for segment in scan.segments() {
+        if filed.contains(segment.source.as_str()) {
+            continue;
+        }
+        by_source
+            .entry(segment.source.clone())
+            .or_default()
+            .push(segment.clone());
+    }
+
+    let mut out: Vec<Unfiled> = by_source
+        .into_iter()
+        .map(|(source, segments)| Unfiled { source, segments })
+        .collect();
+    out.sort_by_key(|u| std::cmp::Reverse(u.start()));
+    out
+}
+
+/// Trips ranked by how close in time they are to a reservation, so
+/// the attach UI can suggest the likely home for a stray booking
+/// first.
+///
+/// The distance is measured to the nearest edge of the trip: a
+/// reservation that falls *inside* a trip is distance zero, one
+/// that falls just before or just after gets that gap in days, and
+/// so on. Ties break by trip start, so a same-day tie is stable
+/// across renders.
+pub fn suggest_trips_for<'a>(u: &Unfiled, trips: &'a [Trip]) -> Vec<&'a Trip> {
+    let mut ranked: Vec<(chrono::Duration, &Trip)> =
+        trips.iter().map(|t| (distance(u, t), t)).collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.start().cmp(&b.1.start())));
+    ranked.into_iter().map(|(_, t)| t).collect()
+}
+
+fn distance(u: &Unfiled, trip: &Trip) -> chrono::Duration {
+    let u_start = u.start();
+    let u_end = u.end();
+    let t_start = trip.start();
+    let t_end = trip.end();
+    // Overlap - or the reservation entirely inside the trip - is zero.
+    if u_end >= t_start && u_start <= t_end {
+        chrono::Duration::zero()
+    } else if u_end < t_start {
+        t_start - u_end
+    } else {
+        u_start - t_end
+    }
+}
+
 /// Segment kinds present in a trip, for the summary line on the trip
 /// list.
 pub fn kind_counts(trip: &Trip) -> Vec<(SegmentKind, usize)> {
@@ -2575,5 +2687,126 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    /// A solitary hotel booking with no travel around it drops out
+    /// of the trip list by default; the unfiled view surfaces it
+    /// again so the user can attach it to a trip or turn it into one.
+    #[test]
+    fn a_stationary_reservation_is_unfiled() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "A",
+                    "AMS",
+                    "LIS",
+                    "2026-05-14T07:25:00Z",
+                    "2026-05-14T09:50:00Z",
+                ),
+                travel(
+                    "A",
+                    "LIS",
+                    "AMS",
+                    "2026-05-18T18:40:00Z",
+                    "2026-05-18T22:55:00Z",
+                ),
+                // A wholly-different booking, months later, with no
+                // travel to pull it into a trip.
+                stay(
+                    "H",
+                    "Hotel Solo",
+                    "2026-11-14T15:00:00",
+                    "2026-11-16T11:00:00",
+                ),
+            ],
+            Vec::new(),
+        );
+        let trips = group(&scan, &Grouper::default());
+        let unfiled = unfiled(&scan, &trips);
+        let sources: Vec<&str> = unfiled.iter().map(|u| u.source.as_str()).collect();
+        assert_eq!(sources, ["2026/H-2026-11-14T15:00:00.json"]);
+    }
+
+    /// Reservations that *are* on a trip don't reappear in unfiled -
+    /// the flight bookings that anchor a Lisbon trip stay filed.
+    #[test]
+    fn reservations_on_a_trip_are_filed() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "A",
+                    "AMS",
+                    "LIS",
+                    "2026-05-14T07:25:00Z",
+                    "2026-05-14T09:50:00Z",
+                ),
+                travel(
+                    "B",
+                    "LIS",
+                    "AMS",
+                    "2026-05-18T18:40:00Z",
+                    "2026-05-18T22:55:00Z",
+                ),
+            ],
+            Vec::new(),
+        );
+        let trips = group(&scan, &Grouper::default());
+        assert!(unfiled(&scan, &trips).is_empty());
+    }
+
+    /// The closest trip in date is suggested first. A hotel booked
+    /// just after one trip and long before another belongs at the top
+    /// of the recent trip's suggest list.
+    #[test]
+    fn suggest_ranks_by_date_distance() {
+        let scan = scan_of(
+            vec![
+                travel(
+                    "May",
+                    "AMS",
+                    "LIS",
+                    "2026-05-14T07:00:00Z",
+                    "2026-05-14T09:00:00Z",
+                ),
+                travel(
+                    "May-r",
+                    "LIS",
+                    "AMS",
+                    "2026-05-16T18:00:00Z",
+                    "2026-05-16T20:00:00Z",
+                ),
+                travel(
+                    "Oct",
+                    "AMS",
+                    "LIS",
+                    "2026-10-01T07:00:00Z",
+                    "2026-10-01T09:00:00Z",
+                ),
+                travel(
+                    "Oct-r",
+                    "LIS",
+                    "AMS",
+                    "2026-10-03T18:00:00Z",
+                    "2026-10-03T20:00:00Z",
+                ),
+            ],
+            Vec::new(),
+        );
+        let trips = group(&scan, &Grouper::default());
+        assert_eq!(trips.len(), 2);
+
+        let item = Unfiled {
+            source: "2026/hotel.json".to_string(),
+            // A stray hotel three days after the May trip ends.
+            segments: vec![stay(
+                "H",
+                "Hotel Solo",
+                "2026-05-19T15:00:00",
+                "2026-05-20T11:00:00",
+            )],
+        };
+        let ranked = suggest_trips_for(&item, &trips);
+        // May trip first (3 days away), October second (~4 months).
+        assert!(ranked[0].start_date() < NaiveDate::from_ymd_opt(2026, 6, 1).unwrap());
     }
 }
