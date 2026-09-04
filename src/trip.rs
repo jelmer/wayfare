@@ -1064,6 +1064,45 @@ pub fn unfiled(scan: &Scan, trips: &[Trip]) -> Vec<Unfiled> {
     out
 }
 
+/// The fields to prefill on a "start a new trip from this
+/// reservation" form. Derived the same way the grouper would name a
+/// trip built around these segments, so the suggestion matches what
+/// would happen if the user just attached the reservation and let
+/// automation take over.
+#[derive(Debug, Clone)]
+pub struct Suggested {
+    pub id: String,
+    pub title: Option<String>,
+    pub destinations: Vec<String>,
+}
+
+/// Suggested id/title/destinations for a new trip whose only
+/// reservation is `item`. Uses [`Trip::title`], [`Trip::destination`]
+/// and [`default_id`] against a stand-in trip, so the suggested
+/// values match what the grouper would produce on its own once the
+/// reservation joins a trip.
+pub fn suggested_for(item: &Unfiled, home: &Home, existing: &[Trip]) -> Suggested {
+    let stand_in = Trip {
+        id: String::new(),
+        segments: item.segments.clone(),
+        tickets: Vec::new(),
+        home: home.clone(),
+        stored: None,
+    };
+    let title = stand_in.destination().map(|d| format!("Trip to {d}"));
+    let destinations: Vec<String> = stand_in
+        .destination()
+        .map(|d| vec![d.to_string()])
+        .unwrap_or_default();
+    let segment_refs: Vec<&Segment> = item.segments.iter().collect();
+    let id = default_id(&stand_in, &segment_refs, existing);
+    Suggested {
+        id,
+        title,
+        destinations,
+    }
+}
+
 /// Trips ranked by how close in time they are to a reservation, so
 /// the attach UI can suggest the likely home for a stray booking
 /// first.

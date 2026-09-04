@@ -1613,11 +1613,12 @@ async fn creating_a_trip_from_an_unfiled_reservation_attaches_it() {
     );
 
     let app = session(tmp.path());
+    // No id in the form - the unfiled popover leaves that to the
+    // server, which derives the same shape the grouper would use.
     let (status, location) = post_on(
         &app,
         "/create",
-        "id=2027-03-berlin&start=2027-03-10&end=2027-03-14\
-         &reservation=2027/berlin-hotel.json",
+        "start=2027-03-10&end=2027-03-14&reservation=2027/berlin-hotel.json",
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -1634,6 +1635,38 @@ async fn creating_a_trip_from_an_unfiled_reservation_attaches_it() {
         !unfiled_body.contains("Berlin Retreat"),
         "reservation should no longer be unfiled: {unfiled_body}"
     );
+}
+
+/// The create-from popover on the unfiled page prefills the name
+/// and destinations from what the grouper would infer, and drops
+/// the id input entirely (the server derives one).
+#[tokio::test]
+async fn create_from_unfiled_prefills_name_and_destinations() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2027/berlin-hotel.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"B-99",
+            "checkinDate":"2027-03-10","checkoutDate":"2027-03-14",
+            "reservationFor":{"name":"Berlin Retreat",
+              "address":{"addressLocality":"Berlin"}}}"#,
+    );
+
+    let (_, body) = get_text(tmp.path(), "/unfiled").await;
+    // Name prefilled from the inferred title.
+    assert!(
+        body.contains("name=name value=\"Trip to Berlin\""),
+        "name field should be prefilled: {body}"
+    );
+    // Destinations prefilled from the inferred destination.
+    assert!(
+        body.contains("name=destinations value=\"Berlin\""),
+        "destinations field should be prefilled: {body}"
+    );
+    // No id input - the server derives one from the reservation.
+    let has_id_input = body.contains("name=id ");
+    assert!(!has_id_input, "id input should be removed: {body}");
 }
 
 /// The read-only search form on the index is exempt: a GET form
