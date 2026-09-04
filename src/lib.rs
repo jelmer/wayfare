@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod config;
+pub mod country;
 pub mod csrf;
 pub mod edit;
 pub mod flight_status;
