@@ -817,6 +817,16 @@ fn strays<'a>(
 }
 
 /// Infer trips from the reservations no stored trip has claimed.
+///
+/// Runs in two passes. The first ([`split_into_groups`]) walks
+/// segments in time order and splits on strong signals - a long
+/// quiet gap, a leg arriving home, a leg leaving home. The second
+/// ([`merge_over_split_groups`], soon to be added) stitches adjacent
+/// groups back together when there is evidence they belong to the
+/// same trip. Splitting-then-merging is more forgiving of archives
+/// with missing legs: a hotel with no flights around it, an
+/// unpaired Eurostar arrival, an outbound flight that lost its
+/// return.
 fn infer(
     scan: &Scan,
     ctx: &Grouper,
@@ -833,74 +843,188 @@ fn infer(
     // there rather than interleave arbitrarily.
     segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
 
-    let opts = ctx.grouping;
-    let home = &ctx.home;
-    let mut groups: Vec<Vec<Segment>> = Vec::new();
-    // End of the group being built, so a long stay keeps the trip open
-    // for its whole duration.
-    let mut open_until: Option<DateTime<Utc>> = None;
-    // Set once a segment has arrived home: the trip is over, and the
-    // next segment starts a new one however soon it follows.
-    let mut closed = false;
-
-    for segment in segments {
-        let start = segment.start.instant();
-        let segment_end = segment.end.unwrap_or(segment.start).instant().max(start);
-        let within_gap = open_until.is_some_and(|end| start - end <= opts.max_gap);
-
-        // A leg coming home belongs to the trip it ends: a fortnight
-        // abroad is one trip, not an outbound trip and a stray flight
-        // back. But this only applies while the trip's tail is still
-        // recent - a Eurostar today shouldn't merge with a group that
-        // ended a month ago in the home city (which would happen when
-        // the outbound leg is missing from the archive). Bound it at
-        // `HOME_ATTACH_WINDOW` past the group end. Departing home is
-        // the mirror image: it starts a new trip even if the last one
-        // only ended yesterday.
-        let returning = returns_home(&segment, home) && !leaves_home(&segment, home);
-        let within_home_window = open_until.is_some_and(|end| start - end <= HOME_ATTACH_WINDOW);
-        let continues = if closed {
-            false
-        } else if returning {
-            !groups.is_empty() && within_home_window
-        } else if leaves_home(&segment, home) {
-            false
-        } else {
-            within_gap
-        };
-
-        if !continues {
-            groups.push(Vec::new());
-        }
-        let group = groups.last_mut().expect("group exists");
-        closed = returns_home(&segment, home);
-        group.push(segment);
-        // Grouping "keep-open" is deliberately generous: it extends
-        // `max_gap` past a segment's end, so a hotel that ends on Jul
-        // 7 still bridges to a train on Jul 11 (4 days). Without this,
-        // a trip whose middle is quiet - hotel then a rest day then
-        // the return leg - splits on the last day of the stay.
-        let effective_end = segment_end + opts.max_gap;
-        open_until = Some(match (continues, open_until) {
-            (true, Some(end)) => end.max(effective_end),
-            _ => effective_end,
-        });
-    }
+    let groups = split_into_groups(segments, &ctx.grouping, &ctx.home);
 
     groups
         .into_iter()
-        .filter(|g| opts.include_stationary || g.iter().any(|s| s.kind.is_travel()))
+        .filter(|g| ctx.grouping.include_stationary || g.iter().any(|s| s.kind.is_travel()))
         .map(|segments| {
             let trip_tickets = collect_tickets(&segments, tickets);
             Trip {
                 id: String::new(),
                 segments,
                 tickets: trip_tickets,
-                home: home.clone(),
+                home: ctx.home.clone(),
                 stored: None,
             }
         })
         .collect()
+}
+
+/// First pass: walk `segments` in time order and split them into
+/// candidate groups whenever there's a strong reason to. Delegates
+/// each per-segment decision to [`decide_split`] so the reasons are
+/// named and testable in isolation.
+///
+/// `segments` must already be sorted by start (then by end); [`infer`]
+/// is the only caller and enforces that.
+fn split_into_groups(segments: Vec<Segment>, opts: &Grouping, home: &Home) -> Vec<Vec<Segment>> {
+    let mut groups: Vec<Vec<Segment>> = Vec::new();
+    let mut running: Option<Running> = None;
+
+    for segment in segments {
+        let decision = decide_split(&segment, running.as_ref(), opts, home);
+        if decision.starts_new_group {
+            groups.push(Vec::new());
+            running = Some(Running::default());
+        }
+        let group = groups.last_mut().expect("first segment starts a group");
+        let state = running.as_mut().expect("state initialised alongside group");
+        state.observe(&segment, opts, home);
+        group.push(segment);
+    }
+
+    groups
+}
+
+/// The state the split loop carries from segment to segment. Kept
+/// explicit so [`decide_split`] can be a pure function of
+/// `(segment, running, opts, home)` and unit-tested without side
+/// effects.
+#[derive(Debug, Default, Clone, Copy)]
+struct Running {
+    /// Latest instant the current group is still considered "open"
+    /// for a following segment to attach without a split. A long
+    /// stay keeps this well past the stay's end so a quiet middle
+    /// day doesn't split the trip.
+    open_until: Option<DateTime<Utc>>,
+    /// Set once the current group has definitively ended - a leg
+    /// arriving home. The next segment starts a new group however
+    /// soon it follows.
+    closed: bool,
+}
+
+impl Running {
+    /// Extend the running state to reflect `segment` having been
+    /// added to the current group.
+    fn observe(&mut self, segment: &Segment, opts: &Grouping, home: &Home) {
+        let segment_end = segment
+            .end
+            .unwrap_or(segment.start)
+            .instant()
+            .max(segment.start.instant());
+        // Grouping "keep-open" is deliberately generous: it extends
+        // `max_gap` past a segment's end, so a hotel that ends on
+        // Jul 7 still bridges to a train on Jul 11 (4 days).
+        // Without this, a trip whose middle is quiet - hotel then a
+        // rest day then the return leg - splits on the last day of
+        // the stay.
+        let effective_end = segment_end + opts.max_gap;
+        self.open_until = Some(match self.open_until {
+            Some(end) => end.max(effective_end),
+            None => effective_end,
+        });
+        // Home closes the group; anything that reaches this point has
+        // been decided in `decide_split` already, but observing it
+        // here keeps the state authoritative in one place.
+        self.closed = self.closed || returns_home(segment, home);
+    }
+}
+
+/// One per-segment decision from [`split_into_groups`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitDecision {
+    starts_new_group: bool,
+    #[allow(dead_code)] // read by tests and by future merge-pass logging
+    reason: SplitReason,
+}
+
+/// Why the split pass decided (or didn't decide) to break a group
+/// before this segment. Named so the merge pass and tests can talk
+/// about the same rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitReason {
+    /// The current segment continues the running group.
+    Continue,
+    /// First segment overall, or the running group has been closed
+    /// by a home arrival.
+    NoRunningGroup,
+    /// The running group has already ended - a leg brought us home.
+    PreviousClosed,
+    /// A leg leaving home starts a new trip, even if the last one
+    /// only ended yesterday.
+    LeavesHome,
+    /// The gap between the running group's end and this segment
+    /// exceeds [`Grouping::max_gap`].
+    GapTooLong,
+    /// A leg arriving home would normally attach to the running
+    /// group, but the group's tail is too stale (see
+    /// [`HOME_ATTACH_WINDOW`]) - probably the outbound leg is
+    /// missing from the archive.
+    StaleHomeArrival,
+}
+
+/// The pure per-segment split decision.
+///
+/// Split if any of the rules fires; otherwise continue the running
+/// group. Order matters when several fire at once - the most
+/// specific reason wins so it reads correctly in traces.
+fn decide_split(
+    segment: &Segment,
+    running: Option<&Running>,
+    opts: &Grouping,
+    home: &Home,
+) -> SplitDecision {
+    let Some(state) = running else {
+        return SplitDecision {
+            starts_new_group: true,
+            reason: SplitReason::NoRunningGroup,
+        };
+    };
+    if state.closed {
+        return SplitDecision {
+            starts_new_group: true,
+            reason: SplitReason::PreviousClosed,
+        };
+    }
+    let returning = returns_home(segment, home) && !leaves_home(segment, home);
+    if returning {
+        // Arriving home extends the current group only while its
+        // tail is recent. Departing home falls through to the
+        // `leaves_home` rule below because it's a stronger signal.
+        let within_home_window = state
+            .open_until
+            .is_some_and(|end| segment.start.instant() - end <= HOME_ATTACH_WINDOW);
+        return match within_home_window {
+            true => SplitDecision {
+                starts_new_group: false,
+                reason: SplitReason::Continue,
+            },
+            false => SplitDecision {
+                starts_new_group: true,
+                reason: SplitReason::StaleHomeArrival,
+            },
+        };
+    }
+    if leaves_home(segment, home) {
+        return SplitDecision {
+            starts_new_group: true,
+            reason: SplitReason::LeavesHome,
+        };
+    }
+    let within_gap = state
+        .open_until
+        .is_some_and(|end| segment.start.instant() - end <= opts.max_gap);
+    match within_gap {
+        true => SplitDecision {
+            starts_new_group: false,
+            reason: SplitReason::Continue,
+        },
+        false => SplitDecision {
+            starts_new_group: true,
+            reason: SplitReason::GapTooLong,
+        },
+    }
 }
 
 /// Whether this segment ends the trip by bringing you home.
@@ -3113,5 +3237,158 @@ mod tests {
         let ranked = suggest_trips_for(&item, &trips);
         // May trip first (3 days away), October second (~4 months).
         assert!(ranked[0].start_date() < NaiveDate::from_ymd_opt(2026, 6, 1).unwrap());
+    }
+
+    /// The first segment ever seen has nothing to attach to.
+    #[test]
+    fn decide_split_starts_the_first_group() {
+        let seg = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let out = decide_split(&seg, None, &Grouping::default(), &Home::default());
+        assert_eq!(out.reason, SplitReason::NoRunningGroup);
+        assert!(out.starts_new_group);
+    }
+
+    /// Once a leg has arrived home, the running state is closed and
+    /// the next segment always starts a new group.
+    #[test]
+    fn decide_split_closed_previous_always_splits() {
+        let seg = travel(
+            "A",
+            "AMS",
+            "BER",
+            "2026-05-15T08:00:00Z",
+            "2026-05-15T10:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::hours(1)),
+            closed: true,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &home_of(&["AMS"], &[]).home,
+        );
+        assert_eq!(out.reason, SplitReason::PreviousClosed);
+        assert!(out.starts_new_group);
+    }
+
+    /// Departing home starts a new trip even when the last one only
+    /// just ended.
+    #[test]
+    fn decide_split_leaving_home_starts_a_new_trip() {
+        let seg = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-15T08:00:00Z",
+            "2026-05-15T10:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::hours(1)),
+            closed: false,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &home_of(&["AMS"], &[]).home,
+        );
+        assert_eq!(out.reason, SplitReason::LeavesHome);
+        assert!(out.starts_new_group);
+    }
+
+    /// A short quiet stretch (under max_gap) between two away
+    /// segments doesn't split.
+    #[test]
+    fn decide_split_within_the_gap_continues() {
+        let seg = travel(
+            "A",
+            "LIS",
+            "OPO",
+            "2026-05-16T09:00:00Z",
+            "2026-05-16T10:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::hours(4)),
+            closed: false,
+        };
+        let out = decide_split(&seg, Some(&state), &Grouping::default(), &Home::default());
+        assert_eq!(out.reason, SplitReason::Continue);
+        assert!(!out.starts_new_group);
+    }
+
+    /// Beyond max_gap the split is triggered by the quiet stretch.
+    #[test]
+    fn decide_split_beyond_the_gap_splits() {
+        let seg = travel(
+            "A",
+            "LIS",
+            "OPO",
+            "2026-06-16T09:00:00Z",
+            "2026-06-16T10:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::days(30)),
+            closed: false,
+        };
+        let out = decide_split(&seg, Some(&state), &Grouping::default(), &Home::default());
+        assert_eq!(out.reason, SplitReason::GapTooLong);
+        assert!(out.starts_new_group);
+    }
+
+    /// A returning-home leg extends a still-warm group.
+    #[test]
+    fn decide_split_returning_home_continues_a_warm_group() {
+        let seg = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-05-17T18:00:00Z",
+            "2026-05-17T20:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::hours(6)),
+            closed: false,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &home_of(&["AMS"], &[]).home,
+        );
+        assert_eq!(out.reason, SplitReason::Continue);
+        assert!(!out.starts_new_group);
+    }
+
+    /// A returning-home leg attached to a group whose tail is too
+    /// stale (a month+) means the outbound is missing; split.
+    #[test]
+    fn decide_split_stale_home_arrival_splits() {
+        let seg = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-06-17T18:00:00Z",
+            "2026-06-17T20:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::days(45)),
+            closed: false,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &home_of(&["AMS"], &[]).home,
+        );
+        assert_eq!(out.reason, SplitReason::StaleHomeArrival);
+        assert!(out.starts_new_group);
     }
 }
