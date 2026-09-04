@@ -10,6 +10,10 @@ anyhow = "1"
 # IATA airport coordinates and country codes, for the mileage and
 # countries stats. CC-BY-4.0.
 airport-data = "1"
+# ISO 3166-1 country names, keyed by the two-letter code airport-data
+# returns. Used to name trips whose destinations share a country
+# ("Trip to the US") rather than list every city individually.
+isocountry = "0.3"
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query", "form", "json"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "http1", "tokio"] }

@@ -38,6 +38,7 @@ use tracing::warn;
 
 use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
+use crate::map::{self, Stop};
 use crate::model::{Money, Seat, Segment, SegmentKind};
 use crate::stats::Totals;
 use crate::store::{self, Reservations, Ticket};
@@ -138,6 +139,14 @@ impl AppState {
     /// request: mailsift writes continuously and an edit made in
     /// another window shouldn't leave this one stale.
     pub(crate) fn view(&self) -> Result<(Store, Vec<Trip>)> {
+        let (store, _scan, trips) = self.view_full()?;
+        Ok((store, trips))
+    }
+
+    /// Like [`view`], but also returns the raw scan. The unfiled page
+    /// needs it to answer "what did mailsift file that isn't on any
+    /// trip"; every other caller only wants the trips.
+    pub(crate) fn view_full(&self) -> Result<(Store, store::Scan, Vec<Trip>)> {
         let scan = store::scan(
             self.reservations_dir.as_deref(),
             self.tickets_dir.as_deref(),
@@ -154,7 +163,7 @@ impl AppState {
             true => trip::persist(&scan, &self.grouping, &mut store)?,
             false => trip::group_with(&scan, &self.grouping, &store),
         };
-        Ok((store, trips))
+        Ok((store, scan, trips))
     }
 
     pub(crate) fn store(&self) -> Result<Store> {
@@ -197,14 +206,46 @@ pub fn router(state: AppState) -> Router {
         .route("/trip/:id", get(show_trip))
         .route("/trip/:id/ical", get(trip_ical))
         .route("/ticket/:slug", get(ticket))
+        .route("/unfiled", get(unfiled_page))
+        .route("/assets/leaflet.js", get(leaflet_js))
+        .route("/assets/leaflet.css", get(leaflet_css))
         .route("/trip/:id/update", post(update_trip))
         .route("/trip/:id/delete", post(delete_trip))
         .route("/trip/:id/remove", post(remove_reservation))
         .route("/move", post(move_reservation))
         .route("/merge", post(merge_trips))
         .route("/create", post(create_trip))
+        .route("/unfiled/attach", post(attach_unfiled))
         .merge(crate::api::routes())
         .with_state(Arc::new(state))
+}
+
+/// Serve the bundled Leaflet JavaScript. Compiled into the binary
+/// (`include_str!`) so the map works without a network connection to
+/// a CDN.
+async fn leaflet_js() -> Response {
+    static JS: &str = include_str!("../assets/leaflet.js");
+    asset(JS, "application/javascript; charset=utf-8")
+}
+
+/// Serve the bundled Leaflet stylesheet.
+async fn leaflet_css() -> Response {
+    static CSS: &str = include_str!("../assets/leaflet.css");
+    asset(CSS, "text/css; charset=utf-8")
+}
+
+/// Common response shape for the bundled assets: fixed content-type
+/// and a long cache header, since the bytes only change on a tripmate
+/// upgrade.
+fn asset(body: &'static str, content_type: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 pub async fn serve(state: AppState, listen: Listen, socket_mode: Option<u32>) -> Result<()> {
@@ -359,8 +400,9 @@ async fn index(
 ) -> Result<Html<String>, Error> {
     let query = params.q.unwrap_or_default();
     let trimmed = query.trim();
-    let trips: Vec<Trip> = state
-        .trips()?
+    let (_, scan, all_trips) = state.view_full()?;
+    let unfiled_count = trip::unfiled(&scan, &all_trips).len();
+    let trips: Vec<Trip> = all_trips
         .into_iter()
         .filter(|t| t.matches(trimmed))
         .collect();
@@ -376,6 +418,15 @@ async fn index(
     };
     let _ = write!(body, "<h1>Trips{heading_actions}</h1>");
     body.push_str(&search_form(&query, &state));
+    if unfiled_count > 0 {
+        let _ = write!(
+            body,
+            "<p class=unfiled-note><a href=\"{href}\">{unfiled_count} reservation{s} \
+             not on any trip</a></p>",
+            href = esc(&state.url("/unfiled")),
+            s = if unfiled_count == 1 { "" } else { "s" },
+        );
+    }
 
     if upcoming.is_empty() && past.is_empty() {
         if trimmed.is_empty() {
@@ -655,6 +706,11 @@ async fn show_trip(
         ical = esc(&state.url(&format!("/trip/{}/ical", trip.id))),
     );
 
+    let stops = map::stops(trip, &state.grouping.home, &state.geocode).await;
+    if !stops.is_empty() {
+        body.push_str(&map_panel(&stops, &state));
+    }
+
     body.push_str("<ol class=timeline>");
     for (date, segments) in by_day(&visible) {
         let _ = write!(
@@ -834,6 +890,36 @@ fn trip_options(trips: &[&Trip]) -> String {
         );
     }
     out
+}
+
+/// The map panel: an OpenStreetMap tile container plus the trip's
+/// stops encoded as JSON for the Leaflet init script to plot. Leaflet's
+/// CSS and JS are bundled in the binary and only referenced on pages
+/// that actually draw a map, so the index and map-less trips don't
+/// pay for them.
+///
+/// Tiles come from OpenStreetMap's public tile server at page-view
+/// time, which is what the OSM attribution requires acknowledging.
+fn map_panel(stops: &[Stop], state: &AppState) -> String {
+    let points: Vec<serde_json::Value> = stops
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "lat": s.coord.lat,
+                "lon": s.coord.lon,
+                "label": s.label,
+            })
+        })
+        .collect();
+    let payload = serde_json::to_string(&points).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "<link rel=stylesheet href=\"{css}\">\
+         <div class=trip-map id=trip-map data-stops='{payload}'></div>\
+         <script src=\"{js}\" defer></script>",
+        css = esc(&state.url("/assets/leaflet.css")),
+        js = esc(&state.url("/assets/leaflet.js")),
+        payload = esc(&payload),
+    )
 }
 
 /// The "3h 15m in AMS" row shown between two connecting travel legs.
@@ -1181,6 +1267,133 @@ fn ticket_link(ticket: &Ticket, state: &AppState) -> String {
     )
 }
 
+/// Reservations that never landed on a trip page. Rendered so you
+/// can attach them to an existing trip or start a new one from them,
+/// with nearby-in-date trips suggested first.
+///
+/// Read-only, so no CSRF. The forms it renders POST to
+/// `/unfiled/attach` and `/create`, which are token-checked.
+async fn unfiled_page(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error> {
+    let (_, scan, trips) = state.view_full()?;
+    let items = trip::unfiled(&scan, &trips);
+
+    let mut body = String::new();
+    let _ = write!(
+        body,
+        "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
+         <h1>Unfiled</h1>\
+         <p class=subtitle>Reservations mailsift filed but no trip has claimed. \
+         Attach one to a trip, or turn it into a new trip.</p>",
+        home = esc(&state.url("/")),
+    );
+
+    if items.is_empty() {
+        body.push_str("<p class=empty>Nothing unfiled - every reservation is on a trip.</p>");
+        return Ok(Html(page("Unfiled", &body)));
+    }
+
+    body.push_str("<ul class=unfiled>");
+    for item in &items {
+        body.push_str(&unfiled_entry(item, &trips, &state));
+    }
+    body.push_str("</ul>");
+    Ok(Html(page("Unfiled", &body)))
+}
+
+/// One row on the unfiled page: the date and summary of each segment
+/// the reservation carries, plus (if editing is enabled) the forms to
+/// attach or split it off into a new trip.
+fn unfiled_entry(item: &trip::Unfiled, trips: &[Trip], state: &AppState) -> String {
+    let dates = span_label(item);
+    let mut out = format!(
+        "<li class=unfiled-item><div class=meta>\
+         <span class=when>{dates}</span> \
+         <span class=source>{source}</span></div>\
+         <ul class=segments-plain>",
+        dates = esc(&dates),
+        source = esc(&item.source),
+    );
+    for segment in &item.segments {
+        let _ = write!(
+            out,
+            "<li><span class=summary>{}</span></li>",
+            esc(&segment.summary())
+        );
+    }
+    out.push_str("</ul>");
+    if state.editable() {
+        out.push_str(&unfiled_actions(item, trips, state));
+    }
+    out.push_str("</li>");
+    out
+}
+
+/// The `<time>` label for an unfiled item: one date if it starts and
+/// ends the same day, else a range.
+fn span_label(item: &trip::Unfiled) -> String {
+    let start = item.start().date_naive();
+    let end = item.end().date_naive();
+    date_range(start, end)
+}
+
+/// Attach and split-off forms for one unfiled item, laid out the same
+/// way the per-segment actions on a trip are: two `<details>` popovers
+/// that promote to floating popups when JS is on.
+fn unfiled_actions(item: &trip::Unfiled, trips: &[Trip], state: &AppState) -> String {
+    let suggested = trip::suggest_trips_for(item, trips);
+    let has_trips = !suggested.is_empty();
+    let mut out = String::from("<div class=actions>");
+
+    if has_trips {
+        let options = trip_options(&suggested.iter().take(25).copied().collect::<Vec<_>>());
+        let _ = write!(
+            out,
+            "<details class=popover><summary class=iconbtn title=\"Attach to a trip\" \
+             aria-label=\"Attach\">&#x279C;</summary><div class=popup>\
+             <form method=post action=\"{action}\" class=fields>{csrf}\
+             <input type=hidden name=reservation value=\"{reservation}\">\
+             <label>Attach to<select name=to required>\
+             <option value=\"\">Pick a trip</option>{options}</select></label>\
+             <button type=submit>Attach</button></form></div></details>",
+            action = esc(&state.url("/unfiled/attach")),
+            csrf = state.csrf_field(),
+            reservation = esc(&item.source),
+        );
+    }
+
+    // Start a new trip from this reservation. Same shape as the "New
+    // trip" popover on the index, but the id is generated by the
+    // server - the user just tweaks name / destinations if they want.
+    let start = item.start().date_naive();
+    let end = item.end().date_naive();
+    let suggested = trip::suggested_for(item, &state.grouping.home, trips);
+    let _ = write!(
+        out,
+        "<details class=popover><summary class=iconbtn title=\"Start a new trip from this\" \
+         aria-label=\"New trip\">&#x2B;</summary><div class=popup>\
+         <form method=post action=\"{action}\" class=fields>{csrf}\
+         <input type=hidden name=reservation value=\"{reservation}\">\
+         <p class=note>A new trip built around this reservation. You can add more later.</p>\
+         <label>Name<input name=name value=\"{name}\" placeholder=\"{name_hint}\"></label>\
+         <label>Destinations<input name=destinations value=\"{destinations}\" \
+         placeholder=\"comma separated\"></label>\
+         <label>Start<input name=start type=date value=\"{start}\" required></label>\
+         <label>End<input name=end type=date value=\"{end}\" required></label>\
+         <button type=submit>Create</button></form></div></details>",
+        action = esc(&state.url("/create")),
+        csrf = state.csrf_field(),
+        reservation = esc(&item.source),
+        name = esc(suggested.title.as_deref().unwrap_or("")),
+        name_hint = esc(suggested.title.as_deref().unwrap_or("Trip name")),
+        destinations = esc(&suggested.destinations.join(", ")),
+        start = esc(&start.to_string()),
+        end = esc(&end.to_string()),
+    );
+
+    out.push_str("</div>");
+    out
+}
+
 /// Serve a trip's timeline as an iCalendar feed.
 ///
 /// The URL is stable across scans, so a calendar client can
@@ -1440,6 +1653,18 @@ button:hover{border-color:var(--accent)}\
 .search label{flex:1;display:flex}\
 .search input{flex:1;width:100%;padding:.4rem .6rem}\
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}\
+.trip-map{height:20rem;margin:0 0 1.25rem;border:1px solid var(--line);border-radius:8px;background:var(--card);overflow:hidden}\
+.trip-map .leaflet-container{background:var(--card);height:100%;width:100%;font:inherit}\
+.trip-map .trip-map-dot{width:.7rem;height:.7rem;background:var(--accent);border:2px solid var(--card);border-radius:99px;box-shadow:0 0 0 1px var(--accent)}\
+.trip-map .trip-map-label{font:600 .75rem/1.1 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--fg);padding:.15rem .4rem;background:var(--card);border:1px solid var(--line);border-radius:4px;white-space:nowrap}\
+.unfiled-note{margin:0 0 1rem;font-size:.9rem;color:var(--dim)}\
+.unfiled{display:flex;flex-direction:column;gap:.6rem}\
+.unfiled-item{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.7rem 1rem}\
+.unfiled-item .meta{display:flex;justify-content:space-between;gap:1rem;font-size:.85rem;color:var(--dim);margin-bottom:.35rem}\
+.unfiled-item .source{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\
+.segments-plain{font-size:.9rem}\
+.segments-plain li{padding:.05rem 0}\
+.segments-plain .summary{font-weight:600}\
 ";
 
 /// Turns the per-segment `<details>` popovers into floating popups:
@@ -1460,6 +1685,24 @@ if(p!==e.target)p.open=false;\
 document.addEventListener('keydown',e=>{\
 if(e.key!=='Escape')return;\
 for(let p of document.querySelectorAll('details.popover[open]'))p.open=false;\
+});\
+window.addEventListener('load',()=>{\
+let el=document.getElementById('trip-map');\
+if(!el||typeof L==='undefined')return;\
+let stops;try{stops=JSON.parse(el.dataset.stops||'[]')}catch(e){return}\
+if(stops.length<2)return;\
+let map=L.map(el,{scrollWheelZoom:false,attributionControl:true});\
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',\
+{maxZoom:19,attribution:'&copy; <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a>'}).addTo(map);\
+let latlngs=stops.map(s=>[s.lat,s.lon]);\
+L.polyline(latlngs,{color:'#3d7ebd',weight:3,opacity:.8}).addTo(map);\
+for(let s of stops){\
+let icon=L.divIcon({className:'',iconSize:null,\
+html:'<div class=trip-map-dot></div><div class=trip-map-label>'+\
+s.label.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))+'</div>'});\
+L.marker([s.lat,s.lon],{icon}).addTo(map);\
+}\
+map.fitBounds(L.latLngBounds(latlngs),{padding:[24,24]});\
 });\
 ";
 
@@ -1770,13 +2013,22 @@ async fn merge_trips(
 struct CreateForm {
     #[serde(flatten)]
     csrf: Csrf,
-    id: String,
+    /// Optional. Required for the empty-trip form on the index; the
+    /// unfiled create-from-reservation form leaves it blank and lets
+    /// the server derive an id from the reservation's segments.
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     destinations: Option<String>,
     start: String,
     end: String,
+    /// Optional: an unfiled reservation to move into the new trip in
+    /// the same step. Comes from the "Start a new trip from this"
+    /// popover on the unfiled page.
+    #[serde(default)]
+    reservation: Option<String>,
 }
 
 async fn create_trip(
@@ -1785,16 +2037,48 @@ async fn create_trip(
     Form(form): Form<CreateForm>,
 ) -> Result<Response, Error> {
     check_csrf(&state, &headers, &form.csrf.csrf)?;
-    let id = form.id.trim().to_string();
-    if id.is_empty() {
-        return Err(Error(
-            StatusCode::BAD_REQUEST,
-            "a trip needs an id".to_string(),
-        ));
-    }
     let destinations = destinations_of(form.destinations.as_deref());
     let start = date_of(Some(&form.start))?;
     let end = date_of(Some(&form.end))?;
+    let reservation = form
+        .reservation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let explicit_id = form
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Derive an id from the seeding reservation when none was given.
+    // Only the unfiled "Start a new trip from this" form takes that
+    // path; the empty-trip form on the index still requires an id.
+    let id = match (explicit_id, reservation.as_deref()) {
+        (Some(id), _) => id,
+        (None, Some(source)) => {
+            let (_, scan, trips) = state.view_full()?;
+            let item = trip::unfiled(&scan, &trips)
+                .into_iter()
+                .find(|u| u.source == source)
+                .ok_or_else(|| {
+                    Error(
+                        StatusCode::BAD_REQUEST,
+                        format!("no unfiled reservation {source}"),
+                    )
+                })?;
+            trip::suggested_for(&item, &state.grouping.home, &trips).id
+        }
+        (None, None) => {
+            return Err(Error(
+                StatusCode::BAD_REQUEST,
+                "a trip needs an id".to_string(),
+            ));
+        }
+    };
+
     with_store(&state, |store, trips| {
         edit::create(
             store,
@@ -1807,8 +2091,65 @@ async fn create_trip(
                 start,
                 end,
             },
-        )
-        .map(|_| ())
+        )?;
+        // Attach the seeding reservation after the trip exists so the
+        // grouper has somewhere to move it to. `move_reservations`
+        // needs the up-to-date view, so rebuild before calling it.
+        if let Some(reservation) = reservation.as_deref() {
+            let refreshed = crate::trip::group_with(
+                &crate::store::scan(
+                    state.reservations_dir.as_deref(),
+                    state.tickets_dir.as_deref(),
+                )?,
+                &state.grouping,
+                store,
+            );
+            edit::move_reservations(
+                store,
+                &refreshed,
+                std::slice::from_ref(&reservation.to_string()),
+                &id,
+            )?;
+        }
+        Ok(())
     })?;
     Ok(redirect(&state, &format!("/trip/{id}")))
+}
+
+#[derive(Deserialize)]
+struct AttachForm {
+    #[serde(flatten)]
+    csrf: Csrf,
+    reservation: String,
+    to: String,
+}
+
+/// Move an unfiled reservation onto an existing trip.
+///
+/// Thin wrapper over [`edit::move_reservations`]: the source trip is
+/// worked out by the store itself, which knows whether the
+/// reservation is currently orphaned or on another (inferred) trip.
+async fn attach_unfiled(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<AttachForm>,
+) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
+    let to = form.to.trim();
+    if to.is_empty() {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "pick a trip to attach the booking to".to_string(),
+        ));
+    }
+    let to_owned = to.to_string();
+    with_store(&state, |store, trips| {
+        edit::move_reservations(
+            store,
+            trips,
+            std::slice::from_ref(&form.reservation),
+            &to_owned,
+        )
+    })?;
+    Ok(redirect(&state, &format!("/trip/{to}")))
 }

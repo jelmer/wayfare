@@ -1413,6 +1413,262 @@ async fn distant_flights_get_no_pill() {
     );
 }
 
+/// The trip page renders an embedded map with the stops encoded as
+/// JSON, and pulls in Leaflet from the tripmate binary rather than a
+/// third-party CDN.
+#[tokio::test]
+async fn the_trip_page_shows_a_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(body.contains("id=trip-map"), "no map container: {body}");
+    // AMS and LIS both resolve through the IATA lookup, and both are
+    // in the embedded stops payload.
+    assert!(body.contains("&quot;AMS&quot;"), "no AMS in stops: {body}");
+    assert!(body.contains("&quot;LIS&quot;"), "no LIS in stops: {body}");
+    // Leaflet is served from the app itself.
+    assert!(
+        body.contains("/assets/leaflet.js"),
+        "no local leaflet: {body}"
+    );
+    assert!(
+        body.contains("/assets/leaflet.css"),
+        "no local leaflet css: {body}"
+    );
+}
+
+/// With home configured, the home endpoints drop from the map so the
+/// destination isn't lost in the wider view. For the Lisbon trip with
+/// AMS as home, that means the AMS legs vanish from the stops payload
+/// and only LIS is left.
+#[tokio::test]
+async fn home_endpoints_drop_from_the_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // A third stop, so dropping home doesn't collapse to a single
+    // point and suppress the map entirely.
+    write(
+        tmp.path(),
+        "reservations/2026/klm-xk9p2r-porto.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"XK9P2R",
+            "reservationFor":{"flightNumber":"1500",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"LIS"},
+              "arrivalAirport":{"iataCode":"OPO"},
+              "departureTime":"2026-05-15T09:00:00+01:00",
+              "arrivalTime":"2026-05-15T10:00:00+01:00"}}"#,
+    );
+
+    let make_app = || {
+        router(AppState {
+            trips_dir: Some(tmp.path().join("trips")),
+            reservations_dir: Some(tmp.path().join("reservations")),
+            tickets_dir: Some(tmp.path().join("tickets")),
+            grouping: Grouper {
+                grouping: Default::default(),
+                home: tripmate::config::Home {
+                    locations: vec![],
+                    codes: vec!["AMS".to_string()],
+                },
+            },
+            user: Default::default(),
+            base_path: String::new(),
+            csrf: Default::default(),
+            flight_status: None,
+            geocode: Default::default(),
+        })
+    };
+
+    // Find the trip: the id depends on the destination, which the
+    // grouper picks with home in mind, so hard-coding it would drift
+    // with the naming logic.
+    let (_, index) = get_text_with(make_app(), "/").await;
+    let trip_url = index
+        .split("href=\"")
+        .find_map(|s| {
+            s.strip_prefix("/trip/")
+                .map(|s| s.split('"').next().unwrap())
+        })
+        .expect("index should link to at least one trip");
+
+    let (_, body) = get_text_with(make_app(), &format!("/trip/{trip_url}")).await;
+    assert!(body.contains("id=trip-map"), "map missing: {body}");
+    assert!(body.contains("&quot;LIS&quot;"), "no LIS: {body}");
+    assert!(body.contains("&quot;OPO&quot;"), "no OPO: {body}");
+    assert!(
+        !body.contains("&quot;AMS&quot;"),
+        "AMS still on map: {body}"
+    );
+}
+
+/// The bundled Leaflet assets are served with a stable content-type
+/// and a long cache header, from the tripmate process itself.
+#[tokio::test]
+async fn the_bundled_leaflet_assets_are_served() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body, ct) = get(tmp.path(), "/assets/leaflet.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ct.as_deref(), Some("application/javascript; charset=utf-8"));
+    assert!(
+        String::from_utf8_lossy(&body).contains("Leaflet 1.9.4"),
+        "leaflet header missing"
+    );
+
+    let (status, _, ct) = get(tmp.path(), "/assets/leaflet.css").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ct.as_deref(), Some("text/css; charset=utf-8"));
+}
+
+/// The unfiled page lists reservations that no trip has claimed. A
+/// stray hotel booking with no travel around it is the classic case
+/// - the grouper drops it from the trip list, but it's still on disk.
+#[tokio::test]
+async fn the_unfiled_page_lists_stationary_reservations() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // A hotel months away from any trip in the fixture - no travel
+    // pulls it into a group, so it stays unfiled.
+    write(
+        tmp.path(),
+        "reservations/2026/hotel-solo-h-42.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"H-42",
+            "checkinDate":"2026-11-14","checkoutDate":"2026-11-16",
+            "reservationFor":{"name":"Hotel Solo",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/unfiled").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Hotel Solo"), "hotel not listed: {body}");
+    assert!(
+        body.contains("2026/hotel-solo-h-42.json"),
+        "source path missing: {body}"
+    );
+
+    // The index carries a link to the unfiled page when there's
+    // something to see there.
+    let (_, index) = get_text(tmp.path(), "/").await;
+    assert!(
+        index.contains("/unfiled"),
+        "index should link to unfiled: {index}"
+    );
+    assert!(
+        index.contains("not on any trip"),
+        "index should mention the count: {index}"
+    );
+}
+
+/// Attaching an unfiled reservation to an existing trip moves it in
+/// and redirects to the trip page. The reservation appears on the
+/// trip afterwards.
+#[tokio::test]
+async fn attaching_an_unfiled_reservation_moves_it_onto_the_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // Same solitary hotel, three days after the Lisbon trip ends -
+    // still stationary, so unfiled by default.
+    write(
+        tmp.path(),
+        "reservations/2026/late-hotel.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"L-1",
+            "checkinDate":"2026-05-20","checkoutDate":"2026-05-21",
+            "reservationFor":{"name":"Late Checkout Hotel",
+              "address":{"addressLocality":"Lisbon"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    let (status, location) = post_on(
+        &app,
+        "/unfiled/attach",
+        "reservation=2026/late-hotel.json&to=2026-05-lisbon",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/trip/2026-05-lisbon"));
+
+    let (_, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
+    assert!(
+        body.contains("Late Checkout Hotel"),
+        "hotel didn't appear on the trip: {body}"
+    );
+}
+
+/// The unfiled page lets you start a new trip from a reservation,
+/// prefilled with its dates. Submitting the create form moves the
+/// reservation into the new trip in one step.
+#[tokio::test]
+async fn creating_a_trip_from_an_unfiled_reservation_attaches_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2027/berlin-hotel.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"B-99",
+            "checkinDate":"2027-03-10","checkoutDate":"2027-03-14",
+            "reservationFor":{"name":"Berlin Retreat",
+              "address":{"addressLocality":"Berlin"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    // No id in the form - the unfiled popover leaves that to the
+    // server, which derives the same shape the grouper would use.
+    let (status, location) = post_on(
+        &app,
+        "/create",
+        "start=2027-03-10&end=2027-03-14&reservation=2027/berlin-hotel.json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/trip/2027-03-berlin"));
+
+    let (_, body) = get_text_with(app, "/trip/2027-03-berlin").await;
+    assert!(
+        body.contains("Berlin Retreat"),
+        "the reservation should be on the new trip: {body}"
+    );
+    // And it's off the unfiled list.
+    let (_, unfiled_body) = get_text(tmp.path(), "/unfiled").await;
+    assert!(
+        !unfiled_body.contains("Berlin Retreat"),
+        "reservation should no longer be unfiled: {unfiled_body}"
+    );
+}
+
+/// The create-from popover on the unfiled page prefills the name
+/// and destinations from what the grouper would infer, and drops
+/// the id input entirely (the server derives one).
+#[tokio::test]
+async fn create_from_unfiled_prefills_name_and_destinations() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2027/berlin-hotel.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"B-99",
+            "checkinDate":"2027-03-10","checkoutDate":"2027-03-14",
+            "reservationFor":{"name":"Berlin Retreat",
+              "address":{"addressLocality":"Berlin"}}}"#,
+    );
+
+    let (_, body) = get_text(tmp.path(), "/unfiled").await;
+    // Name prefilled from the inferred title.
+    assert!(
+        body.contains("name=name value=\"Trip to Berlin\""),
+        "name field should be prefilled: {body}"
+    );
+    // Destinations prefilled from the inferred destination.
+    assert!(
+        body.contains("name=destinations value=\"Berlin\""),
+        "destinations field should be prefilled: {body}"
+    );
+    // No id input - the server derives one from the reservation.
+    let has_id_input = body.contains("name=id ");
+    assert!(!has_id_input, "id input should be removed: {body}");
+}
+
 /// The read-only search form on the index is exempt: a GET form
 /// doesn't change state, so cross-site posts don't apply.
 #[tokio::test]

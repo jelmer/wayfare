@@ -29,7 +29,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::Geocode;
 use crate::model::{Coord, Place};
@@ -318,24 +318,55 @@ impl NominatimHit {
 /// limit means there is no throughput to gain from parallelism. Errors
 /// on a single lookup are logged and skipped so one bad address does
 /// not stop the walk.
+///
+/// The cache is flushed every [`FLUSH_EVERY`] lookups so a restart
+/// mid-walk keeps what has been fetched so far. Progress is logged at
+/// the same interval so an operator can see the warm-up making headway
+/// without turning on debug tracing.
 pub async fn warm(cache: &Cache, client: &Client, places: impl IntoIterator<Item = Place>) {
+    let mut fetched: usize = 0;
+    let mut hits: usize = 0;
+    let mut misses: usize = 0;
+    let mut skipped: usize = 0;
+
     for place in places {
         let Some(query) = query_for(&place) else {
+            skipped += 1;
             continue;
         };
         if cache.get(&place).await.is_some() {
+            skipped += 1;
             continue;
         }
         match client.lookup(&query).await {
             Ok(hit) => {
+                match hit {
+                    Some(_) => hits += 1,
+                    None => misses += 1,
+                }
                 debug!(?query, hit = ?hit, "geocoded");
                 cache.insert(query, hit).await;
+                fetched += 1;
+                if fetched.is_multiple_of(FLUSH_EVERY) {
+                    info!(fetched, hits, misses, skipped, "geocode warm-up progress");
+                    flush(cache).await;
+                }
             }
             Err(err) => {
                 warn!(?query, "geocoding failed: {err:#}");
             }
         }
     }
+    info!(fetched, hits, misses, skipped, "geocode warm-up finished");
+    flush(cache).await;
+}
+
+/// How often to flush the cache and log progress during warm-up.
+/// Small enough that a restart loses at most a few seconds' worth of
+/// lookups, large enough that the disk write isn't in the tight loop.
+const FLUSH_EVERY: usize = 10;
+
+async fn flush(cache: &Cache) {
     if let Err(err) = cache.flush().await {
         warn!("could not persist geocode cache: {err:#}");
     }

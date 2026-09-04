@@ -9,11 +9,13 @@
 
 pub mod api;
 pub mod config;
+pub mod country;
 pub mod csrf;
 pub mod edit;
 pub mod flight_status;
 pub mod geocode;
 pub mod ical;
+pub mod map;
 pub mod model;
 pub mod stats;
 pub mod store;

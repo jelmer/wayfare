@@ -262,8 +262,8 @@ pub fn merge(
         target.start = target.start.min(trip.start_date());
         target.end = target.end.max(trip.end_date());
         for d in trip.destinations() {
-            if !target.destinations.iter().any(|existing| existing == d) {
-                target.destinations.push(d.to_string());
+            if !target.destinations.iter().any(|existing| existing == &d) {
+                target.destinations.push(d);
             }
         }
         // Normally filed already; skip the delete when a trip was

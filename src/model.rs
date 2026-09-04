@@ -250,14 +250,21 @@ impl PartialEq for Coord {
 
 impl Place {
     /// Human-readable name for a trip title: the town when known,
-    /// else the place's own name. Prefers the locality because a
-    /// station name ("London St Pancras Int'l") reads worse than the
-    /// city it is in.
-    pub fn describe(&self) -> &str {
-        self.locality
-            .as_deref()
-            .or(self.name.as_deref())
-            .unwrap_or_else(|| self.label())
+    /// else the place's own name with station/terminal suffixes
+    /// trimmed off ("Rotterdam Centraal" -> "Rotterdam"). Prefers
+    /// the locality because a station name reads worse than the city
+    /// it is in.
+    pub fn describe(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(locality) = self.locality.as_deref() {
+            return std::borrow::Cow::Borrowed(locality);
+        }
+        if let Some(name) = self.name.as_deref() {
+            return match strip_station_suffix(name) {
+                Some(short) => std::borrow::Cow::Owned(short),
+                None => std::borrow::Cow::Borrowed(name),
+            };
+        }
+        std::borrow::Cow::Borrowed(self.label())
     }
 
     /// Shortest unambiguous label: the code when there is one (`AMS`),
@@ -293,6 +300,59 @@ impl Place {
             || eq(self.locality.as_deref(), other.locality.as_deref())
             || eq(self.name.as_deref(), other.name.as_deref())
     }
+}
+
+/// Take a station or terminal name and return just the town, or
+/// `None` if there's nothing recognisable to strip. `"Rotterdam
+/// Centraal"` becomes `Some("Rotterdam")`; `"Paris Gare du Nord"`
+/// becomes `Some("Paris")`; a bare `"Amsterdam"` stays untouched.
+///
+/// The list of markers is deliberately short. Extractors sometimes
+/// spell station names oddly, and it's better to leave an unfamiliar
+/// name alone than to slice off the wrong half - `"Rowlands
+/// Castle"`, a real place, shouldn't become `"Rowlands"`.
+fn strip_station_suffix(name: &str) -> Option<String> {
+    // Words that mark the *rest* of the name as a station/terminal
+    // qualifier, once the town has been said. Everything before the
+    // first hit is the town. Compared case-insensitively; anything
+    // punctuated (like `Int'l` or `St.`) is normalised first.
+    const MARKERS: &[&str] = &[
+        "centraal",
+        "central",
+        "hbf",
+        "hauptbahnhof",
+        "gare",
+        "estacion",
+        "estación",
+        "stazione",
+        "station",
+        "terminal",
+        "airport",
+        "int'l",
+        "intl",
+        "international",
+        "thameslink",
+        "st",
+        "midi",
+        "zuid",
+        "nord",
+        "sud",
+    ];
+
+    let cleaned: Vec<&str> = name.split_whitespace().collect();
+    if cleaned.len() < 2 {
+        return None;
+    }
+    for (i, token) in cleaned.iter().enumerate().skip(1) {
+        let norm = token.trim_matches(|c: char| !c.is_alphanumeric());
+        if MARKERS.iter().any(|m| norm.eq_ignore_ascii_case(m)) {
+            let head = cleaned[..i].join(" ");
+            if !head.is_empty() {
+                return Some(head);
+            }
+        }
+    }
+    None
 }
 
 /// A reservation timestamp, which may or may not carry a UTC offset.
@@ -1511,5 +1571,63 @@ mod tests {
         let zoned = parse_timestamp("2026-05-14T07:25:00+02:00").unwrap();
         assert_eq!(zoned.instant().to_string(), "2026-05-14 05:25:00 UTC");
         assert_eq!(zoned.naive().to_string(), "2026-05-14 07:25:00");
+    }
+
+    /// Station names carry the town first; stripping the qualifier
+    /// gets us "Rotterdam" out of "Rotterdam Centraal" so trip
+    /// titles read as places rather than platforms.
+    #[test]
+    fn strip_station_suffix_finds_the_town() {
+        assert_eq!(
+            strip_station_suffix("Rotterdam Centraal"),
+            Some("Rotterdam".to_string())
+        );
+        assert_eq!(
+            strip_station_suffix("London St Pancras Int'l"),
+            Some("London".to_string())
+        );
+        assert_eq!(
+            strip_station_suffix("Paris Gare du Nord"),
+            Some("Paris".to_string())
+        );
+        assert_eq!(
+            strip_station_suffix("Copenhagen Terminal 2"),
+            Some("Copenhagen".to_string())
+        );
+        assert_eq!(
+            strip_station_suffix("Amsterdam Airport Schiphol"),
+            Some("Amsterdam".to_string())
+        );
+    }
+
+    /// A name without any recognisable marker is left alone - it's
+    /// better to keep "Rowlands Castle" whole than to slice off
+    /// "Castle" and call the trip "Rowlands".
+    #[test]
+    fn strip_station_suffix_leaves_unfamiliar_names() {
+        assert_eq!(strip_station_suffix("Rowlands Castle"), None);
+        assert_eq!(strip_station_suffix("Amsterdam"), None);
+    }
+
+    /// Place::describe reaches for the town via the suffix stripper
+    /// when no locality is given but the name looks stationy.
+    #[test]
+    fn describe_strips_station_names() {
+        let p = Place {
+            name: Some("Rotterdam Centraal".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(p.describe(), "Rotterdam");
+    }
+
+    /// A locality set on the place beats any name-based inference.
+    #[test]
+    fn describe_prefers_the_configured_locality() {
+        let p = Place {
+            name: Some("Rotterdam Centraal".to_string()),
+            locality: Some("Rotterdam-Zuid".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(p.describe(), "Rotterdam-Zuid");
     }
 }

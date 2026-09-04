@@ -176,7 +176,7 @@ impl Home {
 
     /// Whether a place is one of the configured home locations.
     pub fn matches(&self, place: &crate::model::Place) -> bool {
-        let fields: Vec<&str> = [
+        let scalar_fields: Vec<&str> = [
             place.name.as_deref(),
             place.locality.as_deref(),
             place.code.as_deref(),
@@ -185,11 +185,22 @@ impl Home {
         .flatten()
         .collect();
 
+        // Substring matching runs over address too, since a lot of
+        // extractors carry the town in the address string but not in
+        // the locality field (BA puts "London" in `address` on LHR).
+        // For whole-string `codes`, matching an address wouldn't help
+        // and could false-match on a numeric prefix, so it stays out.
+        let substring_fields: Vec<&str> = scalar_fields
+            .iter()
+            .copied()
+            .chain(place.address.as_deref())
+            .collect();
+
         // Substring, so "London" catches "London St Pancras Int'l".
         if self.locations.iter().any(|loc| {
             let loc = loc.trim().to_lowercase();
             !loc.is_empty()
-                && fields
+                && substring_fields
                     .iter()
                     .any(|f| f.to_lowercase().contains(loc.as_str()))
         }) {
@@ -199,7 +210,10 @@ impl Home {
         // Whole-value, since "LGW" as a substring would match noise.
         self.codes.iter().any(|code| {
             let code = code.trim();
-            !code.is_empty() && fields.iter().any(|f| f.trim().eq_ignore_ascii_case(code))
+            !code.is_empty()
+                && scalar_fields
+                    .iter()
+                    .any(|f| f.trim().eq_ignore_ascii_case(code))
         })
     }
 }
@@ -379,5 +393,39 @@ mod tests {
     fn with_gecos_default_leaves_a_configured_list_alone() {
         let u = user(&["Ada"]).with_gecos_default();
         assert_eq!(u.names, vec!["Ada".to_string()]);
+    }
+
+    fn home_with(locations: &[&str], codes: &[&str]) -> Home {
+        Home {
+            locations: locations.iter().map(|s| (*s).to_string()).collect(),
+            codes: codes.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    /// Some extractors put the town in the `address` field but leave
+    /// `locality` blank (BA does this on airports: `name: "Heathrow"`,
+    /// `address: "London"`). A home configured as `["London"]` has to
+    /// catch that or every BA flight home reads as an away trip.
+    #[test]
+    fn home_matches_a_town_in_the_address() {
+        let heathrow = crate::model::Place {
+            name: Some("Heathrow".to_string()),
+            address: Some("London".to_string()),
+            ..Default::default()
+        };
+        assert!(home_with(&["London"], &[]).matches(&heathrow));
+    }
+
+    /// The `codes` list keeps its whole-string rule - we don't want
+    /// a three-letter airport code accidentally matching part of a
+    /// street address.
+    #[test]
+    fn home_codes_still_ignore_the_address() {
+        let numeric_address = crate::model::Place {
+            name: Some("Somewhere".to_string()),
+            address: Some("100 High Street, Camden".to_string()),
+            ..Default::default()
+        };
+        assert!(!home_with(&[], &["100"]).matches(&numeric_address));
     }
 }
