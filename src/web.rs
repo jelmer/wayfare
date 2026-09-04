@@ -1131,6 +1131,20 @@ fn segment_entry(
             esc(url)
         );
     }
+    // Vendor-provided actions (Ticketmaster's ViewAction, hotel
+    // ViewBookings, etc.) render as their own labelled links. The
+    // extractor's name for the action reads better than any generic
+    // string we'd invent, so we use it as the label - fall back to
+    // "Open" when the action didn't carry one.
+    for action in &segment.actions {
+        let label = action.name.as_deref().unwrap_or("Open");
+        let _ = write!(
+            out,
+            "<span class=notes><a href=\"{}\" rel=noreferrer>{}</a></span>",
+            esc(&action.url),
+            esc(label),
+        );
+    }
 
     let tickets = trip.tickets_for(segment);
     if !tickets.is_empty() {

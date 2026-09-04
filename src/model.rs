@@ -117,6 +117,23 @@ pub struct Segment {
     pub num_adults: Option<u32>,
     /// Rooms held on a lodging booking (`tripmate:numRooms`).
     pub num_rooms: Option<u32>,
+    /// Actionable links the extractor carried: schema.org's `action`
+    /// or `potentialAction` (`ViewAction` mostly), which vendors use
+    /// to point at "View tickets" or "View booking" pages. Rendered
+    /// alongside the main [`url`](Self::url) so a concert ticket
+    /// links to Ticketmaster and a hotel confirmation links to the
+    /// vendor's booking page.
+    pub actions: Vec<Action>,
+}
+
+/// A named actionable link on a segment: `name` is what the vendor
+/// called the action (usually a verb phrase like "View My Tickets"),
+/// `url` is where it points. `name` is optional because the schema
+/// allows it, though most emitters set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    pub name: Option<String>,
+    pub url: String,
 }
 
 /// A seat on a train, plane, or bus. Fields mirror schema.org's
@@ -528,6 +545,12 @@ struct Record {
     party_size: Option<Scalar>,
     #[serde(default)]
     url: Option<Scalar>,
+    /// Schema.org's `Action` or list of actions - vendors use this
+    /// to point at "View tickets" or "View booking" pages.
+    /// `potentialAction` is the canonical spelling; some extractors
+    /// spell it just `action`, so we accept both.
+    #[serde(default, alias = "potentialAction")]
+    action: Actions,
     #[serde(default)]
     reservation_status: Option<Scalar>,
     #[serde(default)]
@@ -703,6 +726,90 @@ impl<'de> Deserialize<'de> for People {
         let names: Vec<String> = nodes.iter().filter_map(Node::name).collect();
         Ok(People(names))
     }
+}
+
+/// `action` / `potentialAction` from schema.org. May be a single
+/// object or an array; each entry is a `ViewAction` (or similar)
+/// with a `name` and either a `url` scalar or a `target` list. We
+/// collect every https URL we can find and pair it with the
+/// action's name.
+#[derive(Debug, Default)]
+struct Actions(Vec<Action>);
+
+impl<'de> Deserialize<'de> for Actions {
+    fn deserialize<D>(de: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(de)?;
+        let items = match value {
+            serde_json::Value::Null => return Ok(Actions::default()),
+            serde_json::Value::Array(items) => items,
+            other => vec![other],
+        };
+        let mut out = Vec::new();
+        for item in items {
+            let Ok(node) = serde_json::from_value::<ActionNode>(item) else {
+                continue;
+            };
+            let name = scalar(&node.name);
+            for url in node.urls() {
+                out.push(Action {
+                    name: name.clone(),
+                    url,
+                });
+            }
+        }
+        Ok(Actions(out))
+    }
+}
+
+/// One entry in an `action` / `potentialAction` payload. The URL
+/// lives either at `url` (a scalar) or `target` (a scalar or a list
+/// of scalars, some of which may be app-scheme URLs we ignore).
+#[derive(Debug, Deserialize, Default)]
+struct ActionNode {
+    #[serde(default)]
+    name: Option<Scalar>,
+    #[serde(default)]
+    url: Option<Scalar>,
+    #[serde(default)]
+    target: Option<serde_json::Value>,
+}
+
+impl ActionNode {
+    /// Every https URL this action carries. `target` is picked apart
+    /// as either a bare string or a list; anything else is dropped.
+    fn urls(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(url) = scalar(&self.url).filter(|s| is_http_url(s)) {
+            out.push(url);
+        }
+        match &self.target {
+            Some(serde_json::Value::String(s)) => {
+                if is_http_url(s) && !out.iter().any(|u| u == s) {
+                    out.push(s.clone());
+                }
+            }
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    if let serde_json::Value::String(s) = item
+                        && is_http_url(s)
+                        && !out.iter().any(|u| u == s)
+                    {
+                        out.push(s.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+fn is_http_url<S: AsRef<str>>(s: S) -> bool {
+    let s = s.as_ref();
+    s.starts_with("https://") || s.starts_with("http://")
 }
 
 /// A schema.org node: a `Place`, `Organization`, `Person` or
@@ -1087,6 +1194,7 @@ fn segment_from(r: Record) -> Option<Segment> {
         price,
         num_adults,
         num_rooms,
+        actions: r.action.0.clone(),
     })
 }
 
@@ -1644,5 +1752,75 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.describe(), "Rotterdam-Zuid");
+    }
+
+    /// A Ticketmaster-style ViewAction shows up as one action with
+    /// its name and URL preserved.
+    #[test]
+    fn a_view_action_with_a_url_becomes_a_segment_action() {
+        let s = one(json!({
+            "@type": "EventReservation",
+            "reservationNumber": "TM-1",
+            "action": {
+                "@type": "ViewAction",
+                "name": "View My Tickets",
+                "url": "https://www.ticketmaster.nl/myAccount/upcomingEvents"
+            },
+            "reservationFor": {
+                "@type": "Event",
+                "name": "Opeth",
+                "startDate": "2022-11-20T19:45:00+01:00"
+            }
+        }));
+        assert_eq!(s.actions.len(), 1);
+        assert_eq!(s.actions[0].name.as_deref(), Some("View My Tickets"));
+        assert_eq!(
+            s.actions[0].url,
+            "https://www.ticketmaster.nl/myAccount/upcomingEvents"
+        );
+    }
+
+    /// `potentialAction` (the canonical schema.org spelling) with a
+    /// `target` list of URLs: we take the https ones and drop
+    /// android-app://` / `ios-app://` entries.
+    #[test]
+    fn potential_action_target_list_keeps_only_web_urls() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "reservationNumber": "H-1",
+            "checkinDate": "2026-05-14",
+            "checkoutDate": "2026-05-18",
+            "reservationFor": {"@type": "LodgingBusiness", "name": "Hotel"},
+            "potentialAction": {
+                "@type": "ViewAction",
+                "name": "View Booking",
+                "target": [
+                    "https://www.hoteltonight.com/now",
+                    "android-app://com.hoteltonight.android.prod/",
+                    "ios-app://com.hoteltonight.prod/"
+                ]
+            }
+        }));
+        assert_eq!(s.actions.len(), 1);
+        assert_eq!(s.actions[0].url, "https://www.hoteltonight.com/now");
+        assert_eq!(s.actions[0].name.as_deref(), Some("View Booking"));
+    }
+
+    /// Both spellings and both url shapes together: multiple actions
+    /// come through as separate entries.
+    #[test]
+    fn multiple_actions_all_come_through() {
+        let s = one(json!({
+            "@type": "EventReservation",
+            "reservationNumber": "E-1",
+            "action": [
+                {"@type": "ViewAction", "name": "View", "url": "https://a.example/"},
+                {"@type": "DownloadAction", "name": "Download", "url": "https://b.example/pdf"}
+            ],
+            "reservationFor": {"@type": "Event", "name": "Show", "startDate": "2026-05-14T20:00:00"}
+        }));
+        assert_eq!(s.actions.len(), 2);
+        assert_eq!(s.actions[0].url, "https://a.example/");
+        assert_eq!(s.actions[1].url, "https://b.example/pdf");
     }
 }

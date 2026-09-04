@@ -151,6 +151,7 @@ mod tests {
             price: None,
             num_adults: None,
             num_rooms: None,
+            actions: Vec::new(),
         }
     }
 
@@ -177,6 +178,7 @@ mod tests {
             price: None,
             num_adults: None,
             num_rooms: None,
+            actions: Vec::new(),
         }
     }
 
