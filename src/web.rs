@@ -521,11 +521,21 @@ fn trip_list(trips: &[Trip], state: &AppState) -> String {
             Some(c) => format!("<span class=eta>{}</span>", esc(&c)),
             None => String::new(),
         };
+        // Others are worth surfacing here because the timeline pages
+        // are what you skim on the trip page - having to open every
+        // trip to see who else is on it is what the label saves.
+        let (_, others) = trip.party_split(&state.user);
+        let others_line = if others.is_empty() {
+            String::new()
+        } else {
+            format!("<span class=others>with {}</span>", esc(&others.join(", ")))
+        };
         let _ = write!(
             out,
             "<li><a href=\"{href}\"><span class=when>{dates}{countdown}</span>\
              <span class=title>{title}</span>\
-             <span class=meta>{nights}</span><span class=kinds>{kinds}</span></a></li>",
+             <span class=meta>{nights}{others_line}</span>\
+             <span class=kinds>{kinds}</span></a></li>",
             href = esc(&state.url(&format!("/trip/{}", trip.id))),
             dates = esc(&date_range(trip.start_date(), trip.end_date())),
             title = esc(&trip.title()),
@@ -1603,7 +1613,8 @@ padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-r
 .eta{color:var(--accent);font-size:.85rem}\
 .trips .eta{font-size:.8rem}\
 .trips .title{font-weight:600}\
-.trips .meta{color:var(--dim);font-size:.85rem}\
+.trips .meta{color:var(--dim);font-size:.85rem;display:flex;flex-direction:column;gap:.1rem}\
+.trips .others{font-size:.8rem}\
 .trips .kinds{display:flex;flex-wrap:wrap;gap:.3rem}\
 .chip{font-size:.75rem;padding:.1rem .45rem;border-radius:99px;background:var(--line);color:var(--dim)}\
 .timeline .day{margin-bottom:1.5rem}\
