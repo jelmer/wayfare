@@ -1630,6 +1630,7 @@ fn reservation_page_body(
     render_booking_fact(&mut out, segment, &extras, value);
     render_who_fact(&mut out, segment, &extras);
     render_price_fact(&mut out, segment);
+    render_status_fact(&mut out, &extras);
     out.push_str("</dl>");
 
     render_action_links(&mut out, segment, &extras);
@@ -1686,6 +1687,13 @@ struct ReservationExtras {
     modify_url: Option<String>,
     ticket_token: Option<String>,
     ticket_number: Option<String>,
+    /// The `reservationStatus` URL, tail-trimmed and title-cased.
+    /// Useful when a booking has been cancelled or held pending.
+    status: Option<String>,
+    /// `bookingTime` if the extractor kept it, ready to render as a
+    /// date. Serves as a rough "when did I book this?" for a
+    /// last-minute vs long-ago check.
+    booking_time: Option<String>,
 }
 
 impl ReservationExtras {
@@ -1761,8 +1769,33 @@ impl ReservationExtras {
             }
         }
 
+        extras.status = value
+            .get("reservationStatus")
+            .and_then(|v| v.as_str())
+            .map(reservation_status_label);
+        extras.booking_time = value
+            .get("bookingTime")
+            .and_then(|v| v.as_str())
+            .and_then(pretty_booking_time);
+
         extras
     }
+}
+
+/// Trim `http://schema.org/ReservationConfirmed` down to the
+/// human-friendly tail ("Confirmed"). Any other URL passes through
+/// unchanged.
+fn reservation_status_label(raw: &str) -> String {
+    let tail = raw.rsplit('/').next().unwrap_or(raw);
+    tail.strip_prefix("Reservation").unwrap_or(tail).to_string()
+}
+
+/// `"2026-06-25T22:02:50Z"` → `"25 June 2026"`, or None if the
+/// timestamp doesn't parse. The time of day is dropped: "when was
+/// this booked?" is a date-scale question.
+fn pretty_booking_time(raw: &str) -> Option<String> {
+    let ts = crate::model::parse_timestamp(raw)?;
+    Some(ts.date().format("%-d %B %Y").to_string())
 }
 
 /// Ordered address lines pulled from a `PostalAddress`-like object.
@@ -2087,6 +2120,22 @@ fn render_price_fact(out: &mut String, segment: Option<&Segment>) {
     if let Some(price) = &seg.price {
         render_fact(out, "Price", &[price_label(price)]);
     }
+}
+
+fn render_status_fact(out: &mut String, extras: &ReservationExtras) {
+    let mut lines: Vec<String> = Vec::new();
+    // Only surface a status that says something beyond "yes, this
+    // booking exists" - "Confirmed" is the default reading of any
+    // reservation on the page.
+    if let Some(status) = &extras.status
+        && !status.eq_ignore_ascii_case("Confirmed")
+    {
+        lines.push(esc(status));
+    }
+    if let Some(booked) = &extras.booking_time {
+        lines.push(format!("Booked on {}", esc(booked)));
+    }
+    render_fact_raw(out, "Status", &lines);
 }
 
 /// Render a fact row where lines are already-escaped HTML.
@@ -2507,6 +2556,21 @@ mod tests {
             vec!["Paseo 1".to_string(), "Donostia".to_string()]
         );
         assert_eq!(extras.country.as_deref(), Some("ES"));
+    }
+
+    #[test]
+    fn reservation_status_label_trims_url_and_prefix() {
+        assert_eq!(
+            reservation_status_label("http://schema.org/ReservationConfirmed"),
+            "Confirmed"
+        );
+        assert_eq!(
+            reservation_status_label("https://schema.org/ReservationCancelled"),
+            "Cancelled"
+        );
+        // Non-URL passes through unchanged: some extractors emit the
+        // bare word already.
+        assert_eq!(reservation_status_label("Confirmed"), "Confirmed");
     }
 
     #[test]
