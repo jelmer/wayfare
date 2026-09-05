@@ -555,6 +555,11 @@ struct Record {
     reservation_status: Option<Scalar>,
     #[serde(default)]
     ticketed_seat: Option<TicketedSeat>,
+    /// `reservedTicket` wraps the seat, ticket number and passenger
+    /// name for reservations where those live under a `Ticket` node
+    /// (FlixBus, some rail extractors) rather than at the top level.
+    #[serde(default)]
+    reserved_ticket: Option<ReservedTicket>,
     #[serde(default)]
     total_price: Option<Price>,
     /// Alongside a bare-number `totalPrice`; ignored when the price
@@ -580,6 +585,16 @@ struct TicketedSeat {
     seat_row: Option<Scalar>,
     #[serde(default)]
     seating_type: Option<Scalar>,
+}
+
+/// A nested `reservedTicket` node. Only the fields we use downstream
+/// are pulled out; the rest of the ticket (barcodes, PDF blobs) is
+/// left to the raw-JSON view.
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ReservedTicket {
+    #[serde(default)]
+    ticketed_seat: Option<TicketedSeat>,
 }
 
 /// `totalPrice` may be a `PriceSpecification` object or a bare
@@ -634,7 +649,10 @@ struct For {
     vehicle_name: Option<Scalar>,
     #[serde(default)]
     airline: Option<Node>,
-    #[serde(default)]
+    /// The vendor of the trip. Schema.org's `provider`, with
+    /// `busCompany` accepted as its bus-specific alias — FlixBus and
+    /// friends emit that instead.
+    #[serde(default, alias = "busCompany")]
     provider: Option<Node>,
     #[serde(
         default,
@@ -1143,7 +1161,12 @@ fn segment_from(r: Record) -> Option<Segment> {
         _ => None,
     };
 
-    let seat = r.ticketed_seat.as_ref().and_then(|s| {
+    let seat_source = r.ticketed_seat.as_ref().or_else(|| {
+        r.reserved_ticket
+            .as_ref()
+            .and_then(|t| t.ticketed_seat.as_ref())
+    });
+    let seat = seat_source.and_then(|s| {
         let seat = Seat {
             number: scalar(&s.seat_number),
             section: scalar(&s.seat_section),
@@ -1635,6 +1658,39 @@ mod tests {
         let price = s.price.as_ref().expect("price");
         assert_eq!(price.amount, 108.0);
         assert_eq!(price.currency, "EUR");
+    }
+
+    /// FlixBus emits the operator as `busCompany` rather than
+    /// schema.org's `provider`, and puts the seat inside a
+    /// `reservedTicket` block. Both need to land on the Segment.
+    #[test]
+    fn bus_reservation_reads_company_and_reserved_ticket_seat() {
+        let s = one(json!({
+            "@type": "BusReservation",
+            "reservationNumber": "3369500560",
+            "reservedTicket": {
+                "@type": "Ticket",
+                "ticketNumber": "3369500560",
+                "ticketedSeat": {
+                    "@type": "Seat",
+                    "seatNumber": "11B",
+                    "seatingType": "Coach"
+                }
+            },
+            "reservationFor": {
+                "@type": "BusTrip",
+                "busCompany": {"name": "Flix"},
+                "busNumber": "N703",
+                "departureBusStop": {"name": "Donostia"},
+                "arrivalBusStop": {"name": "Bayonne"},
+                "departureTime": "2026-08-15T19:15:00+02:00",
+                "arrivalTime": "2026-08-15T20:25:00+02:00",
+            },
+        }));
+        assert_eq!(s.provider.as_deref(), Some("Flix"));
+        let seat = s.seat.as_ref().expect("seat");
+        assert_eq!(seat.number.as_deref(), Some("11B"));
+        assert_eq!(seat.class.as_deref(), Some("Coach"));
     }
 
     /// A bare-number totalPrice pairs with priceCurrency at the top

@@ -58,7 +58,7 @@ impl Country {
         }
     }
 
-    fn from_alpha2(code: &str) -> Option<Self> {
+    pub fn from_alpha2(code: &str) -> Option<Self> {
         let iso = CountryCode::for_alpha2_caseless(code).ok()?;
         Some(Self::from_iso(iso))
     }

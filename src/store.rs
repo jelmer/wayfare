@@ -136,7 +136,7 @@ impl Reservations {
 ///
 /// The distinctive `bad reservation path` prefix is what lets an
 /// HTTP layer above map this to a 4xx.
-fn validate_reservation_path(rel: &str) -> Result<PathBuf> {
+pub fn validate_reservation_path(rel: &str) -> Result<PathBuf> {
     let path = Path::new(rel);
     let mut out = PathBuf::new();
     for component in path.components() {

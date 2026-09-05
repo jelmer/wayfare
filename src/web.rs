@@ -219,6 +219,7 @@ pub fn router(state: AppState) -> Router {
         .route("/trip/:id", get(show_trip))
         .route("/trip/:id/ical", get(trip_ical))
         .route("/ticket/:slug", get(ticket))
+        .route("/reservation/*source", get(reservation_view))
         .route("/unfiled", get(unfiled_page))
         .route("/assets/leaflet.js", get(leaflet_js))
         .route("/assets/leaflet.css", get(leaflet_css))
@@ -521,11 +522,21 @@ fn trip_list(trips: &[Trip], state: &AppState) -> String {
             Some(c) => format!("<span class=eta>{}</span>", esc(&c)),
             None => String::new(),
         };
+        // Others are worth surfacing here because the timeline pages
+        // are what you skim on the trip page - having to open every
+        // trip to see who else is on it is what the label saves.
+        let (_, others) = trip.party_split(&state.user);
+        let others_line = if others.is_empty() {
+            String::new()
+        } else {
+            format!("<span class=others>with {}</span>", esc(&others.join(", ")))
+        };
         let _ = write!(
             out,
             "<li><a href=\"{href}\"><span class=when>{dates}{countdown}</span>\
              <span class=title>{title}</span>\
-             <span class=meta>{nights}</span><span class=kinds>{kinds}</span></a></li>",
+             <span class=meta>{nights}{others_line}</span>\
+             <span class=kinds>{kinds}</span></a></li>",
             href = esc(&state.url(&format!("/trip/{}", trip.id))),
             dates = esc(&date_range(trip.start_date(), trip.end_date())),
             title = esc(&trip.title()),
@@ -1154,12 +1165,10 @@ fn segment_entry(
         }
         out.push_str("</ul>");
     }
-    // Moving a booking to another trip is the fix for the grouper
-    // having put it in the wrong one, so it belongs on the booking
-    // itself rather than in a separate panel.
-    if state.editable() {
-        out.push_str(&segment_actions(segment, trip, state, trips));
-    }
+    // The details link is always available; the move/remove icons
+    // only when the trip is stored and there's somewhere to move to.
+    // Both live in the same row so they align.
+    out.push_str(&segment_actions(segment, trip, state, trips));
 
     out.push_str("</div></li>");
     out
@@ -1216,14 +1225,18 @@ fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
 /// doesn't push the timeline around.
 fn segment_actions(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
     let others = neighbours(trip, trips);
-    let can_move = !others.is_empty();
-    let can_split = trip.segments.len() > 1;
-    let can_remove = trip.is_stored();
-    if !can_move && !can_split && !can_remove {
-        return String::new();
-    }
+    let editable = state.editable();
+    let can_move = editable && !others.is_empty();
+    let can_split = editable && trip.segments.len() > 1;
+    let can_remove = editable && trip.is_stored();
 
     let mut out = String::from("<div class=actions>");
+    let _ = write!(
+        out,
+        "<a href=\"{href}\" class=iconbtn title=\"View booking details\" \
+         aria-label=\"Details\">&#x2139;</a>",
+        href = esc(&state.url(&format!("/reservation/{}", segment.source))),
+    );
 
     if can_move || can_split {
         // One dropdown covers both moving to an existing trip and
@@ -1500,6 +1513,704 @@ async fn ticket(
         .into_response())
 }
 
+#[derive(Debug, serde::Deserialize, Default)]
+struct ReservationParams {
+    format: Option<String>,
+}
+
+/// Serve either the rendered detail page for a reservation or its raw
+/// JSON when `?format=json` is set. The path segment is validated by
+/// [`crate::store::validate_reservation_path`], so `..` and anything
+/// but `<year>/<slug>.json` are rejected before touching disk.
+async fn reservation_view(
+    State(state): State<Arc<AppState>>,
+    AxumPath(source): AxumPath<String>,
+    Query(params): Query<ReservationParams>,
+) -> Result<Response, Error> {
+    let dir = state.reservations_dir.as_deref().ok_or_else(|| {
+        Error(
+            StatusCode::NOT_FOUND,
+            "no reservations directory configured".to_string(),
+        )
+    })?;
+    let rel = store::validate_reservation_path(&source)
+        .map_err(|e| Error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let full = dir.join(&rel);
+    let bytes = std::fs::read(&full).map_err(|e| {
+        let status = match e.kind() {
+            std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Error(status, format!("{}: {e}", full.display()))
+    })?;
+
+    if params.format.as_deref() == Some("json") {
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "application/json".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("inline; filename=\"{}\"", esc_filename(&rel)),
+                ),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
+
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("parsing {source}: {e}"))?;
+
+    let (_, _, all_trips) = state.view_full().await?;
+    let containing = all_trips
+        .iter()
+        .find(|t| t.segments.iter().any(|s| s.source == source));
+
+    let body = reservation_page_body(&source, &value, containing, &state);
+    Ok(Html(page("Reservation", &body)).into_response())
+}
+
+/// Filename that safely fits inside a `Content-Disposition` header
+/// value. Reservations are `<year>/<slug>.json`; the slug is
+/// extractor-generated and stays within `A-Za-z0-9._-`, so a straight
+/// substitution is enough - but be defensive against a future extractor
+/// that ships a fancier filename.
+fn esc_filename(rel: &Path) -> String {
+    let name = rel
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("reservation.json");
+    name.replace(['"', '\\', '\r', '\n'], "_")
+}
+
+fn reservation_page_body(
+    source: &str,
+    value: &serde_json::Value,
+    containing: Option<&Trip>,
+    state: &AppState,
+) -> String {
+    let mut out = String::new();
+    let back_href = match containing {
+        Some(trip) => state.url(&format!("/trip/{}", trip.id)),
+        None => state.url("/"),
+    };
+    let back_label = match containing {
+        Some(trip) => format!("&larr; {}", esc(&trip.title())),
+        None => "&larr; All trips".to_string(),
+    };
+    let _ = write!(
+        out,
+        "<p class=back><a href=\"{href}\">{label}</a></p>",
+        href = esc(&back_href),
+        label = back_label,
+    );
+
+    // The parsed segment gives us the same fields the timeline
+    // renders from; the JSON is only consulted for a few extras the
+    // segment model doesn't carry (address, phone, cancellation URL).
+    // A reservation currently absent from any trip still has parseable
+    // segments, so fall back to a fresh parse rather than only
+    // rendering "Not on any trip" - the archive is the source of
+    // truth, not the current grouping.
+    let fallback_segments = match containing {
+        Some(_) => Vec::new(),
+        None => crate::model::parse(value),
+    };
+    let segment = containing
+        .and_then(|t| t.segments.iter().find(|s| s.source == source))
+        .or_else(|| fallback_segments.first());
+    let extras = ReservationExtras::from_json(value);
+
+    let today = Utc::now().date_naive();
+    render_hero(&mut out, segment, &extras, today);
+
+    out.push_str("<dl class=facts>");
+    render_when_fact(&mut out, segment, today);
+    render_where_fact(&mut out, segment, &extras);
+    render_booking_fact(&mut out, segment, &extras, value);
+    render_who_fact(&mut out, segment, &extras);
+    render_price_fact(&mut out, segment);
+    render_status_fact(&mut out, &extras);
+    out.push_str("</dl>");
+
+    render_action_links(&mut out, segment, &extras);
+
+    if let Some(trip) = containing {
+        let siblings: Vec<&Segment> = trip
+            .segments
+            .iter()
+            .filter(|s| s.source != source)
+            .filter(|s| matches_reservation_number(s, value))
+            .collect();
+        if !siblings.is_empty() {
+            out.push_str("<h2>Other legs on this booking</h2><ul class=related>");
+            for sibling in siblings {
+                let _ = write!(
+                    out,
+                    "<li><a href=\"{href}\">{when} &middot; {summary}</a></li>",
+                    href = esc(&state.url(&format!("/reservation/{}", sibling.source))),
+                    when = esc(&sibling.start.date().format("%-d %b %Y").to_string()),
+                    summary = esc(&sibling.summary()),
+                );
+            }
+            out.push_str("</ul>");
+        }
+    }
+
+    let raw_href = format!(
+        "{}?format=json",
+        state.url(&format!("/reservation/{source}"))
+    );
+    let _ = write!(
+        out,
+        "<p class=raw-link><a href=\"{href}\" rel=noreferrer>View raw JSON</a> \
+         &middot; <code>{source}</code></p>",
+        href = esc(&raw_href),
+        source = esc(source),
+    );
+
+    out
+}
+
+/// Fields the pretty view wants that aren't on [`Segment`]: address
+/// lines, contact details, ticket downloads, cancel links. Pulled
+/// straight from the schema.org JSON so extractor changes turn up on
+/// the page without a `Segment` round trip.
+#[derive(Debug, Default)]
+struct ReservationExtras {
+    address_lines: Vec<String>,
+    country: Option<String>,
+    phone: Option<String>,
+    email: Option<String>,
+    passenger_email: Option<String>,
+    cancel_url: Option<String>,
+    modify_url: Option<String>,
+    ticket_token: Option<String>,
+    ticket_number: Option<String>,
+    /// The `reservationStatus` URL, tail-trimmed and title-cased.
+    /// Useful when a booking has been cancelled or held pending.
+    status: Option<String>,
+    /// `bookingTime` if the extractor kept it, ready to render as a
+    /// date. Serves as a rough "when did I book this?" for a
+    /// last-minute vs long-ago check.
+    booking_time: Option<String>,
+}
+
+impl ReservationExtras {
+    fn from_json(value: &serde_json::Value) -> Self {
+        let mut extras = Self::default();
+        let for_ = value.get("reservationFor");
+
+        if let Some(place) = for_ {
+            let address = place.get("address").or(Some(place));
+            if let Some(a) = address {
+                extras.address_lines = address_lines(a);
+                extras.country = a
+                    .get("addressCountry")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+            extras.phone = place
+                .get("telephone")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+
+        // Bus/train stops carry the address on the departure endpoint;
+        // pick the departure side when the top-level didn't have one.
+        if extras.address_lines.is_empty()
+            && let Some(dep) = for_.and_then(|f| {
+                f.get("departureBusStop")
+                    .or_else(|| f.get("departureStation"))
+            })
+        {
+            let address = dep.get("address").or(Some(dep));
+            if let Some(a) = address {
+                extras.address_lines = address_lines(a);
+                extras.country = a
+                    .get("addressCountry")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+        }
+
+        extras.cancel_url = value
+            .get("cancelReservationUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        extras.modify_url = value
+            .get("modifyReservationUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        if let Some(under) = value.get("underName") {
+            extras.email = under
+                .get("email")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+        if let Some(ticket) = value.get("reservedTicket") {
+            extras.ticket_token = ticket
+                .get("ticketToken")
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("http"))
+                .map(str::to_string);
+            extras.ticket_number = ticket
+                .get("ticketNumber")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if extras.passenger_email.is_none()
+                && let Some(email) = ticket
+                    .get("underName")
+                    .and_then(|u| u.get("email"))
+                    .and_then(|v| v.as_str())
+            {
+                extras.passenger_email = Some(email.to_string());
+            }
+        }
+
+        extras.status = value
+            .get("reservationStatus")
+            .and_then(|v| v.as_str())
+            .map(reservation_status_label);
+        extras.booking_time = value
+            .get("bookingTime")
+            .and_then(|v| v.as_str())
+            .and_then(pretty_booking_time);
+
+        extras
+    }
+}
+
+/// Trim `http://schema.org/ReservationConfirmed` down to the
+/// human-friendly tail ("Confirmed"). Any other URL passes through
+/// unchanged.
+fn reservation_status_label(raw: &str) -> String {
+    let tail = raw.rsplit('/').next().unwrap_or(raw);
+    tail.strip_prefix("Reservation").unwrap_or(tail).to_string()
+}
+
+/// `"2026-06-25T22:02:50Z"` → `"25 June 2026"`, or None if the
+/// timestamp doesn't parse. The time of day is dropped: "when was
+/// this booked?" is a date-scale question.
+fn pretty_booking_time(raw: &str) -> Option<String> {
+    let ts = crate::model::parse_timestamp(raw)?;
+    Some(ts.date().format("%-d %B %Y").to_string())
+}
+
+/// Ordered address lines pulled from a `PostalAddress`-like object.
+/// Duplicates and empties are dropped, and any line already
+/// case-insensitively contained in a previous line is skipped so a
+/// `streetAddress` that already spells out the locality doesn't
+/// produce two near-identical lines.
+fn address_lines(address: &serde_json::Value) -> Vec<String> {
+    let street = string_field(address, "streetAddress");
+    let locality_line = [
+        string_field(address, "postalCode"),
+        string_field(address, "addressLocality"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let locality_line = if locality_line.trim().is_empty() {
+        None
+    } else {
+        Some(locality_line)
+    };
+    let region = string_field(address, "addressRegion");
+    let mut lines: Vec<String> = Vec::new();
+    for candidate in [street, locality_line, region].into_iter().flatten() {
+        let candidate_lower = candidate.to_lowercase();
+        let subsumed = lines
+            .iter()
+            .any(|existing| existing.to_lowercase().contains(&candidate_lower));
+        if !subsumed {
+            lines.push(candidate);
+        }
+    }
+    lines
+}
+
+fn string_field(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// The blue header block: kind label, main summary, and a short date
+/// line.
+fn render_hero(
+    out: &mut String,
+    segment: Option<&Segment>,
+    extras: &ReservationExtras,
+    today: NaiveDate,
+) {
+    let Some(seg) = segment else {
+        // Reservation is on disk but not on any current trip - could
+        // be unfiled, or the trip was regrouped since we last saw it.
+        out.push_str("<h1>Reservation</h1><p class=subtitle>Not on any trip.</p>");
+        let _ = extras;
+        return;
+    };
+    let kind_label = seg.kind.label();
+    let title = seg.summary();
+    let date_line = hero_date_line(seg, today);
+    let _ = write!(
+        out,
+        "<div class=\"hero {kind}\"><span class=kind-label>{kind_label}</span>\
+         <h1>{title}</h1><p class=hero-date>{date}</p></div>",
+        kind = seg.kind.as_str(),
+        title = esc(&title),
+        date = date_line,
+    );
+}
+
+/// Already-escaped hero date line: date range plus optional countdown,
+/// joined by a mid-dot.
+fn hero_date_line(seg: &Segment, today: NaiveDate) -> String {
+    let start = seg.start.date();
+    let end = seg.end.map(|t| t.date()).unwrap_or(start);
+    let mut parts: Vec<String> = vec![esc(&date_range_long(start, end))];
+    if let Some(countdown) = countdown_label(seg, today) {
+        parts.push(esc(&countdown));
+    }
+    parts.join(" &middot; ")
+}
+
+/// `Sunday 9 - Friday 14 August 2026`, spelling weekdays out so the
+/// date reads naturally when a hero doesn't have room for the icon
+/// row's compact form.
+fn date_range_long(start: NaiveDate, end: NaiveDate) -> String {
+    if start == end {
+        return start.format("%A %-d %B %Y").to_string();
+    }
+    if start.year() == end.year() && start.month() == end.month() {
+        return format!(
+            "{} - {}",
+            start.format("%A %-d"),
+            end.format("%A %-d %B %Y")
+        );
+    }
+    if start.year() == end.year() {
+        return format!(
+            "{} - {}",
+            start.format("%A %-d %B"),
+            end.format("%A %-d %B %Y")
+        );
+    }
+    format!(
+        "{} - {}",
+        start.format("%A %-d %B %Y"),
+        end.format("%A %-d %B %Y")
+    )
+}
+
+fn countdown_label(seg: &Segment, today: NaiveDate) -> Option<String> {
+    let start = seg.start.date();
+    let end = seg.end.map(|t| t.date()).unwrap_or(start);
+    if end < today {
+        return None;
+    }
+    let days = (start - today).num_days();
+    match days {
+        d if d < 0 => Some("in progress".to_string()),
+        0 => Some("today".to_string()),
+        1 => Some("tomorrow".to_string()),
+        d => Some(format!("in {d} days")),
+    }
+}
+
+fn render_when_fact(out: &mut String, segment: Option<&Segment>, _today: NaiveDate) {
+    let Some(seg) = segment else {
+        return;
+    };
+    let mut lines: Vec<String> = Vec::new();
+
+    let start_date = seg.start.date();
+    let end_date = seg.end.map(|t| t.date()).unwrap_or(start_date);
+    let start_time = seg.start.naive().format("%H:%M").to_string();
+    let (start_label, end_label) = match seg.kind {
+        // For a stay the two endpoints are events with distinct
+        // vocabulary (arrive/leave); framing the checkout as "Arrives"
+        // reads as a second inbound flight.
+        SegmentKind::Lodging => ("Check-in", "Check-out"),
+        _ => ("Departs", "Arrives"),
+    };
+    match (seg.start.is_date_only(), seg.end) {
+        (true, _) => lines.push(date_range_long(start_date, end_date)),
+        (false, None) => lines.push(format!(
+            "{} at {}",
+            start_date.format("%A %-d %B %Y"),
+            start_time,
+        )),
+        (false, Some(end)) if end.date() == start_date => lines.push(format!(
+            "{} · {} - {}",
+            start_date.format("%A %-d %B %Y"),
+            start_time,
+            end.naive().format("%H:%M"),
+        )),
+        (false, Some(end)) => {
+            lines.push(format!(
+                "{start_label} {} at {}",
+                start_date.format("%A %-d %B %Y"),
+                start_time,
+            ));
+            let end_time = end.naive().format("%H:%M").to_string();
+            lines.push(format!(
+                "{end_label} {} at {}",
+                end.date().format("%A %-d %B %Y"),
+                end_time,
+            ));
+        }
+    }
+
+    if let Some(dur) = duration_label(seg) {
+        lines.push(dur);
+    }
+
+    render_fact(out, "When", &lines);
+}
+
+fn duration_label(seg: &Segment) -> Option<String> {
+    let end = seg.end?;
+    // Lodging is always counted in nights: the check-in and check-out
+    // times are hotel-side (three in the afternoon, eleven the next
+    // morning) and reading them as raw hours undersells the stay.
+    if seg.kind == SegmentKind::Lodging {
+        let nights = (end.date() - seg.start.date()).num_days();
+        return match nights {
+            n if n > 0 => Some(format!("{n} night{}", if n == 1 { "" } else { "s" })),
+            _ => None,
+        };
+    }
+    if seg.start.is_date_only() || end.is_date_only() {
+        return None;
+    }
+    let minutes = (end.instant() - seg.start.instant()).num_minutes();
+    if minutes <= 0 {
+        return None;
+    }
+    let hours = minutes / 60;
+    let mins = minutes % 60;
+    match (hours, mins) {
+        (0, m) => Some(format!("{m}m")),
+        (h, 0) => Some(format!("{h}h")),
+        (h, m) => Some(format!("{h}h {m}m")),
+    }
+}
+
+fn render_where_fact(out: &mut String, segment: Option<&Segment>, extras: &ReservationExtras) {
+    let Some(seg) = segment else {
+        return;
+    };
+    let mut lines: Vec<String> = Vec::new();
+    if seg.kind.is_travel() {
+        let from = seg
+            .origin
+            .as_ref()
+            .map(crate::model::Place::label)
+            .unwrap_or("?");
+        let to = seg
+            .destination
+            .as_ref()
+            .map(crate::model::Place::label)
+            .unwrap_or("?");
+        lines.push(format!("{} &rarr; {}", esc(from), esc(to)));
+        if let Some(origin) = seg.origin.as_ref()
+            && let Some(code) = &origin.code
+        {
+            lines.push(format!("Departs from {}", esc(code)));
+        }
+    } else if let Some(place) = seg.origin.as_ref()
+        && let Some(name) = &place.name
+    {
+        lines.push(esc(name));
+    }
+    // Extras carry the postal address the Place model doesn't; the
+    // locality inside them subsumes place.locality, which is why the
+    // stationary branch above doesn't push it.
+    for line in &extras.address_lines {
+        lines.push(esc(line));
+    }
+    if let Some(iso) = &extras.country {
+        let country_display = crate::country::Country::from_alpha2(iso)
+            .map(|c| c.display.to_string())
+            .unwrap_or_else(|| iso.clone());
+        if !lines
+            .iter()
+            .any(|l| l.to_lowercase().contains(&country_display.to_lowercase()))
+        {
+            lines.push(esc(&country_display));
+        }
+    }
+    if let Some(phone) = &extras.phone {
+        lines.push(format!(
+            "<a href=\"tel:{}\">{}</a>",
+            esc(&phone.replace(' ', "")),
+            esc(phone),
+        ));
+    }
+    render_fact_raw(out, "Where", &lines);
+}
+
+fn render_booking_fact(
+    out: &mut String,
+    segment: Option<&Segment>,
+    extras: &ReservationExtras,
+    _value: &serde_json::Value,
+) {
+    let Some(seg) = segment else {
+        return;
+    };
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(number) = &seg.reservation_number {
+        lines.push(format!("Reference <code>{}</code>", esc(number)));
+    }
+    if let Some(provider) = &seg.provider {
+        lines.push(esc(provider));
+    }
+    if let Some(service) = seg.service_code() {
+        lines.push(format!("Service {}", esc(&service)));
+    }
+    if let Some(cabin) = &seg.cabin {
+        lines.push(esc(cabin));
+    }
+    if let Some(seat) = &seg.seat {
+        lines.push(esc(&seat_label(seat)));
+    }
+    if let Some(rooms) = room_label(seg) {
+        lines.push(esc(&rooms));
+    }
+    if let Some(number) = &extras.ticket_number {
+        lines.push(format!("Ticket {}", esc(number)));
+    }
+    render_fact_raw(out, "Booking", &lines);
+}
+
+fn render_who_fact(out: &mut String, segment: Option<&Segment>, extras: &ReservationExtras) {
+    let Some(seg) = segment else {
+        return;
+    };
+    let mut lines: Vec<String> = Vec::new();
+    if !seg.under_name.is_empty() {
+        lines.push(esc(&seg.under_name.join(", ")));
+    }
+    for email in [&extras.email, &extras.passenger_email] {
+        if let Some(email) = email
+            && !lines.iter().any(|l| l.contains(email.as_str()))
+        {
+            lines.push(format!(
+                "<a href=\"mailto:{}\">{}</a>",
+                esc(email),
+                esc(email),
+            ));
+        }
+    }
+    render_fact_raw(out, "Traveller", &lines);
+}
+
+fn render_price_fact(out: &mut String, segment: Option<&Segment>) {
+    let Some(seg) = segment else {
+        return;
+    };
+    if let Some(price) = &seg.price {
+        render_fact(out, "Price", &[price_label(price)]);
+    }
+}
+
+fn render_status_fact(out: &mut String, extras: &ReservationExtras) {
+    let mut lines: Vec<String> = Vec::new();
+    // Only surface a status that says something beyond "yes, this
+    // booking exists" - "Confirmed" is the default reading of any
+    // reservation on the page.
+    if let Some(status) = &extras.status
+        && !status.eq_ignore_ascii_case("Confirmed")
+    {
+        lines.push(esc(status));
+    }
+    if let Some(booked) = &extras.booking_time {
+        lines.push(format!("Booked on {}", esc(booked)));
+    }
+    render_fact_raw(out, "Status", &lines);
+}
+
+/// Render a fact row where lines are already-escaped HTML.
+fn render_fact_raw(out: &mut String, label: &str, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    let _ = write!(
+        out,
+        "<div><dt>{label}</dt><dd>{}</dd></div>",
+        lines.join("<br>"),
+    );
+}
+
+/// Render a fact row from plain (unescaped) values.
+fn render_fact(out: &mut String, label: &str, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    let escaped: Vec<String> = lines.iter().map(|l| esc(l)).collect();
+    render_fact_raw(out, label, &escaped);
+}
+
+fn render_action_links(out: &mut String, segment: Option<&Segment>, extras: &ReservationExtras) {
+    let mut links: Vec<(String, String)> = Vec::new();
+    if let Some(seg) = segment {
+        if let Some(url) = &seg.url {
+            links.push(("Manage booking".to_string(), url.clone()));
+        }
+        for action in &seg.actions {
+            let label = action.name.clone().unwrap_or_else(|| "Open".to_string());
+            links.push((label, action.url.clone()));
+        }
+    }
+    if let Some(url) = &extras.modify_url
+        && !links.iter().any(|(_, u)| u == url)
+    {
+        links.push(("Modify booking".to_string(), url.clone()));
+    }
+    if let Some(url) = &extras.cancel_url
+        && !links.iter().any(|(_, u)| u == url)
+    {
+        links.push(("Cancel booking".to_string(), url.clone()));
+    }
+    if let Some(url) = &extras.ticket_token {
+        links.push(("Download ticket".to_string(), url.clone()));
+    }
+    if links.is_empty() {
+        return;
+    }
+    out.push_str("<div class=action-links>");
+    for (label, url) in links {
+        let _ = write!(
+            out,
+            "<a class=action-link href=\"{}\" rel=noreferrer>{}</a>",
+            esc(&url),
+            esc(&label),
+        );
+    }
+    out.push_str("</div>");
+}
+
+/// True when `segment` shares its booking reference with the
+/// reservation at hand. Used to surface the other legs of a return or
+/// multi-passenger booking on the detail page.
+fn matches_reservation_number(segment: &Segment, value: &serde_json::Value) -> bool {
+    let Some(seg_ref) = &segment.reservation_number else {
+        return false;
+    };
+    let Some(here) = value.get("reservationNumber").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    seg_ref == here
+}
+
 /// `12 - 16 April 2026`, collapsing the parts the two dates share.
 fn date_range(start: NaiveDate, end: NaiveDate) -> String {
     if start == end {
@@ -1603,7 +2314,8 @@ padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-r
 .eta{color:var(--accent);font-size:.85rem}\
 .trips .eta{font-size:.8rem}\
 .trips .title{font-weight:600}\
-.trips .meta{color:var(--dim);font-size:.85rem}\
+.trips .meta{color:var(--dim);font-size:.85rem;display:flex;flex-direction:column;gap:.1rem}\
+.trips .others{font-size:.8rem}\
 .trips .kinds{display:flex;flex-wrap:wrap;gap:.3rem}\
 .chip{font-size:.75rem;padding:.1rem .45rem;border-radius:99px;background:var(--line);color:var(--dim)}\
 .timeline .day{margin-bottom:1.5rem}\
@@ -1659,6 +2371,29 @@ background:var(--bg);color:var(--fg);cursor:pointer}\
 button:hover{border-color:var(--accent)}\
 .danger button{border-color:#a5544a;color:#c06a5e}\
 .actions{display:flex;gap:.25rem;margin-top:.4rem}\
+.actions a.iconbtn{text-decoration:none}\
+.hero{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:6px;padding:1rem 1.15rem;margin:0 0 1.5rem}\
+.hero h1{margin:.1rem 0 .35rem}\
+.hero .kind-label{display:inline-block;font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);font-weight:600}\
+.hero .hero-date{margin:0;color:var(--dim)}\
+.hero.flight{border-left-color:#2f6fb2}\
+.hero.train{border-left-color:#4f9a5e}\
+.hero.bus{border-left-color:#b08a3a}\
+.hero.boat{border-left-color:#3f9aa8}\
+.hero.lodging{border-left-color:#9a6bb5}\
+.hero.event{border-left-color:#c2643f}\
+.hero.food{border-left-color:#bf5d76}\
+.facts{display:grid;grid-template-columns:7rem 1fr;gap:.35rem 1rem;margin:0 0 1.5rem}\
+.facts dt{color:var(--dim);font-size:.85rem;text-transform:uppercase;letter-spacing:.05em;font-weight:600}\
+.facts dd{margin:0;overflow-wrap:anywhere}\
+.facts div{display:contents}\
+.action-links{display:flex;flex-wrap:wrap;gap:.5rem;margin:0 0 1.5rem}\
+.action-link{display:inline-block;padding:.4rem .8rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--accent);text-decoration:none;font-size:.9rem}\
+.action-link:hover{border-color:var(--accent)}\
+.related{margin:0;font-size:.9rem}\
+.related li{margin:.15rem 0}\
+.raw-link{margin-top:2rem;color:var(--dim);font-size:.85rem}\
+.raw-link a{color:var(--dim)}\
 .popover{position:relative}\
 .iconbtn{display:inline-block;padding:.1rem .45rem;font-size:.9rem;line-height:1.2;color:var(--dim);background:none;border:1px solid transparent;border-radius:4px;cursor:pointer;user-select:none;list-style:none}\
 .iconbtn::-webkit-details-marker{display:none}\
@@ -1750,6 +2485,122 @@ mod tests {
         assert_eq!(normalise_base_path("tripmate"), "/tripmate");
         assert_eq!(normalise_base_path("/tripmate"), "/tripmate");
         assert_eq!(normalise_base_path("/tripmate/"), "/tripmate");
+    }
+
+    #[test]
+    fn address_lines_dedupe_and_order() {
+        // A short street address plus a distinct locality and region
+        // produces three separate lines.
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{
+                "streetAddress": "R. Do Lago 40 568",
+                "postalCode": "4890",
+                "addressLocality": "Veade",
+                "addressRegion": "Braga"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            address_lines(&value),
+            vec![
+                "R. Do Lago 40 568".to_string(),
+                "4890 Veade".to_string(),
+                "Braga".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn address_lines_skip_lines_already_in_street() {
+        // Booking.com sometimes packs the whole address into
+        // streetAddress; the locality below is already spelled out,
+        // so it doesn't earn its own line.
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{
+                "streetAddress": "R. Do Lago 40 568, 4890 Veade, Portugal",
+                "postalCode": "4890",
+                "addressLocality": "Veade",
+                "addressRegion": "Braga"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            address_lines(&value),
+            vec![
+                "R. Do Lago 40 568, 4890 Veade, Portugal".to_string(),
+                "Braga".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn extras_pulls_bus_stop_address_when_top_level_empty() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{
+                "@type": "BusReservation",
+                "reservationFor": {
+                    "departureBusStop": {
+                        "address": {
+                            "addressCountry": "ES",
+                            "addressLocality": "Donostia",
+                            "streetAddress": "Paseo 1"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let extras = ReservationExtras::from_json(&value);
+        assert_eq!(
+            extras.address_lines,
+            vec!["Paseo 1".to_string(), "Donostia".to_string()]
+        );
+        assert_eq!(extras.country.as_deref(), Some("ES"));
+    }
+
+    #[test]
+    fn reservation_status_label_trims_url_and_prefix() {
+        assert_eq!(
+            reservation_status_label("http://schema.org/ReservationConfirmed"),
+            "Confirmed"
+        );
+        assert_eq!(
+            reservation_status_label("https://schema.org/ReservationCancelled"),
+            "Cancelled"
+        );
+        // Non-URL passes through unchanged: some extractors emit the
+        // bare word already.
+        assert_eq!(reservation_status_label("Confirmed"), "Confirmed");
+    }
+
+    #[test]
+    fn duration_label_formats_hours_and_minutes() {
+        let mut seg = Segment {
+            source: String::new(),
+            kind: SegmentKind::Train,
+            reservation_number: None,
+            provider: None,
+            under_name: Vec::new(),
+            code: None,
+            provider_code: None,
+            start: crate::model::parse_timestamp("2026-09-07T18:04:00").unwrap(),
+            end: Some(crate::model::parse_timestamp("2026-09-07T22:32:00").unwrap()),
+            origin: None,
+            destination: None,
+            detail: None,
+            url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
+            actions: Vec::new(),
+        };
+        assert_eq!(duration_label(&seg).as_deref(), Some("4h 28m"));
+        seg.kind = SegmentKind::Lodging;
+        seg.start = crate::model::parse_timestamp("2026-08-09").unwrap();
+        seg.end = Some(crate::model::parse_timestamp("2026-08-14").unwrap());
+        assert_eq!(duration_label(&seg).as_deref(), Some("5 nights"));
     }
 
     #[test]
