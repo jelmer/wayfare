@@ -30,7 +30,7 @@ use anyhow::Result;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 
 use crate::config::Home;
-use crate::model::{Place, Segment, SegmentKind};
+use crate::model::{Coord, Place, Segment, SegmentKind};
 use crate::store::{Scan, Ticket};
 use crate::trips::{Field, Store, StoredTrip};
 
@@ -57,10 +57,18 @@ impl Default for Grouping {
 
 /// Grouping plus the home locations that turn "some segments close
 /// together" into "a trip away and back".
+///
+/// The optional `geocode` snapshot lets the merge pass reason about
+/// place proximity - two hotels within 50 km of each other count as
+/// the same city even when the extractor spelled them differently
+/// ("Prague" vs "Praha") or spelled neither at all. An empty
+/// snapshot (the default) leaves the merge pass to do nothing,
+/// matching the pre-coordinate behaviour.
 #[derive(Debug, Clone, Default)]
 pub struct Grouper {
     pub grouping: Grouping,
     pub home: Home,
+    pub geocode: crate::geocode::Snapshot,
 }
 
 /// A group of segments that happen together, with the tickets that
@@ -75,6 +83,10 @@ pub struct Trip {
     /// Home locations, so the trip can avoid naming itself after the
     /// place you left from or came back to.
     home: Home,
+    /// A snapshot of the geocode cache the trip was grouped with, so
+    /// `is_home` can resolve places by coordinate at title time. An
+    /// empty snapshot falls through to the substring rules.
+    geocode: crate::geocode::Snapshot,
     /// The stored record this trip came from, when it was read from
     /// the store rather than inferred. Its name and destinations
     /// override what would otherwise be guessed.
@@ -152,7 +164,8 @@ impl Trip {
     /// The non-home destinations the trip visited, in order. Lodging
     /// stops win when there are any *and they carry a locality* (a
     /// Boston hotel plus a San Francisco hotel yields both cities);
-    /// otherwise the trip is named by the travel arrivals.
+    /// otherwise the trip is named by whichever non-home travel
+    /// point is furthest from home.
     ///
     /// Only lodging places with a locality count: "Trip to Hotel
     /// Alegria" says less than "Trip to Lisbon" and the hotel is
@@ -176,10 +189,36 @@ impl Trip {
             return out;
         }
 
-        // No lodging with a locality: fall back to the travel
-        // arrivals, same rule as before (with home known, the last
-        // non-home arrival is the destination; without it, the
-        // first).
+        // No lodging: the destination is the non-home place furthest
+        // from home. Considers both origins and destinations of
+        // travel segments so a return-only trip (Harwich -> London,
+        // outbound missing from the archive) still names Harwich
+        // rather than home. Falls back to the last arrival when no
+        // coord resolves, so archives without geocode data name a
+        // trip roughly the way they used to.
+        let mut travel_places: Vec<&Place> = Vec::new();
+        for segment in self.segments.iter().filter(|s| s.kind.is_travel()) {
+            for place in [segment.origin.as_ref(), segment.destination.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|p| !self.is_home(p))
+            {
+                if !travel_places.iter().any(|existing| existing.same_as(place)) {
+                    travel_places.push(place);
+                }
+            }
+        }
+        if travel_places.is_empty() {
+            return Vec::new();
+        }
+        if let Some(furthest) = self.furthest_from_home(&travel_places) {
+            return vec![furthest];
+        }
+        // No coord resolved for anything, so we can't measure
+        // distance. Fall back to the previous rule: with home known,
+        // the last non-home arrival is the destination (the outbound
+        // legs of a multi-hop trip are just connections); without it,
+        // the first arrival is the most plausible name.
         let arrivals: Vec<&Place> = self
             .segments
             .iter()
@@ -187,9 +226,6 @@ impl Trip {
             .filter_map(|s| s.destination.as_ref())
             .filter(|p| !self.is_home(p))
             .collect();
-        if arrivals.is_empty() {
-            return Vec::new();
-        }
         let pick = match self.home.is_empty() {
             true => arrivals.first().copied(),
             false => arrivals.last().copied(),
@@ -197,8 +233,32 @@ impl Trip {
         pick.into_iter().collect()
     }
 
+    /// Whichever of `candidates` is furthest from any configured
+    /// home coordinate, by great-circle distance. Returns `None`
+    /// when no place resolves or when the trip has no home coords
+    /// to measure against.
+    fn furthest_from_home<'a>(&self, candidates: &[&'a Place]) -> Option<&'a Place> {
+        if self.home.coords.is_empty() {
+            return None;
+        }
+        candidates
+            .iter()
+            .filter_map(|place| {
+                let coord = crate::map::coord_of(place, &self.geocode)?;
+                let nearest_home = self
+                    .home
+                    .coords
+                    .iter()
+                    .map(|h| coord.distance_km(h))
+                    .fold(f64::INFINITY, f64::min);
+                Some((*place, nearest_home))
+            })
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(place, _)| place)
+    }
+
     fn is_home(&self, place: &Place) -> bool {
-        !self.home.is_empty() && self.home.matches(place)
+        !self.home.is_empty() && self.home.matches(place, &self.geocode)
     }
 
     /// Whether this trip was read from the store rather than inferred.
@@ -632,6 +692,7 @@ pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
             segments,
             tickets: trip_tickets,
             home: ctx.home.clone(),
+            geocode: ctx.geocode.clone(),
             stored: Some(stored.clone()),
         });
     }
@@ -725,7 +786,7 @@ pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip
         // yet. Either it belongs to a trip already on file - the
         // hotel that arrives days after the flight - or it is a trip
         // in its own right.
-        match absorbing_trip(store, trip) {
+        match absorbing_trip(store, trip, scan, ctx) {
             Some(id) => {
                 let mut updated = store.get(&id).cloned().expect("id came from the store");
                 updated.reservations.extend(sources);
@@ -760,13 +821,32 @@ pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip
 /// weeks after the flight land in the right place. Merely adjacent
 /// trips are left alone - deciding that two neighbouring trips are
 /// really one is the user's call, not the automation's.
-fn absorbing_trip(store: &Store, trip: &Trip) -> Option<String> {
+/// Which stored trip should absorb the newly-grouped `trip`, if any.
+///
+/// The new trip must fall inside the stored trip's dates - a lone
+/// hotel that arrived days after the flight and happens to fall on
+/// the same days as the trip's stored reservations. Merely
+/// overlapping by one shared endpoint isn't enough: a Prague flight
+/// that leaves the same day a Netherlands trip ends touches at one
+/// day but is a different journey.
+///
+/// A group carrying travel additionally requires the stored trip
+/// still to be open (no returning-home leg on file yet). Once
+/// sealed, later flights start their own journey; a return leg
+/// arriving later still extends its outbound because the outbound
+/// stored trip hasn't seen a home-return until then.
+fn absorbing_trip(store: &Store, trip: &Trip, scan: &Scan, ctx: &Grouper) -> Option<String> {
     let (start, end) = (trip.start_date(), trip.end_date());
-    store
+    let candidate = store
         .trips()
         .iter()
-        .find(|stored| stored.start <= end && start <= stored.end)
-        .map(|stored| stored.id.clone())
+        .find(|stored| stored.start <= start && end <= stored.end);
+    let stored = candidate?;
+    let has_travel = trip.segments.iter().any(|s| s.kind.is_travel());
+    if has_travel && stored_is_closed(stored, scan, &ctx.home, &ctx.geocode) {
+        return None;
+    }
+    Some(stored.id.clone())
 }
 
 /// The reservation files a trip's segments came from, deduplicated:
@@ -795,7 +875,26 @@ fn strays<'a>(
     // The same tolerance the grouper uses, so a booking joins a
     // stored trip exactly when it would have grouped with it had both
     // arrived together.
+    //
+    // Travel segments only absorb into stored trips that are still
+    // "open" - i.e., whose latest known segment isn't a leg arriving
+    // home. Once a trip has been sealed by a returning-home leg,
+    // adding a later flight to it would extend it into a second
+    // journey. A Prague flight leaving the day a Netherlands trip
+    // ends must not merge with the Netherlands trip; a return flight
+    // arriving after the outbound (before any home-return exists yet)
+    // still does the right thing.
+    //
+    // Stationary segments always absorb: a lone hotel booking is
+    // just a hotel, and if it fell inside a trip's dates it belongs
+    // there regardless of the trip's shape.
     let slack = ctx.grouping.max_gap;
+    let closed: BTreeSet<&str> = store
+        .trips()
+        .iter()
+        .filter(|t| stored_is_closed(t, scan, &ctx.home, &ctx.geocode))
+        .map(|t| t.id.as_str())
+        .collect();
     let mut out = Vec::new();
     for segment in scan.segments() {
         if claimed.contains(segment.source.as_str()) {
@@ -805,18 +904,50 @@ fn strays<'a>(
             segment.start.date(),
             segment.end.unwrap_or(segment.start).date(),
         );
-        if let Some(stored) = store
+        let candidate = store
             .trips()
             .iter()
-            .find(|t| t.start - slack <= end && start <= t.end + slack)
-        {
+            .find(|t| t.start - slack <= start && end <= t.end + slack);
+        if let Some(stored) = candidate {
+            if segment.kind.is_travel() && closed.contains(stored.id.as_str()) {
+                continue;
+            }
             out.push((segment, stored.id.clone()));
         }
     }
     out
 }
 
+/// Whether the stored trip's known segments look like a completed
+/// journey - the last-in-time is a leg arriving home. Once closed,
+/// [`strays`] refuses to fold a new travel segment into it.
+fn stored_is_closed(
+    stored: &StoredTrip,
+    scan: &Scan,
+    home: &Home,
+    geocode: &crate::geocode::Snapshot,
+) -> bool {
+    let mut segments: Vec<&Segment> = scan
+        .segments()
+        .filter(|s| stored.reservations.iter().any(|r| r == &s.source))
+        .collect();
+    segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
+    segments
+        .last()
+        .is_some_and(|s| returns_home(s, home, geocode))
+}
+
 /// Infer trips from the reservations no stored trip has claimed.
+///
+/// Runs in two passes. The first ([`split_into_groups`]) walks
+/// segments in time order and splits on strong signals - a long
+/// quiet gap, a leg arriving home, a leg leaving home. The second
+/// ([`merge_over_split_groups`], soon to be added) stitches adjacent
+/// groups back together when there is evidence they belong to the
+/// same trip. Splitting-then-merging is more forgiving of archives
+/// with missing legs: a hotel with no flights around it, an
+/// unpaired Eurostar arrival, an outbound flight that lost its
+/// return.
 fn infer(
     scan: &Scan,
     ctx: &Grouper,
@@ -833,74 +964,341 @@ fn infer(
     // there rather than interleave arbitrarily.
     segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
 
-    let opts = ctx.grouping;
-    let home = &ctx.home;
-    let mut groups: Vec<Vec<Segment>> = Vec::new();
-    // End of the group being built, so a long stay keeps the trip open
-    // for its whole duration.
-    let mut open_until: Option<DateTime<Utc>> = None;
-    // Set once a segment has arrived home: the trip is over, and the
-    // next segment starts a new one however soon it follows.
-    let mut closed = false;
-
-    for segment in segments {
-        let start = segment.start.instant();
-        let segment_end = segment.end.unwrap_or(segment.start).instant().max(start);
-        let within_gap = open_until.is_some_and(|end| start - end <= opts.max_gap);
-
-        // A leg coming home belongs to the trip it ends: a fortnight
-        // abroad is one trip, not an outbound trip and a stray flight
-        // back. But this only applies while the trip's tail is still
-        // recent - a Eurostar today shouldn't merge with a group that
-        // ended a month ago in the home city (which would happen when
-        // the outbound leg is missing from the archive). Bound it at
-        // `HOME_ATTACH_WINDOW` past the group end. Departing home is
-        // the mirror image: it starts a new trip even if the last one
-        // only ended yesterday.
-        let returning = returns_home(&segment, home) && !leaves_home(&segment, home);
-        let within_home_window = open_until.is_some_and(|end| start - end <= HOME_ATTACH_WINDOW);
-        let continues = if closed {
-            false
-        } else if returning {
-            !groups.is_empty() && within_home_window
-        } else if leaves_home(&segment, home) {
-            false
-        } else {
-            within_gap
-        };
-
-        if !continues {
-            groups.push(Vec::new());
-        }
-        let group = groups.last_mut().expect("group exists");
-        closed = returns_home(&segment, home);
-        group.push(segment);
-        // Grouping "keep-open" is deliberately generous: it extends
-        // `max_gap` past a segment's end, so a hotel that ends on Jul
-        // 7 still bridges to a train on Jul 11 (4 days). Without this,
-        // a trip whose middle is quiet - hotel then a rest day then
-        // the return leg - splits on the last day of the stay.
-        let effective_end = segment_end + opts.max_gap;
-        open_until = Some(match (continues, open_until) {
-            (true, Some(end)) => end.max(effective_end),
-            _ => effective_end,
-        });
-    }
+    let groups = split_into_groups(segments, &ctx.grouping, &ctx.home, &ctx.geocode);
+    let groups = merge_by_proximity(groups, &ctx.grouping, &ctx.geocode);
 
     groups
         .into_iter()
-        .filter(|g| opts.include_stationary || g.iter().any(|s| s.kind.is_travel()))
+        .filter(|g| ctx.grouping.include_stationary || g.iter().any(|s| s.kind.is_travel()))
         .map(|segments| {
             let trip_tickets = collect_tickets(&segments, tickets);
             Trip {
                 id: String::new(),
                 segments,
                 tickets: trip_tickets,
-                home: home.clone(),
+                home: ctx.home.clone(),
+                geocode: ctx.geocode.clone(),
                 stored: None,
             }
         })
         .collect()
+}
+
+/// First pass: walk `segments` in time order and split them into
+/// candidate groups whenever there's a strong reason to. Delegates
+/// each per-segment decision to [`decide_split`] so the reasons are
+/// named and testable in isolation.
+///
+/// `segments` must already be sorted by start (then by end); [`infer`]
+/// is the only caller and enforces that.
+fn split_into_groups(
+    segments: Vec<Segment>,
+    opts: &Grouping,
+    home: &Home,
+    geocode: &crate::geocode::Snapshot,
+) -> Vec<Vec<Segment>> {
+    let mut groups: Vec<Vec<Segment>> = Vec::new();
+    let mut running: Option<Running> = None;
+
+    for segment in segments {
+        let decision = decide_split(&segment, running.as_ref(), opts, home, geocode);
+        if decision.starts_new_group {
+            groups.push(Vec::new());
+            running = Some(Running::default());
+        }
+        let group = groups.last_mut().expect("first segment starts a group");
+        let state = running.as_mut().expect("state initialised alongside group");
+        state.observe(&segment, opts, home, geocode);
+        group.push(segment);
+    }
+
+    groups
+}
+
+/// The state the split loop carries from segment to segment. Kept
+/// explicit so [`decide_split`] can be a pure function of
+/// `(segment, running, opts, home)` and unit-tested without side
+/// effects.
+#[derive(Debug, Default, Clone, Copy)]
+struct Running {
+    /// Latest instant the current group is still considered "open"
+    /// for a following segment to attach without a split. A long
+    /// stay keeps this well past the stay's end so a quiet middle
+    /// day doesn't split the trip.
+    open_until: Option<DateTime<Utc>>,
+    /// Set once the current group has definitively ended - a leg
+    /// arriving home. The next segment starts a new group however
+    /// soon it follows.
+    closed: bool,
+}
+
+impl Running {
+    /// Extend the running state to reflect `segment` having been
+    /// added to the current group.
+    fn observe(
+        &mut self,
+        segment: &Segment,
+        opts: &Grouping,
+        home: &Home,
+        geocode: &crate::geocode::Snapshot,
+    ) {
+        let segment_end = segment
+            .end
+            .unwrap_or(segment.start)
+            .instant()
+            .max(segment.start.instant());
+        // Grouping "keep-open" is deliberately generous: it extends
+        // `max_gap` past a segment's end, so a hotel that ends on
+        // Jul 7 still bridges to a train on Jul 11 (4 days).
+        // Without this, a trip whose middle is quiet - hotel then a
+        // rest day then the return leg - splits on the last day of
+        // the stay.
+        let effective_end = segment_end + opts.max_gap;
+        self.open_until = Some(match self.open_until {
+            Some(end) => end.max(effective_end),
+            None => effective_end,
+        });
+        // Home closes the group; anything that reaches this point has
+        // been decided in `decide_split` already, but observing it
+        // here keeps the state authoritative in one place.
+        self.closed = self.closed || returns_home(segment, home, geocode);
+    }
+}
+
+/// One per-segment decision from [`split_into_groups`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitDecision {
+    starts_new_group: bool,
+    #[allow(dead_code)] // read by tests and by future merge-pass logging
+    reason: SplitReason,
+}
+
+/// Why the split pass decided (or didn't decide) to break a group
+/// before this segment. Named so the merge pass and tests can talk
+/// about the same rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitReason {
+    /// The current segment continues the running group.
+    Continue,
+    /// First segment overall, or the running group has been closed
+    /// by a home arrival.
+    NoRunningGroup,
+    /// The running group has already ended - a leg brought us home.
+    PreviousClosed,
+    /// A leg leaving home starts a new trip, even if the last one
+    /// only ended yesterday.
+    LeavesHome,
+    /// The gap between the running group's end and this segment
+    /// exceeds [`Grouping::max_gap`].
+    GapTooLong,
+    /// A leg arriving home would normally attach to the running
+    /// group, but the group's tail is too stale (see
+    /// [`HOME_ATTACH_WINDOW`]) - probably the outbound leg is
+    /// missing from the archive.
+    StaleHomeArrival,
+}
+
+/// The pure per-segment split decision.
+///
+/// Split if any of the rules fires; otherwise continue the running
+/// group. Order matters when several fire at once - the most
+/// specific reason wins so it reads correctly in traces.
+fn decide_split(
+    segment: &Segment,
+    running: Option<&Running>,
+    opts: &Grouping,
+    home: &Home,
+    geocode: &crate::geocode::Snapshot,
+) -> SplitDecision {
+    let Some(state) = running else {
+        return SplitDecision {
+            starts_new_group: true,
+            reason: SplitReason::NoRunningGroup,
+        };
+    };
+    if state.closed {
+        return SplitDecision {
+            starts_new_group: true,
+            reason: SplitReason::PreviousClosed,
+        };
+    }
+    let returning = returns_home(segment, home, geocode) && !leaves_home(segment, home, geocode);
+    if returning {
+        // Arriving home extends the current group only while its
+        // tail is recent. Departing home falls through to the
+        // `leaves_home` rule below because it's a stronger signal.
+        let within_home_window = state
+            .open_until
+            .is_some_and(|end| segment.start.instant() - end <= HOME_ATTACH_WINDOW);
+        return match within_home_window {
+            true => SplitDecision {
+                starts_new_group: false,
+                reason: SplitReason::Continue,
+            },
+            false => SplitDecision {
+                starts_new_group: true,
+                reason: SplitReason::StaleHomeArrival,
+            },
+        };
+    }
+    if leaves_home(segment, home, geocode) {
+        return SplitDecision {
+            starts_new_group: true,
+            reason: SplitReason::LeavesHome,
+        };
+    }
+    let within_gap = state
+        .open_until
+        .is_some_and(|end| segment.start.instant() - end <= opts.max_gap);
+    match within_gap {
+        true => SplitDecision {
+            starts_new_group: false,
+            reason: SplitReason::Continue,
+        },
+        false => SplitDecision {
+            starts_new_group: true,
+            reason: SplitReason::GapTooLong,
+        },
+    }
+}
+
+/// Second pass: stitch adjacent groups back together when their
+/// stationary places are close enough on the map to look like one
+/// trip. The split pass is deliberately conservative because it only
+/// looks one segment ahead; this pass reads whole-group evidence.
+///
+/// Only proximity matters here. Two adjacent groups merge when any
+/// stationary place in one is within [`MERGE_RADIUS_KM`] of any
+/// stationary place in the other, using coordinates the extractor
+/// carried, the bundled `airport-data` set, or the geocode cache
+/// (in that order). No coordinates on either side means no merge -
+/// we don't guess.
+///
+/// Bounded in time so two unrelated trips to the same city months
+/// apart stay separate.
+///
+/// Runs to a fixed point: after merging once, the rules are checked
+/// again in case that merge exposed a new pair.
+fn merge_by_proximity(
+    mut groups: Vec<Vec<Segment>>,
+    opts: &Grouping,
+    geocode: &crate::geocode::Snapshot,
+) -> Vec<Vec<Segment>> {
+    let mut merged_any = true;
+    while merged_any {
+        merged_any = false;
+        let mut i = 0;
+        while i + 1 < groups.len() {
+            if should_merge(&groups[i], &groups[i + 1], opts, geocode) {
+                let follower = groups.remove(i + 1);
+                groups[i].extend(follower);
+                // Both halves were already in start order and the
+                // second half starts after the first, so no re-sort
+                // is needed.
+                merged_any = true;
+                // Don't advance i - the newly-merged group might
+                // absorb the next one too.
+            } else {
+                i += 1;
+            }
+        }
+    }
+    groups
+}
+
+/// How close two stationary places have to be (in km) to count as
+/// the same city for merge purposes. Wide enough to catch an
+/// airport and its city centre (Prague vs PRG is about 15 km,
+/// London Heathrow to central London is about 25 km) but narrow
+/// enough that separate cities in a dense region stay separate
+/// (Amsterdam and Utrecht are 40 km apart).
+const MERGE_RADIUS_KM: f64 = 50.0;
+
+/// The gap between two groups within which the merge pass is
+/// willing to reunite them at all. Groups further apart than this in
+/// time are always kept separate, no matter how close their
+/// stationary places are - two Rotterdam trips six months apart
+/// aren't one trip.
+const MERGE_TIME_WINDOW: Duration = Duration::days(14);
+
+/// Whether the two adjacent groups look like fragments of one trip
+/// under the [`merge_by_proximity`] rules.
+fn should_merge(
+    left: &[Segment],
+    right: &[Segment],
+    _opts: &Grouping,
+    geocode: &crate::geocode::Snapshot,
+) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let right_start = right[0].start.instant();
+    let left_end = last_end(left);
+    if right_start - left_end > MERGE_TIME_WINDOW {
+        return false;
+    }
+    shares_a_nearby_place(left, right, geocode)
+}
+
+/// Whether the two groups have any pair of stationary places whose
+/// coordinates come within [`MERGE_RADIUS_KM`] of each other. Only
+/// stationary segments (lodging, event, food) count - a shared
+/// transit airport isn't evidence you were "in" the city.
+fn shares_a_nearby_place(
+    left: &[Segment],
+    right: &[Segment],
+    geocode: &crate::geocode::Snapshot,
+) -> bool {
+    let left_coords: Vec<Coord> = stationary_coords(left, geocode);
+    let right_coords: Vec<Coord> = stationary_coords(right, geocode);
+    for l in &left_coords {
+        for r in &right_coords {
+            if haversine_km(l.lat, l.lon, r.lat, r.lon) <= MERGE_RADIUS_KM {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The resolved coordinates of every stationary place in `group`
+/// that we can place on a map. Places without a coordinate drop out;
+/// travel origins/destinations are excluded because passing through
+/// an airport isn't evidence of being in that city.
+fn stationary_coords(group: &[Segment], geocode: &crate::geocode::Snapshot) -> Vec<Coord> {
+    let mut out: Vec<Coord> = Vec::new();
+    for segment in group {
+        if segment.kind.is_travel() {
+            continue;
+        }
+        if let Some(place) = segment.origin.as_ref()
+            && let Some(coord) = crate::map::coord_of(place, geocode)
+        {
+            out.push(coord);
+        }
+    }
+    out
+}
+
+/// Last instant covered by `group` (a segment's end, or its start
+/// if it has none). Panics on empty; callers filter.
+fn last_end(group: &[Segment]) -> DateTime<Utc> {
+    group
+        .iter()
+        .map(|s| s.end.unwrap_or(s.start).instant().max(s.start.instant()))
+        .max()
+        .expect("group is non-empty")
+}
+
+/// Great-circle distance between two `(lat, lon)` pairs in degrees,
+/// in km. Duplicated from `stats.rs` for now; see [`crate::stats`].
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6371.0_f64;
+    let (phi1, phi2) = (lat1.to_radians(), lat2.to_radians());
+    let dphi = (lat2 - lat1).to_radians();
+    let dlambda = (lon2 - lon1).to_radians();
+    let a = (dphi / 2.0).sin().powi(2) + phi1.cos() * phi2.cos() * (dlambda / 2.0).sin().powi(2);
+    2.0 * r * a.sqrt().asin()
 }
 
 /// Whether this segment ends the trip by bringing you home.
@@ -908,22 +1306,25 @@ fn infer(
 /// Only travel counts: a hotel or a dinner in your own city doesn't
 /// end anything, and a trip that starts at home would otherwise close
 /// on its own first leg.
-fn returns_home(segment: &Segment, home: &Home) -> bool {
+fn returns_home(segment: &Segment, home: &Home, geocode: &crate::geocode::Snapshot) -> bool {
     if home.is_empty() || !segment.kind.is_travel() {
         return false;
     }
     segment
         .destination
         .as_ref()
-        .is_some_and(|p| home.matches(p))
+        .is_some_and(|p| home.matches(p, geocode))
 }
 
 /// Whether this segment sets out from home, which starts a trip.
-fn leaves_home(segment: &Segment, home: &Home) -> bool {
+fn leaves_home(segment: &Segment, home: &Home, geocode: &crate::geocode::Snapshot) -> bool {
     if home.is_empty() || !segment.kind.is_travel() {
         return false;
     }
-    segment.origin.as_ref().is_some_and(|p| home.matches(p))
+    segment
+        .origin
+        .as_ref()
+        .is_some_and(|p| home.matches(p, geocode))
 }
 
 /// Index tickets by the booking reference in their sidecar. Tickets
@@ -1030,6 +1431,7 @@ pub fn default_id(source: &Trip, segments: &[&Segment], existing: &[Trip]) -> St
         segments: segments.iter().map(|s| (*s).clone()).collect(),
         tickets: Vec::new(),
         home: source.home.clone(),
+        geocode: source.geocode.clone(),
         stored: None,
     };
     let destination = stand_in
@@ -1183,6 +1585,7 @@ pub fn suggested_for(item: &Unfiled, home: &Home, existing: &[Trip]) -> Suggeste
         segments: item.segments.clone(),
         tickets: Vec::new(),
         home: home.clone(),
+        geocode: crate::geocode::Snapshot::default(),
         stored: None,
     };
     let title = stand_in.destination().map(|d| format!("Trip to {d}"));
@@ -1284,6 +1687,7 @@ mod tests {
             price: None,
             num_adults: None,
             num_rooms: None,
+            actions: Vec::new(),
         }
     }
 
@@ -1310,6 +1714,7 @@ mod tests {
             price: None,
             num_adults: None,
             num_rooms: None,
+            actions: Vec::new(),
         }
     }
 
@@ -1825,6 +2230,7 @@ mod tests {
             home: Home {
                 locations: locations.iter().map(|s| s.to_string()).collect(),
                 codes: codes.iter().map(|s| s.to_string()).collect(),
+                coords: Vec::new(),
             },
             ..Grouper::default()
         }
@@ -2026,6 +2432,68 @@ mod tests {
         assert_eq!(trip.title(), "Trip to Utrecht");
     }
 
+    /// A trip whose only segment is a return leg from a faraway
+    /// port should be named after where it came from, not the home
+    /// station it arrives at. Reproduces the case where an outbound
+    /// leg is missing from the archive and only the return is on
+    /// file.
+    #[test]
+    fn a_return_only_trip_names_the_furthest_place() {
+        // Home coords for London.
+        let home_coord = crate::model::Coord {
+            lat: 51.5074,
+            lon: -0.1278,
+        };
+        // A single train from Harwich to London Liverpool Street
+        // (both non-lodging). Harwich is far; Liverpool Street is
+        // home. Neither carries a coord in the JSON, but we seed the
+        // geocode Snapshot with Harwich's coord so the "furthest"
+        // rule can measure the distance.
+        let mut train = travel(
+            "T",
+            "Harwich International",
+            "London Liverpool Street",
+            "2024-05-09T06:33:00Z",
+            "2024-05-09T08:00:00Z",
+        );
+        train.kind = SegmentKind::Train;
+        // Harwich is ~110km east of London.
+        train.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.9472,
+            lon: 1.2560,
+        });
+        // The destination is home; matched by locality substring.
+
+        let scan = scan_of(vec![train], Vec::new());
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            home: Home {
+                locations: vec!["London".to_string()],
+                codes: vec![],
+                // Pre-resolved home coord, as if with_resolved_coords
+                // had run against a warm cache.
+                coords: vec![home_coord],
+            },
+            geocode: crate::geocode::Snapshot::default(),
+        };
+        let trips = group(&scan, &ctx);
+        assert_eq!(trips.len(), 1);
+        // Should name the trip after Harwich, not the home
+        // Liverpool Street destination.
+        let title = trips[0].title();
+        assert!(
+            title.contains("Harwich"),
+            "expected the trip to name Harwich, got {title:?}"
+        );
+        assert!(
+            !title.contains("Liverpool"),
+            "trip shouldn't name a home station: {title:?}"
+        );
+    }
+
     /// One city reaches the data under many names, so a home location
     /// matches as a substring.
     #[test]
@@ -2033,7 +2501,9 @@ mod tests {
         let home = Home {
             locations: vec!["London".to_string()],
             codes: Vec::new(),
+            coords: Vec::new(),
         };
+        let snap = crate::geocode::Snapshot::default();
         for spelling in [
             "London St Pancras Int'l",
             "London Kings Cross",
@@ -2044,13 +2514,13 @@ mod tests {
                 name: Some(spelling.to_string()),
                 ..Default::default()
             };
-            assert!(home.matches(&place), "should match {spelling:?}");
+            assert!(home.matches(&place, &snap), "should match {spelling:?}");
         }
         let away = Place {
             name: Some("Paris Nord".to_string()),
             ..Default::default()
         };
-        assert!(!home.matches(&away));
+        assert!(!home.matches(&away, &snap));
     }
 
     /// A code is matched whole: as a substring "LGW" would hit
@@ -2060,18 +2530,20 @@ mod tests {
         let home = Home {
             locations: Vec::new(),
             codes: vec!["LGW".to_string()],
+            coords: Vec::new(),
         };
+        let snap = crate::geocode::Snapshot::default();
         let gatwick = Place {
             code: Some("LGW".to_string()),
             ..Default::default()
         };
-        assert!(home.matches(&gatwick));
+        assert!(home.matches(&gatwick, &snap));
 
         let other = Place {
             name: Some("LGWX Terminal".to_string()),
             ..Default::default()
         };
-        assert!(!home.matches(&other));
+        assert!(!home.matches(&other, &snap));
     }
 
     /// A hotel or dinner in your own city doesn't end a trip - only
@@ -2531,6 +3003,7 @@ mod tests {
                 segments: Vec::new(),
                 tickets: Vec::new(),
                 home: Home::default(),
+                geocode: crate::geocode::Snapshot::default(),
                 stored: None,
             },
             Trip {
@@ -2538,6 +3011,7 @@ mod tests {
                 segments: Vec::new(),
                 tickets: Vec::new(),
                 home: Home::default(),
+                geocode: crate::geocode::Snapshot::default(),
                 stored: None,
             },
         ];
@@ -2739,6 +3213,7 @@ mod tests {
             segments: vec![out, onward],
             tickets: Vec::new(),
             home: Home::default(),
+            geocode: crate::geocode::Snapshot::default(),
             stored: None,
         };
         assert!(trip.layover_before(0).is_none());
@@ -2770,6 +3245,7 @@ mod tests {
             segments: vec![a, b],
             tickets: Vec::new(),
             home: Home::default(),
+            geocode: crate::geocode::Snapshot::default(),
             stored: None,
         };
         assert!(trip.layover_before(1).is_none());
@@ -2799,6 +3275,7 @@ mod tests {
             segments: vec![out, hotel, back],
             tickets: Vec::new(),
             home: Home::default(),
+            geocode: crate::geocode::Snapshot::default(),
             stored: None,
         };
         assert!(trip.layover_before(2).is_none());
@@ -2827,6 +3304,7 @@ mod tests {
             segments: vec![out, onward],
             tickets: Vec::new(),
             home: Home::default(),
+            geocode: crate::geocode::Snapshot::default(),
             stored: None,
         };
         assert!(trip.layover_before(1).is_none());
@@ -3113,5 +3591,442 @@ mod tests {
         let ranked = suggest_trips_for(&item, &trips);
         // May trip first (3 days away), October second (~4 months).
         assert!(ranked[0].start_date() < NaiveDate::from_ymd_opt(2026, 6, 1).unwrap());
+    }
+
+    /// The first segment ever seen has nothing to attach to.
+    #[test]
+    fn decide_split_starts_the_first_group() {
+        let seg = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let out = decide_split(
+            &seg,
+            None,
+            &Grouping::default(),
+            &Home::default(),
+            &crate::geocode::Snapshot::default(),
+        );
+        assert_eq!(out.reason, SplitReason::NoRunningGroup);
+        assert!(out.starts_new_group);
+    }
+
+    /// Once a leg has arrived home, the running state is closed and
+    /// the next segment always starts a new group.
+    #[test]
+    fn decide_split_closed_previous_always_splits() {
+        let seg = travel(
+            "A",
+            "AMS",
+            "BER",
+            "2026-05-15T08:00:00Z",
+            "2026-05-15T10:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::hours(1)),
+            closed: true,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &home_of(&["AMS"], &[]).home,
+            &crate::geocode::Snapshot::default(),
+        );
+        assert_eq!(out.reason, SplitReason::PreviousClosed);
+        assert!(out.starts_new_group);
+    }
+
+    /// Departing home starts a new trip even when the last one only
+    /// just ended.
+    #[test]
+    fn decide_split_leaving_home_starts_a_new_trip() {
+        let seg = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-15T08:00:00Z",
+            "2026-05-15T10:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::hours(1)),
+            closed: false,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &home_of(&["AMS"], &[]).home,
+            &crate::geocode::Snapshot::default(),
+        );
+        assert_eq!(out.reason, SplitReason::LeavesHome);
+        assert!(out.starts_new_group);
+    }
+
+    /// A short quiet stretch (under max_gap) between two away
+    /// segments doesn't split.
+    #[test]
+    fn decide_split_within_the_gap_continues() {
+        let seg = travel(
+            "A",
+            "LIS",
+            "OPO",
+            "2026-05-16T09:00:00Z",
+            "2026-05-16T10:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::hours(4)),
+            closed: false,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &Home::default(),
+            &crate::geocode::Snapshot::default(),
+        );
+        assert_eq!(out.reason, SplitReason::Continue);
+        assert!(!out.starts_new_group);
+    }
+
+    /// Beyond max_gap the split is triggered by the quiet stretch.
+    #[test]
+    fn decide_split_beyond_the_gap_splits() {
+        let seg = travel(
+            "A",
+            "LIS",
+            "OPO",
+            "2026-06-16T09:00:00Z",
+            "2026-06-16T10:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::days(30)),
+            closed: false,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &Home::default(),
+            &crate::geocode::Snapshot::default(),
+        );
+        assert_eq!(out.reason, SplitReason::GapTooLong);
+        assert!(out.starts_new_group);
+    }
+
+    /// A returning-home leg extends a still-warm group.
+    #[test]
+    fn decide_split_returning_home_continues_a_warm_group() {
+        let seg = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-05-17T18:00:00Z",
+            "2026-05-17T20:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::hours(6)),
+            closed: false,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &home_of(&["AMS"], &[]).home,
+            &crate::geocode::Snapshot::default(),
+        );
+        assert_eq!(out.reason, SplitReason::Continue);
+        assert!(!out.starts_new_group);
+    }
+
+    /// A Netherlands trip followed by a Prague trip in the same
+    /// week shouldn't collapse into one, even without a home leg
+    /// between them. Reproduces the false merge seen on the deployed
+    /// data (Krumlov trip absorbing two Almere/Holtmühle hotels).
+    #[test]
+    fn a_dutch_trip_then_a_czech_one_stays_split() {
+        // Netherlands hotels (Almere and Venlo), coordinates seeded
+        // by hand so the test doesn't depend on the geocode cache.
+        let mut hotel_nl_1 = stay(
+            "N1",
+            "Bastion Hotel Almere",
+            "2024-04-29T14:00:00",
+            "2024-04-30T12:00:00",
+        );
+        hotel_nl_1.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 52.376,
+            lon: 5.221,
+        });
+        let mut hotel_nl_2 = stay(
+            "N2",
+            "Bilderberg Château Holtmühle",
+            "2024-05-02T15:00:00",
+            "2024-05-03T11:00:00",
+        );
+        hotel_nl_2.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.379,
+            lon: 6.104,
+        });
+
+        // Czech hotel with a Prague coordinate.
+        let mut hotel_cz = stay(
+            "C1",
+            "Congress & Wellness Hotel Olsanka",
+            "2024-05-09T14:00:00",
+            "2024-05-11T00:00:00",
+        );
+        hotel_cz.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 50.079,
+            lon: 14.454,
+        });
+
+        // Return-home train from Harwich to London (home). Fires the
+        // split pass's PreviousClosed rule at the Prague hotel.
+        let mut train_home = travel(
+            "T",
+            "Harwich",
+            "London Liverpool Street",
+            "2024-05-09T06:33:00Z",
+            "2024-05-09T08:00:00Z",
+        );
+        train_home.kind = SegmentKind::Train;
+
+        let scan = scan_of(
+            vec![hotel_nl_1, hotel_nl_2, train_home, hotel_cz],
+            Vec::new(),
+        );
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            home: Home {
+                locations: vec!["London".to_string()],
+                codes: vec!["LHR".to_string()],
+                coords: Vec::new(),
+            },
+            geocode: crate::geocode::Snapshot::default(),
+        };
+        let trips = group(&scan, &ctx);
+        assert!(
+            trips.len() >= 2,
+            "Netherlands and Czech trips should stay separate, got {} trip(s)",
+            trips.len(),
+        );
+    }
+
+    /// A Rotterdam hotel and a Rotterdam-arriving train days later
+    /// merge on shared coordinates - the split pass fragmented them
+    /// because of the intervening quiet stretch, and the merge pass
+    /// stitches them back on the map-proximity rule.
+    #[test]
+    fn a_shared_city_merges_on_coordinates() {
+        let mut hotel = stay(
+            "H",
+            "Rotterdam Hotel",
+            "2026-05-14T15:00:00",
+            "2026-05-16T11:00:00",
+        );
+        hotel.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.925,
+            lon: 4.469,
+        });
+
+        // A train days later arriving at Rotterdam via its IATA-coded
+        // airport (RTM). airport-data resolves that to Rotterdam
+        // The Hague Airport, ~5 km from central Rotterdam.
+        let mut train = travel(
+            "T",
+            "AMS",
+            "RTM",
+            "2026-05-19T09:00:00Z",
+            "2026-05-19T10:00:00Z",
+        );
+        train.kind = SegmentKind::Train;
+
+        let scan = scan_of(vec![hotel, train], Vec::new());
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            ..Grouper::default()
+        };
+        let trips = group(&scan, &ctx);
+        assert_eq!(
+            trips.len(),
+            1,
+            "shared-city merge should collapse to one trip"
+        );
+    }
+
+    /// Regression for the Krakow deploy: a Netherlands hotel run
+    /// followed by a return home followed by a Prague flight the
+    /// same day. `persist`'s absorb rule used to fold the Prague
+    /// trip into the Netherlands one on the day-overlap alone. The
+    /// tightened rule only absorbs stationary strays, so a
+    /// travel-carrying new trip stays separate.
+    #[test]
+    fn persist_does_not_absorb_a_travelling_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let ctx = Grouper {
+            home: Home {
+                locations: vec!["London".to_string()],
+                codes: vec!["LHR".to_string()],
+                coords: Vec::new(),
+            },
+            ..Grouper::default()
+        };
+
+        // First run: only the Netherlands hotels + train home.
+        // Groups into one trip and stores it.
+        let mut nl_train = travel(
+            "T",
+            "Harwich",
+            "London Liverpool Street",
+            "2024-05-09T06:33:00Z",
+            "2024-05-09T08:00:00Z",
+        );
+        nl_train.kind = SegmentKind::Train;
+        let scan1 = scan_of(
+            vec![
+                stay(
+                    "N1",
+                    "Bastion Almere",
+                    "2024-04-29T14:00:00",
+                    "2024-04-30T12:00:00",
+                ),
+                stay(
+                    "N2",
+                    "Holtmuhle",
+                    "2024-05-02T15:00:00",
+                    "2024-05-03T11:00:00",
+                ),
+                nl_train,
+            ],
+            Vec::new(),
+        );
+        let trips = persist(&scan1, &ctx, &mut store).unwrap();
+        assert_eq!(trips.len(), 1, "one Netherlands trip after first run");
+
+        // Second run: adds a Prague flight+bus arriving May 9-11.
+        // Under the old rule these dates overlap the stored NL
+        // trip so they'd get folded in. Under the new rule the
+        // Prague pair carries travel, so absorption is refused and
+        // the Prague pair becomes its own trip.
+        let mut bus = travel(
+            "B",
+            "Prague",
+            "Krumlov",
+            "2024-05-11T11:25:00Z",
+            "2024-05-11T14:15:00Z",
+        );
+        bus.kind = SegmentKind::Bus;
+        let scan2 = scan_of(
+            vec![
+                stay(
+                    "N1",
+                    "Bastion Almere",
+                    "2024-04-29T14:00:00",
+                    "2024-04-30T12:00:00",
+                ),
+                stay(
+                    "N2",
+                    "Holtmuhle",
+                    "2024-05-02T15:00:00",
+                    "2024-05-03T11:00:00",
+                ),
+                travel(
+                    "T",
+                    "Harwich",
+                    "London Liverpool Street",
+                    "2024-05-09T06:33:00Z",
+                    "2024-05-09T08:00:00Z",
+                ),
+                travel(
+                    "BA",
+                    "LHR",
+                    "PRG",
+                    "2024-05-09T20:00:00Z",
+                    "2024-05-09T23:00:00Z",
+                ),
+                bus,
+            ],
+            Vec::new(),
+        );
+        let trips = persist(&scan2, &ctx, &mut store).unwrap();
+        assert!(
+            trips.len() >= 2,
+            "the Prague trip should not be absorbed; got {} trip(s)",
+            trips.len(),
+        );
+    }
+
+    /// Two Rotterdam hotels seven months apart don't merge, even
+    /// with identical coordinates. The MERGE_TIME_WINDOW bound
+    /// stops far-apart trips collapsing.
+    #[test]
+    fn far_apart_shared_cities_do_not_merge() {
+        let mut hotel_may = stay(
+            "H1",
+            "Rotterdam Hotel",
+            "2026-05-14T15:00:00",
+            "2026-05-16T11:00:00",
+        );
+        hotel_may.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.925,
+            lon: 4.469,
+        });
+        let mut hotel_dec = stay(
+            "H2",
+            "Rotterdam Hotel",
+            "2026-12-14T15:00:00",
+            "2026-12-16T11:00:00",
+        );
+        hotel_dec.origin.as_mut().unwrap().coord = Some(crate::model::Coord {
+            lat: 51.925,
+            lon: 4.469,
+        });
+
+        let scan = scan_of(vec![hotel_may, hotel_dec], Vec::new());
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            ..Grouper::default()
+        };
+        let trips = group(&scan, &ctx);
+        assert_eq!(trips.len(), 2, "seven-month gap should stay split");
+    }
+
+    /// A returning-home leg attached to a group whose tail is too
+    /// stale (a month+) means the outbound is missing; split.
+    #[test]
+    fn decide_split_stale_home_arrival_splits() {
+        let seg = travel(
+            "A",
+            "LIS",
+            "AMS",
+            "2026-06-17T18:00:00Z",
+            "2026-06-17T20:00:00Z",
+        );
+        let state = Running {
+            open_until: Some(seg.start.instant() - chrono::Duration::days(45)),
+            closed: false,
+        };
+        let out = decide_split(
+            &seg,
+            Some(&state),
+            &Grouping::default(),
+            &home_of(&["AMS"], &[]).home,
+            &crate::geocode::Snapshot::default(),
+        );
+        assert_eq!(out.reason, SplitReason::StaleHomeArrival);
+        assert!(out.starts_new_group);
     }
 }

@@ -181,6 +181,10 @@ fn main() -> Result<()> {
             include_stationary: cli.include_stationary,
         },
         home,
+        // The CLI path doesn't build the geocode cache; the merge
+        // pass consults an empty snapshot and skips coordinate
+        // reasoning. `tripmate web` fills it in.
+        geocode: Default::default(),
     };
 
     match cli.command.unwrap_or(Command::Web {

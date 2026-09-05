@@ -209,7 +209,7 @@ async fn create_trip(
     Json(body): Json<CreateTripBody>,
 ) -> Result<Response, ApiError> {
     require_trips(&state)?;
-    let (mut store, trips) = state.view()?;
+    let (mut store, trips) = state.view().await?;
     let fields = Fields {
         id: body.id.as_deref(),
         name: body.name.as_deref(),
@@ -267,7 +267,7 @@ async fn trip_ical(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    let (_store, trips) = state.view()?;
+    let (_store, trips) = state.view().await?;
     let trip = trips
         .iter()
         .find(|t| t.id == id)
@@ -294,7 +294,7 @@ async fn add_reservation_to_trip(
     Json(body): Json<AddReservationBody>,
 ) -> Result<StatusCode, ApiError> {
     require_trips(&state)?;
-    let (mut store, trips) = state.view()?;
+    let (mut store, trips) = state.view().await?;
     edit::move_reservations(
         &mut store,
         &trips,
@@ -343,6 +343,6 @@ impl From<Totals> for ApiStats {
 }
 
 async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiStats>, ApiError> {
-    let (_, trips) = state.view()?;
+    let (_, trips) = state.view().await?;
     Ok(Json(ApiStats::from(Totals::of(trips.iter()))))
 }

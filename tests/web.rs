@@ -418,6 +418,33 @@ async fn the_trip_page_links_to_the_ical_feed() {
     );
 }
 
+/// A vendor's `action` / `potentialAction` (Ticketmaster's
+/// ViewAction, a hotel's ViewBooking) renders as a link on the
+/// segment so you can jump to your booking or the ticket PDF.
+#[tokio::test]
+async fn action_urls_render_as_segment_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/opeth-99.json",
+        br#"{"@type":"EventReservation","reservationNumber":"99",
+            "action":{"@type":"ViewAction","name":"View My Tickets",
+              "url":"https://www.ticketmaster.nl/myAccount/upcomingEvents"},
+            "reservationFor":{"@type":"Event","name":"Opeth",
+              "startDate":"2026-05-15T19:45:00+02:00"}}"#,
+    );
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(
+        body.contains("View My Tickets"),
+        "action label missing: {body}"
+    );
+    assert!(
+        body.contains("https://www.ticketmaster.nl/myAccount/upcomingEvents"),
+        "action URL missing: {body}"
+    );
+}
+
 #[tokio::test]
 async fn unknown_routes_are_not_found() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1470,7 +1497,9 @@ async fn home_endpoints_drop_from_the_map() {
                 home: tripmate::config::Home {
                     locations: vec![],
                     codes: vec!["AMS".to_string()],
+                    coords: Vec::new(),
                 },
+                geocode: Default::default(),
             },
             user: Default::default(),
             base_path: String::new(),

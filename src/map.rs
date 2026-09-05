@@ -48,10 +48,12 @@ pub struct Stop {
 /// there is only one distinct location: a single dot in the middle of
 /// an ocean isn't a map.
 pub async fn stops(trip: &Trip, home: &Home, geocode: &Cache) -> Vec<Stop> {
+    let snapshot = geocode.snapshot().await;
+    let home = home.with_resolved_coords(&snapshot);
     let mut collected: Vec<Stop> = Vec::new();
     for segment in &trip.segments {
         for place in segment_places(segment) {
-            if let Some(stop) = resolve(place, home, geocode).await {
+            if let Some(stop) = resolve(place, &home, geocode, &snapshot).await {
                 push_dedup(&mut collected, stop);
             }
         }
@@ -89,24 +91,55 @@ fn segment_places(segment: &Segment) -> Vec<&Place> {
     out
 }
 
-/// Turn a [`Place`] into a [`Stop`]. Tries the reservation's own
-/// coordinate first, then the airport lookup, then the geocode cache;
-/// a place none of the three can place drops out silently.
-async fn resolve(place: &Place, home: &Home, geocode: &Cache) -> Option<Stop> {
-    let coord = match place.coord {
-        Some(c) => c,
-        None => match airport_coord(place.code.as_deref()) {
-            Some(c) => c,
-            // `Some(None)` means the cache asked Nominatim and got no
-            // hit; treat it the same as an unresolved place.
-            None => geocode.get(place).await.flatten()?,
-        },
-    };
+/// Turn a [`Place`] into a [`Stop`]. Delegates to [`coord_of`] for
+/// the coordinate, then wraps in a label + home flag.
+async fn resolve(
+    place: &Place,
+    home: &Home,
+    geocode: &Cache,
+    snapshot: &crate::geocode::Snapshot,
+) -> Option<Stop> {
+    let coord = coord_of_async(place, geocode).await?;
     Some(Stop {
         coord,
         label: place.label().to_string(),
-        is_home: !home.is_empty() && home.matches(place),
+        is_home: !home.is_empty() && home.matches(place, snapshot),
     })
+}
+
+/// The best coordinate we have for a place. Tries three sources in
+/// order:
+///
+/// 1. The reservation's own `geo` block ([`Place::coord`]).
+/// 2. The bundled `airport-data` set, if `place.code` is an IATA
+///    code.
+/// 3. A [`Snapshot`] of the geocode cache, which the async caller
+///    took earlier under the cache's lock.
+///
+/// Used by the map and by the grouper's merge pass. Sync so callers
+/// don't have to make the whole grouper async.
+pub fn coord_of(place: &Place, geocode: &crate::geocode::Snapshot) -> Option<Coord> {
+    if let Some(c) = place.coord {
+        return Some(c);
+    }
+    if let Some(c) = airport_coord(place.code.as_deref()) {
+        return Some(c);
+    }
+    // `Some(None)` means Nominatim was asked and had no hit; treat
+    // it as unresolved.
+    geocode.get(place).flatten()
+}
+
+/// Async companion to [`coord_of`] that takes the cache directly
+/// (no snapshot needed). Handy for one-off lookups.
+async fn coord_of_async(place: &Place, geocode: &Cache) -> Option<Coord> {
+    if let Some(c) = place.coord {
+        return Some(c);
+    }
+    if let Some(c) = airport_coord(place.code.as_deref()) {
+        return Some(c);
+    }
+    geocode.get(place).await.flatten()
 }
 
 /// Look up an IATA code in the bundled airport dataset.
@@ -184,6 +217,7 @@ mod tests {
             price: None,
             num_adults: None,
             num_rooms: None,
+            actions: Vec::new(),
         }
     }
 
@@ -212,6 +246,7 @@ mod tests {
             price: None,
             num_adults: None,
             num_rooms: None,
+            actions: Vec::new(),
         }
     }
 
@@ -233,6 +268,7 @@ mod tests {
         Home {
             locations: vec!["London".to_string()],
             codes: vec!["LGW".to_string(), "LHR".to_string()],
+            coords: Vec::new(),
         }
     }
 

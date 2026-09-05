@@ -87,6 +87,17 @@ impl Cache {
         inner.entries.get(&query).copied()
     }
 
+    /// A cheap snapshot of every cached entry, taken under the lock
+    /// so a running warm-up doesn't interleave. Callers that need to
+    /// do a lot of lookups from sync code (the grouper's merge pass)
+    /// take one of these once and consult it in a tight loop.
+    pub async fn snapshot(&self) -> Snapshot {
+        let inner = self.inner.lock().await;
+        Snapshot {
+            entries: inner.entries.clone(),
+        }
+    }
+
     /// Store a result. The write is buffered in memory; call
     /// [`Cache::flush`] to persist.
     async fn insert(&self, query: String, coord: Option<Coord>) {
@@ -111,6 +122,36 @@ impl Cache {
         write_to(&path, &inner.entries)?;
         inner.clean = true;
         Ok(())
+    }
+}
+
+/// A point-in-time copy of a [`Cache`]'s entries, safe to use from
+/// sync code. See [`Cache::snapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    entries: HashMap<String, Option<Coord>>,
+}
+
+impl Snapshot {
+    /// Same semantics as [`Cache::get`], but sync. `None` means not
+    /// asked; `Some(None)` means asked and no hit; `Some(Some(c))`
+    /// is a resolved coordinate.
+    pub fn get(&self, place: &Place) -> Option<Option<Coord>> {
+        let query = query_for(place)?;
+        self.entries.get(&query).copied()
+    }
+
+    /// Build a snapshot from an iterator of `(query, result)` pairs.
+    /// Useful for tests that want to hand-seed cache entries without
+    /// running the async warm-up. Query strings must match what
+    /// [`query_for`] would produce for the places being looked up.
+    pub fn from_entries<I>(entries: I) -> Self
+    where
+        I: IntoIterator<Item = (String, Option<Coord>)>,
+    {
+        Self {
+            entries: entries.into_iter().collect(),
+        }
     }
 }
 
