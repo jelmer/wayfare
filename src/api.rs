@@ -22,7 +22,7 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -30,6 +30,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{self, Fields};
+use crate::model::{Place, Segment};
 use crate::stats::Totals;
 use crate::store::Reservations;
 use crate::trips::{Store, StoredTrip};
@@ -37,7 +38,10 @@ use crate::web::AppState;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/v1/reservations", post(upload_reservation))
+        .route(
+            "/api/v1/reservations",
+            get(list_reservations).post(upload_reservation),
+        )
         .route("/api/v1/reservations/*path", delete(delete_reservation))
         .route("/api/v1/trips", get(list_trips).post(create_trip))
         .route(
@@ -107,6 +111,39 @@ fn require_trips(state: &AppState) -> Result<(), ApiError> {
     }
 }
 
+/// An inclusive date range to filter a listing by, from `?from=` and
+/// `?to=`. Both bounds are optional: `?from=` alone is everything from
+/// that date on, neither is everything.
+#[derive(Debug, Default, Deserialize)]
+struct Range {
+    #[serde(default)]
+    from: Option<NaiveDate>,
+    #[serde(default)]
+    to: Option<NaiveDate>,
+}
+
+impl Range {
+    /// Whether `start..=end` overlaps the range at all. A trip that
+    /// runs over one end of the window is still a trip in that window,
+    /// which is what a calendar-style query means by "in this range".
+    fn overlaps(&self, start: NaiveDate, end: NaiveDate) -> bool {
+        self.from.is_none_or(|from| end >= from) && self.to.is_none_or(|to| start <= to)
+    }
+
+    /// Reject a window that ends before it starts, rather than
+    /// silently returning nothing for what is almost certainly a
+    /// caller mistake.
+    fn validate(self) -> Result<Self, ApiError> {
+        match (self.from, self.to) {
+            (Some(from), Some(to)) if from > to => Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("from ({from}) is after to ({to})"),
+            )),
+            _ => Ok(self),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct UploadReservation {
     /// Path relative to the reservations directory, e.g.
@@ -169,9 +206,20 @@ fn store_of(state: &AppState) -> Result<Store, ApiError> {
     Ok(state.store()?)
 }
 
-async fn list_trips(State(state): State<Arc<AppState>>) -> Result<Json<Vec<ApiTrip>>, ApiError> {
+/// Every stored trip, optionally narrowed to those overlapping a date
+/// range.
+async fn list_trips(
+    State(state): State<Arc<AppState>>,
+    Query(range): Query<Range>,
+) -> Result<Json<Vec<ApiTrip>>, ApiError> {
+    let range = range.validate()?;
     let store = store_of(&state)?;
-    let out: Vec<ApiTrip> = store.trips().iter().map(ApiTrip::from).collect();
+    let out: Vec<ApiTrip> = store
+        .trips()
+        .iter()
+        .filter(|t| range.overlaps(t.start, t.end))
+        .map(ApiTrip::from)
+        .collect();
     Ok(Json(out))
 }
 
@@ -345,4 +393,106 @@ impl From<Totals> for ApiStats {
 async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiStats>, ApiError> {
     let (_, trips) = state.view().await?;
     Ok(Json(ApiStats::from(Totals::of(trips.iter()))))
+}
+
+/// A place on a reservation, flattened to the fields a caller can act
+/// on. `label` is what the timeline prints; the parts are kept
+/// alongside it so a consumer can group by locality without parsing
+/// the label back apart.
+#[derive(Debug, Serialize)]
+struct ApiPlace {
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locality: Option<String>,
+}
+
+impl From<&Place> for ApiPlace {
+    fn from(p: &Place) -> Self {
+        ApiPlace {
+            label: p.label().to_string(),
+            name: p.name.clone(),
+            code: p.code.clone(),
+            locality: p.locality.clone(),
+        }
+    }
+}
+
+/// One reservation as the API reports it.
+///
+/// This is a segment, not a reservation file: a return booking is two
+/// legs under one reference, and it is the leg that has the dates a
+/// range query asks about. `source` names the file, so several entries
+/// can share one.
+#[derive(Debug, Serialize)]
+struct ApiReservation {
+    source: String,
+    kind: &'static str,
+    /// The trip this segment was grouped into, so a caller can follow
+    /// it to `/api/v1/trips/:id`.
+    trip: String,
+    /// One-line description, as the timeline prints it.
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reservation_number: Option<String>,
+    start: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end: Option<String>,
+    /// The dates the segment covers, which are what `?from=`/`?to=`
+    /// match against.
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<ApiPlace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination: Option<ApiPlace>,
+}
+
+impl ApiReservation {
+    fn new(segment: &Segment, trip: &str) -> Self {
+        ApiReservation {
+            source: segment.source.clone(),
+            kind: segment.kind.as_str(),
+            trip: trip.to_string(),
+            summary: segment.summary(),
+            provider: segment.provider.clone(),
+            reservation_number: segment.reservation_number.clone(),
+            start: segment.start.to_string(),
+            end: segment.end.map(|e| e.to_string()),
+            start_date: segment.start.date(),
+            end_date: segment.end.unwrap_or(segment.start).date(),
+            origin: segment.origin.as_ref().map(ApiPlace::from),
+            destination: segment.destination.as_ref().map(ApiPlace::from),
+        }
+    }
+}
+
+/// Every reservation across every trip, optionally narrowed to those
+/// overlapping a date range.
+///
+/// Read through the grouper rather than the trip store so a booking
+/// that has only just arrived is listed, and so each entry can say
+/// which trip it landed on.
+async fn list_reservations(
+    State(state): State<Arc<AppState>>,
+    Query(range): Query<Range>,
+) -> Result<Json<Vec<ApiReservation>>, ApiError> {
+    let range = range.validate()?;
+    let (_store, trips) = state.view().await?;
+    let mut out: Vec<ApiReservation> = trips
+        .iter()
+        .flat_map(|trip| {
+            trip.segments
+                .iter()
+                .map(move |segment| ApiReservation::new(segment, &trip.id))
+        })
+        .filter(|r| range.overlaps(r.start_date, r.end_date))
+        .collect();
+    out.sort_by(|a, b| (a.start_date, &a.source, a.kind).cmp(&(b.start_date, &b.source, b.kind)));
+    Ok(Json(out))
 }

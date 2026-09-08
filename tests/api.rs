@@ -485,3 +485,191 @@ async fn without_a_reservations_dir_uploads_are_refused() {
     let (status, _) = json_body(app, "POST", "/api/v1/reservations", body).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn listing_trips_filters_to_an_overlapping_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    for body in [
+        r#"{"id": "2027-01-japan", "start": "2027-01-05", "end": "2027-01-15"}"#,
+        r#"{"id": "2027-03-lisbon", "start": "2027-03-01", "end": "2027-03-04"}"#,
+    ] {
+        json_body(app(tmp.path()), "POST", "/api/v1/trips", body).await;
+    }
+
+    let (status, value) = get_json(
+        app(tmp.path()),
+        "/api/v1/trips?from=2027-01-10&to=2027-02-01",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let trips = value.as_array().unwrap();
+    assert_eq!(trips.len(), 1);
+    assert_eq!(trips[0]["id"], "2027-01-japan");
+}
+
+#[tokio::test]
+async fn a_trip_overlapping_one_end_of_the_range_is_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body = r#"{"id": "2027-01-japan", "start": "2027-01-05", "end": "2027-01-15"}"#;
+    json_body(app(tmp.path()), "POST", "/api/v1/trips", body).await;
+
+    // The range ends mid-trip: the trip is still in that window.
+    let (status, value) = get_json(
+        app(tmp.path()),
+        "/api/v1/trips?from=2026-12-01&to=2027-01-06",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn trip_range_bounds_are_inclusive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body = r#"{"id": "2027-01-japan", "start": "2027-01-05", "end": "2027-01-15"}"#;
+    json_body(app(tmp.path()), "POST", "/api/v1/trips", body).await;
+
+    // A window that is exactly the trip's last day.
+    let (_, value) = get_json(
+        app(tmp.path()),
+        "/api/v1/trips?from=2027-01-15&to=2027-01-15",
+    )
+    .await;
+    assert_eq!(value.as_array().unwrap().len(), 1);
+
+    // The day after it ends.
+    let (_, value) = get_json(
+        app(tmp.path()),
+        "/api/v1/trips?from=2027-01-16&to=2027-01-16",
+    )
+    .await;
+    assert_eq!(value.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn one_sided_trip_ranges_are_open_ended() {
+    let tmp = tempfile::tempdir().unwrap();
+    for body in [
+        r#"{"id": "2027-01-japan", "start": "2027-01-05", "end": "2027-01-15"}"#,
+        r#"{"id": "2027-03-lisbon", "start": "2027-03-01", "end": "2027-03-04"}"#,
+    ] {
+        json_body(app(tmp.path()), "POST", "/api/v1/trips", body).await;
+    }
+
+    let (_, value) = get_json(app(tmp.path()), "/api/v1/trips?from=2027-02-01").await;
+    let trips = value.as_array().unwrap();
+    assert_eq!(trips.len(), 1);
+    assert_eq!(trips[0]["id"], "2027-03-lisbon");
+
+    let (_, value) = get_json(app(tmp.path()), "/api/v1/trips?to=2027-02-01").await;
+    let trips = value.as_array().unwrap();
+    assert_eq!(trips.len(), 1);
+    assert_eq!(trips[0]["id"], "2027-01-japan");
+}
+
+#[tokio::test]
+async fn a_backwards_range_is_a_client_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (status, value) = get_json(
+        app(tmp.path()),
+        "/api/v1/trips?from=2027-03-01&to=2027-01-01",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(value["error"], "from (2027-03-01) is after to (2027-01-01)");
+}
+
+/// A date axum itself can't parse is rejected by the `Query`
+/// extractor, before any handler runs, so this one comes back as
+/// plain text rather than the JSON error body.
+#[tokio::test]
+async fn an_unparseable_range_is_a_client_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (status, body) = call(app(tmp.path()), "GET", "/api/v1/trips?from=lastweek", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "Failed to deserialize query string: input contains invalid characters"
+    );
+}
+
+#[tokio::test]
+async fn listing_reservations_returns_every_segment() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let reservations = value.as_array().unwrap();
+    assert_eq!(reservations.len(), 3);
+
+    // Sorted by date: outbound flight and hotel on the 14th, return
+    // on the 17th.
+    assert_eq!(reservations[0]["source"], "2026/hotel-alegria-h-55120.json");
+    assert_eq!(reservations[0]["kind"], "lodging");
+    assert_eq!(reservations[0]["start_date"], "2026-05-14");
+    assert_eq!(reservations[0]["end_date"], "2026-05-17");
+
+    assert_eq!(reservations[1]["source"], "2026/klm-xk9p2r-2026-05-14.json");
+    assert_eq!(reservations[1]["kind"], "flight");
+    assert_eq!(reservations[1]["provider"], "KLM");
+    assert_eq!(reservations[1]["reservation_number"], "XK9P2R");
+    assert_eq!(reservations[1]["origin"]["code"], "AMS");
+    assert_eq!(reservations[1]["destination"]["code"], "LIS");
+
+    assert_eq!(reservations[2]["source"], "2026/klm-xk9p2r-2026-05-17.json");
+    assert_eq!(reservations[2]["start_date"], "2026-05-17");
+
+    // Every segment names the trip it was grouped into.
+    let trip = reservations[0]["trip"].as_str().unwrap();
+    assert!(!trip.is_empty());
+    for r in reservations {
+        assert_eq!(r["trip"], trip);
+    }
+}
+
+#[tokio::test]
+async fn listing_reservations_filters_to_an_overlapping_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    // Only the return leg is on the 17th; the hotel booking runs
+    // through it, so it overlaps too.
+    let (status, value) = get_json(
+        app(tmp.path()),
+        "/api/v1/reservations?from=2026-05-16&to=2026-05-18",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reservations = value.as_array().unwrap();
+    assert_eq!(reservations.len(), 2);
+    assert_eq!(reservations[0]["source"], "2026/hotel-alegria-h-55120.json");
+    assert_eq!(reservations[1]["source"], "2026/klm-xk9p2r-2026-05-17.json");
+}
+
+#[tokio::test]
+async fn a_range_outside_every_reservation_is_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = get_json(
+        app(tmp.path()),
+        "/api/v1/reservations?from=2026-06-01&to=2026-06-30",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_backwards_reservation_range_is_a_client_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, _) = get_json(
+        app(tmp.path()),
+        "/api/v1/reservations?from=2026-05-18&to=2026-05-14",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
