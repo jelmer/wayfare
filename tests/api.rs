@@ -710,3 +710,78 @@ async fn a_backwards_reservation_range_is_a_client_error() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// A booking that spelled out a street address reports it, so a
+/// consumer can show where to go without geocoding the name back.
+#[tokio::test]
+async fn a_place_carries_its_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let hotel = &value.as_array().unwrap()[0];
+    assert_eq!(hotel["source"], "2026/hotel-alegria-h-55120.json");
+    assert_eq!(hotel["origin"]["address"], "Rua Garrett 12, Lisbon");
+}
+
+/// The ticket, price and booking-detail fields a consumer would show
+/// next to a reservation all reach the listing.
+#[tokio::test]
+async fn a_reservation_carries_its_ticket_and_price_detail() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/eurostar-hzjqmt.json",
+        br#"{"@type":"TrainReservation","reservationNumber":"HZJQMT",
+            "underName":[{"name":"Jelmer"},{"name":"Sam"}],
+            "url":"https://eurostar.example/booking/HZJQMT",
+            "totalPrice":{"price":108.0,"priceCurrency":"EUR"},
+            "ticketedSeat":{"seatNumber":"43","seatSection":"4","seatingType":"Standard"},
+            "action":{"@type":"ViewAction","name":"View My Tickets",
+              "url":"https://eurostar.example/tickets"},
+            "reservationFor":{"@type":"TrainTrip",
+              "trainNumber":"9114",
+              "departureStation":{"name":"London St Pancras"},
+              "arrivalStation":{"name":"Rotterdam Centraal"},
+              "departureTime":"2026-05-15T18:04:00+01:00",
+              "arrivalTime":"2026-05-15T22:32:00+02:00"}}"#,
+    );
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let train = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["source"] == "2026/eurostar-hzjqmt.json")
+        .expect("train reservation");
+
+    assert_eq!(train["service_code"], "9114");
+    assert_eq!(train["under_name"], serde_json::json!(["Jelmer", "Sam"]));
+    assert_eq!(train["url"], "https://eurostar.example/booking/HZJQMT");
+    assert_eq!(train["seat"]["number"], "43");
+    assert_eq!(train["seat"]["section"], "4");
+    assert_eq!(train["seat"]["class"], "Standard");
+    assert_eq!(train["price"]["amount"], 108.0);
+    assert_eq!(train["price"]["currency"], "EUR");
+    assert_eq!(train["actions"][0]["name"], "View My Tickets");
+    assert_eq!(
+        train["actions"][0]["url"],
+        "https://eurostar.example/tickets"
+    );
+}
+
+/// A booking with no seat reports none, rather than an empty object.
+#[tokio::test]
+async fn a_reservation_without_a_seat_omits_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let hotel = &value.as_array().unwrap()[0];
+    assert_eq!(hotel["source"], "2026/hotel-alegria-h-55120.json");
+    assert_eq!(hotel["seat"], serde_json::Value::Null);
+}
