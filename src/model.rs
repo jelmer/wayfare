@@ -682,6 +682,11 @@ struct For {
     location: Option<Node>,
     #[serde(default)]
     address: Option<Node>,
+    /// Coordinates on the `reservationFor` object itself. A
+    /// `LodgingBusiness` or a venue is a Place, so it carries its own
+    /// `geo` rather than nesting one under `location`.
+    #[serde(default)]
+    geo: Option<Node>,
     #[serde(default)]
     url: Option<Scalar>,
     #[serde(default, rename = "pending:cabinClass")]
@@ -1112,7 +1117,7 @@ fn segment_from(r: Record) -> Option<Segment> {
             name: scalar(&f.name),
             ..Default::default()
         };
-        for node in [f.location.as_ref(), f.address.as_ref()]
+        for node in [f.location.as_ref(), f.address.as_ref(), f.geo.as_ref()]
             .into_iter()
             .flatten()
         {
@@ -1123,9 +1128,6 @@ fn segment_from(r: Record) -> Option<Segment> {
             place.address = place.address.or(extra.address);
             place.coord = place.coord.or(extra.coord);
         }
-        // TODO: read `geo` directly from `reservationFor` when the For
-        // object itself is a Place (e.g. a LodgingBusiness). Would need
-        // a `geo` field on `For` and a merge into the fold above.
         (Some(place), None)
     };
 
@@ -1295,6 +1297,26 @@ mod tests {
             s.origin.unwrap().address.as_deref(),
             Some("Rua Garrett 12, Lisbon, Portugal")
         );
+    }
+
+    /// A hotel is itself a Place, so its coordinates sit on
+    /// `reservationFor` rather than under a nested `location`.
+    #[test]
+    fn a_lodging_carries_its_own_coordinates() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "reservationNumber": "B-771",
+            "checkinDate": "2026-05-15",
+            "checkoutDate": "2026-05-16",
+            "reservationFor": {
+                "@type": "LodgingBusiness",
+                "name": "Hotel Bellevue",
+                "geo": {"@type": "GeoCoordinates", "latitude": 38.7107, "longitude": -9.1355}
+            }
+        }));
+        let coord = s.origin.unwrap().coord.expect("hotel coordinates");
+        assert_eq!(coord.lat, 38.7107);
+        assert_eq!(coord.lon, -9.1355);
     }
 
     /// Schema.org spells coordinates as a nested `geo` object; the
