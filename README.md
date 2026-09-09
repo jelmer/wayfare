@@ -206,8 +206,21 @@ config covering every section.
 ```sh
 tripmate web                      # http://127.0.0.1:3000
 tripmate web --listen 0.0.0.0:8080
+tripmate web --listen unix:/run/tripmate.sock
 tripmate list                     # same grouping, on stdout
 ```
+
+`--listen` can be repeated to serve several sockets at once - a unix
+socket for a reverse proxy alongside a TCP port for direct access:
+
+```sh
+tripmate web --listen unix:/run/tripmate.sock --listen 127.0.0.1:3000
+```
+
+Every address is bound before any request is served, so a typo or an
+already-used port fails at startup rather than leaving a server that
+answers on only some of them. `--socket-mode` sets the permissions on
+unix sockets (0666 by default).
 
 Both read the directories fresh on each request, so trips appear as
 mail arrives without a restart.
