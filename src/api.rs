@@ -30,7 +30,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{self, Fields};
-use crate::model::{Place, Segment};
+use crate::model::{Action, Money, Place, Seat, Segment};
 use crate::stats::Totals;
 use crate::store::Reservations;
 use crate::trips::{Store, StoredTrip};
@@ -408,6 +408,11 @@ struct ApiPlace {
     code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     locality: Option<String>,
+    /// The postal address, when the booking carried one. Hotels and
+    /// venues usually do; airports and stations are named by code
+    /// instead and leave this empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
     /// Where the place is, when the booking spelled it out or an
     /// airport lookup supplied it. Absent for the many hotels whose
     /// confirmation mail carries only an address, so a consumer that
@@ -431,10 +436,70 @@ impl From<&Place> for ApiPlace {
             name: p.name.clone(),
             code: p.code.clone(),
             locality: p.locality.clone(),
+            address: p.address.clone(),
             coord: p.coord.map(|c| ApiCoord {
                 lat: c.lat,
                 lon: c.lon,
             }),
+        }
+    }
+}
+
+/// A seat on a ticket. Mirrors [`Seat`]; every field is optional
+/// because carriers differ in how much of one they record.
+#[derive(Debug, Serialize)]
+struct ApiSeat {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    section: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    class: Option<String>,
+}
+
+impl From<&Seat> for ApiSeat {
+    fn from(s: &Seat) -> Self {
+        ApiSeat {
+            number: s.number.clone(),
+            section: s.section.clone(),
+            row: s.row.clone(),
+            class: s.class.clone(),
+        }
+    }
+}
+
+/// An amount and its ISO 4217 currency, kept as a pair rather than a
+/// formatted string so a caller can do arithmetic on it.
+#[derive(Debug, Serialize)]
+struct ApiMoney {
+    amount: f64,
+    currency: String,
+}
+
+impl From<&Money> for ApiMoney {
+    fn from(m: &Money) -> Self {
+        ApiMoney {
+            amount: m.amount,
+            currency: m.currency.clone(),
+        }
+    }
+}
+
+/// A named link the vendor attached to the booking.
+#[derive(Debug, Serialize)]
+struct ApiAction {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    url: String,
+}
+
+impl From<&Action> for ApiAction {
+    fn from(a: &Action) -> Self {
+        ApiAction {
+            name: a.name.clone(),
+            url: a.url.clone(),
         }
     }
 }
@@ -469,6 +534,33 @@ struct ApiReservation {
     origin: Option<ApiPlace>,
     #[serde(skip_serializing_if = "Option::is_none")]
     destination: Option<ApiPlace>,
+    /// Service number as printed on a ticket (`KL1234`), carrier code
+    /// and number already joined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_code: Option<String>,
+    /// Who the booking is for. A family booking names several people.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    under_name: Vec<String>,
+    /// Free-text detail: party size for a restaurant, the event name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    /// Vendor page for managing the booking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    /// Further vendor links ("View My Tickets"), separate from `url`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<ApiAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seat: Option<ApiSeat>,
+    /// Cabin class as the airline words it ("World Business Class").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cabin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price: Option<ApiMoney>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_adults: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_rooms: Option<u32>,
 }
 
 impl ApiReservation {
@@ -486,6 +578,23 @@ impl ApiReservation {
             end_date: segment.end.unwrap_or(segment.start).date(),
             origin: segment.origin.as_ref().map(ApiPlace::from),
             destination: segment.destination.as_ref().map(ApiPlace::from),
+            service_code: segment.service_code(),
+            under_name: segment.under_name.clone(),
+            detail: segment.detail.clone(),
+            url: segment.url.clone(),
+            actions: segment.actions.iter().map(ApiAction::from).collect(),
+            // An all-empty Seat is what a booking with no seat
+            // information parses to; report it as absent rather than
+            // as an object with nothing in it.
+            seat: segment
+                .seat
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(ApiSeat::from),
+            cabin: segment.cabin.clone(),
+            price: segment.price.as_ref().map(ApiMoney::from),
+            num_adults: segment.num_adults,
+            num_rooms: segment.num_rooms,
         }
     }
 }
