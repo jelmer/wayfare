@@ -629,6 +629,43 @@ async fn listing_reservations_returns_every_segment() {
 }
 
 #[tokio::test]
+async fn a_place_carries_coordinates_when_the_booking_has_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // A second hotel, this one with a geo block. Anything placing a
+    // booking on a map or a route needs the position, and an address
+    // string only gets there by guessing.
+    write(
+        tmp.path(),
+        "reservations/2026/hotel-bellevue-b-771.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"B-771",
+            "checkinDate":"2026-05-15","checkoutDate":"2026-05-16",
+            "reservationFor":{"name":"Hotel Bellevue",
+              "geo":{"latitude":38.7107,"longitude":-9.1355},
+              "address":{"addressLocality":"Lisbon"}}}"#,
+    );
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let reservations = value.as_array().unwrap();
+
+    let bellevue = reservations
+        .iter()
+        .find(|r| r["source"] == "2026/hotel-bellevue-b-771.json")
+        .expect("bellevue listed");
+    assert_eq!(bellevue["origin"]["coord"]["lat"], 38.7107);
+    assert_eq!(bellevue["origin"]["coord"]["lon"], -9.1355);
+
+    // The fixture hotel spelled out no geo block, so it has no
+    // coordinate rather than a made-up one.
+    let alegria = reservations
+        .iter()
+        .find(|r| r["source"] == "2026/hotel-alegria-h-55120.json")
+        .expect("alegria listed");
+    assert_eq!(alegria["origin"]["coord"], serde_json::Value::Null);
+}
+
+#[tokio::test]
 async fn listing_reservations_filters_to_an_overlapping_range() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());

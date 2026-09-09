@@ -408,6 +408,20 @@ struct ApiPlace {
     code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     locality: Option<String>,
+    /// Where the place is, when the booking spelled it out or an
+    /// airport lookup supplied it. Absent for the many hotels whose
+    /// confirmation mail carries only an address, so a consumer that
+    /// needs a position has to be ready to do without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coord: Option<ApiCoord>,
+}
+
+/// A latitude/longitude pair. Mirrors [`Coord`], which is not
+/// `Serialize` because it compares by bit pattern.
+#[derive(Debug, Serialize)]
+struct ApiCoord {
+    lat: f64,
+    lon: f64,
 }
 
 impl From<&Place> for ApiPlace {
@@ -417,6 +431,10 @@ impl From<&Place> for ApiPlace {
             name: p.name.clone(),
             code: p.code.clone(),
             locality: p.locality.clone(),
+            coord: p.coord.map(|c| ApiCoord {
+                lat: c.lat,
+                lon: c.lon,
+            }),
         }
     }
 }
