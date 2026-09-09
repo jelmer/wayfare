@@ -56,9 +56,11 @@ enum Command {
     /// Serve the web UI (the default).
     Web {
         /// Address to listen on: `host:port`, or `unix:/path/to.sock`
-        /// to serve behind a reverse proxy.
+        /// to serve behind a reverse proxy. Repeat to listen on
+        /// several at once, e.g. a unix socket for the proxy and a
+        /// TCP port for direct access.
         #[arg(long, default_value = "127.0.0.1:3000")]
-        listen: String,
+        listen: Vec<String>,
         /// URL prefix the app is mounted under, when a reverse proxy
         /// serves it from a sub-path (e.g. `/tripmate`). Generated
         /// links re-add this so they point back through the proxy.
@@ -188,7 +190,7 @@ fn main() -> Result<()> {
     };
 
     match cli.command.unwrap_or(Command::Web {
-        listen: "127.0.0.1:3000".to_string(),
+        listen: vec!["127.0.0.1:3000".to_string()],
         base_path: String::new(),
         socket_mode: None,
     }) {
@@ -252,7 +254,10 @@ fn main() -> Result<()> {
                 flight_status,
                 geocode: tripmate::geocode::Cache::load()?,
             };
-            let listen = Listen::parse(&listen)?;
+            let listen = listen
+                .iter()
+                .map(|spec| Listen::parse(spec))
+                .collect::<Result<Vec<_>, _>>()?;
             let runtime = tokio::runtime::Runtime::new()?;
             if let Some(client) = geocode_client {
                 let cache = state.geocode.clone();
@@ -262,7 +267,7 @@ fn main() -> Result<()> {
                     warm_geocode_cache(client, cache, reservations_dir, tickets_dir).await;
                 });
             }
-            runtime.block_on(serve(state, listen, socket_mode))
+            runtime.block_on(serve(state, &listen, socket_mode))
         }
     }
 }
