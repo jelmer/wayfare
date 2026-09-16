@@ -9,12 +9,13 @@ use tracing_subscriber::EnvFilter;
 
 use tripmate::config::Config;
 use tripmate::edit;
+use tripmate::listen::{Listen, serve};
 use tripmate::model::Segment;
 use tripmate::stats::Totals;
 use tripmate::store;
 use tripmate::trip::{self, Grouper, Grouping, Trip, format_duration};
 use tripmate::trips::Store;
-use tripmate::web::{AppState, Listen, normalise_base_path, serve};
+use tripmate::web::{AppState, normalise_base_path};
 
 #[derive(Parser)]
 #[command(version, about = "Group mailsift reservations and tickets into trips")]
