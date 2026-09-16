@@ -462,10 +462,14 @@ impl From<anyhow::Error> for Error {
         warn!(error = message, "request failed");
         // Naming a trip or booking that doesn't exist is the caller's
         // mistake, not a server fault - a stale bookmark or a form
-        // submitted after the trip was deleted in another window.
-        let status = match message.contains("no such trip") {
-            true => StatusCode::NOT_FOUND,
-            false => StatusCode::INTERNAL_SERVER_ERROR,
+        // submitted after the trip was deleted in another window. So
+        // is a form asking for a trip that ends before it starts.
+        let status = if message.contains("no such trip") {
+            StatusCode::NOT_FOUND
+        } else if message.contains("before it starts") {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
         };
         Error(status, message)
     }

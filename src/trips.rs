@@ -287,6 +287,18 @@ impl Store {
                 trip.id
             );
         }
+        // A trip that ends before it starts has no sensible rendering:
+        // the date range reads backwards and the night count goes
+        // negative. Refuse it here so every caller - the CLI, the web
+        // forms and a hand-edited file - is held to the same rule.
+        if trip.end < trip.start {
+            bail!(
+                "trip {:?} ends ({}) before it starts ({})",
+                trip.id,
+                trip.end,
+                trip.start
+            );
+        }
         trip.reservations.sort();
         trip.reservations.dedup();
 
@@ -638,6 +650,39 @@ mod tests {
         store.undismiss("2026/a.json").unwrap();
         assert!(!tmp.path().join(DISMISSED_FILE).exists());
         assert!(store.dismissed().is_empty());
+    }
+
+    /// A trip that ends before it starts is nonsense the rest of the
+    /// code has no answer for: the header renders "10 - 1 May 2026"
+    /// and the night count goes negative. The API already refuses a
+    /// backwards `?from=`/`?to=` range, so refuse it here too.
+    #[test]
+    fn a_trip_cannot_end_before_it_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let mut t = trip("backwards", &[]);
+        t.start = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
+        t.end = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
+
+        let err = store.save(t).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "trip \"backwards\" ends (2026-05-01) before it starts (2026-05-10)"
+        );
+        assert_eq!(store.trips().len(), 0);
+        assert!(!tmp.path().join("backwards.yaml").exists());
+    }
+
+    /// A single-day trip is ordinary, not backwards.
+    #[test]
+    fn a_trip_may_start_and_end_on_the_same_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let mut t = trip("day-trip", &[]);
+        t.end = t.start;
+
+        store.save(t).unwrap();
+        assert_eq!(store.trips().len(), 1);
     }
 
     /// The orphan file lives inside the trips dir but must not be
