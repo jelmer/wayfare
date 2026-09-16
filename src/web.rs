@@ -1917,6 +1917,12 @@ fn reservation_page_body(
 #[derive(Debug, Default)]
 struct ReservationExtras {
     address_lines: Vec<String>,
+    /// The venue an event is held at (`reservationFor.location`),
+    /// which is a different thing from the event's own name.
+    venue: Option<String>,
+    /// The hotel's or venue's own page, when the reservation carries
+    /// one. Booking.com confirmations put their listing URL here.
+    place_url: Option<String>,
     country: Option<String>,
     phone: Option<String>,
     email: Option<String>,
@@ -1952,6 +1958,28 @@ impl ReservationExtras {
                 .get("telephone")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            extras.place_url = string_field(place, "url").filter(|u| crate::model::is_http_url(u));
+        }
+
+        // An event's address hangs off the venue, not the booking:
+        // `reservationFor` is the gig, `reservationFor.location` is
+        // the hall it is in. Without this the "Where" line shows the
+        // band's name and nothing else.
+        if extras.address_lines.is_empty()
+            && let Some(location) = for_.and_then(|f| f.get("location"))
+        {
+            let address = location.get("address").or(Some(location));
+            if let Some(a) = address {
+                extras.address_lines = address_lines(a);
+                extras.country = a
+                    .get("addressCountry")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+            extras.venue = string_field(location, "name");
+            if extras.phone.is_none() {
+                extras.phone = string_field(location, "telephone");
+            }
         }
 
         // Bus/train stops carry the address on the departure endpoint;
@@ -2042,6 +2070,19 @@ fn pretty_booking_time(raw: &str) -> Option<String> {
 /// `streetAddress` that already spells out the locality doesn't
 /// produce two near-identical lines.
 fn address_lines(address: &serde_json::Value) -> Vec<String> {
+    // Some extractors hand back the whole address as one string
+    // ("Kristian IVs gate 2, Oslo, 0159, Norway") rather than a
+    // PostalAddress. Split it on commas so it reads as the same
+    // stack of lines a structured address renders to.
+    if let Some(flat) = address.as_str() {
+        return flat
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+
     let street = string_field(address, "streetAddress");
     let locality_line = [
         string_field(address, "postalCode"),
@@ -2268,6 +2309,13 @@ fn render_where_fact(out: &mut String, segment: Option<&Segment>, extras: &Reser
     {
         lines.push(esc(name));
     }
+    // For an event the line above is the event's own name, so name
+    // the venue too - "Soen" alone doesn't say where to turn up.
+    if let Some(venue) = &extras.venue
+        && !lines.iter().any(|l| l == &esc(venue))
+    {
+        lines.push(esc(venue));
+    }
     // Extras carry the postal address the Place model doesn't; the
     // locality inside them subsumes place.locality, which is why the
     // stationary branch above doesn't push it.
@@ -2421,6 +2469,34 @@ fn render_action_links(out: &mut String, segment: Option<&Segment>, extras: &Res
     if let Some(url) = &extras.ticket_token {
         links.push(("Download ticket".to_string(), url.clone()));
     }
+    // The hotel's own listing, when the confirmation carried one.
+    // Booking.com puts its property page here, which is the more
+    // useful destination than anything we could synthesise.
+    if let Some(url) = &extras.place_url
+        && !links.iter().any(|(_, u)| u == url)
+    {
+        let label = match url.contains("booking.com") {
+            true => "View on Booking.com",
+            false => "View property",
+        };
+        links.push((label.to_string(), url.clone()));
+    }
+
+    // Failing that, a Booking.com booking still has a
+    // `booking-com-<number>` reference, so point at their lookup form
+    // with the confirmation number filled in. It also wants the PIN
+    // from the confirmation mail, which the extractor doesn't keep -
+    // hence "Find on", not "Manage": it gets you to the form, not
+    // past it.
+    if let Some(seg) = segment
+        && let Some(number) = booking_com_number(seg)
+        && !links.iter().any(|(_, u)| u.contains("booking.com"))
+    {
+        links.push((
+            "Find on Booking.com".to_string(),
+            format!("https://secure.booking.com/help.html?bn={number}"),
+        ));
+    }
     if links.is_empty() {
         return;
     }
@@ -2434,6 +2510,19 @@ fn render_action_links(out: &mut String, segment: Option<&Segment>, extras: &Res
         );
     }
     out.push_str("</div>");
+}
+
+/// The bare confirmation number of a Booking.com reservation.
+///
+/// mailsift files these as `booking-com-<digits>`; anything else is
+/// some other agent's reference and gets no link.
+fn booking_com_number(segment: &Segment) -> Option<&str> {
+    let number = segment.reservation_number.as_deref()?;
+    let rest = number.strip_prefix("booking-com-")?;
+    match !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        true => Some(rest),
+        false => None,
+    }
 }
 
 /// True when `segment` shares its booking reference with the

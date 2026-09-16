@@ -169,7 +169,10 @@ impl Segment {
         match self.kind {
             SegmentKind::Lodging => {
                 let name = self.place_name().unwrap_or("Accommodation");
-                format!("Stay at {name}")
+                match self.place_location() {
+                    Some(where_) => format!("Stay at {name} in {where_}"),
+                    None => format!("Stay at {name}"),
+                }
             }
             SegmentKind::Event => self
                 .detail
@@ -222,6 +225,42 @@ impl Segment {
         self.origin.as_ref().and_then(|p| p.name.as_deref())
     }
 
+    /// Where a stationary segment is, as "City, Country" - or just
+    /// whichever half the reservation carried. Skipped when the
+    /// locality merely repeats the place's own name, which would
+    /// read as "Stay at Hotel Split in Split".
+    fn place_location(&self) -> Option<String> {
+        let place = self.origin.as_ref()?;
+        let name = place.name.as_deref().unwrap_or_default();
+        let locality = place
+            .locality
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter(|l| !name.eq_ignore_ascii_case(l));
+        let country = place
+            .country
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(country_name);
+        match (locality, country) {
+            (Some(l), Some(c)) if l.eq_ignore_ascii_case(&c) => Some(l.to_string()),
+            (Some(l), Some(c)) => Some(format!("{l}, {c}")),
+            (Some(l), None) => Some(l.to_string()),
+            (None, Some(c)) => Some(c),
+            // No structured locality: some confirmations carry the
+            // whole address as one string ("Kristian IVs gate 2,
+            // Oslo, 0159, Norway"). Pick the city and country out of
+            // it rather than printing the lot.
+            (None, None) => place
+                .address
+                .as_deref()
+                .and_then(flat_address_location)
+                .filter(|l| !name.eq_ignore_ascii_case(l)),
+        }
+    }
+
     /// The city this segment is "at" for trip-naming purposes: where a
     /// travel segment lands, or where a stationary one happens.
     pub fn locality(&self) -> Option<&str> {
@@ -240,6 +279,9 @@ pub struct Place {
     /// Airport IATA code, or a station identifier.
     pub code: Option<String>,
     pub locality: Option<String>,
+    /// The country the place is in, as the reservation spelled it -
+    /// a name ("Croatia") or an ISO code ("HR"), whichever arrived.
+    pub country: Option<String>,
     pub address: Option<String>,
     /// Latitude/longitude in degrees, when the reservation carries a
     /// `geo` block. Airports get coordinates separately via
@@ -830,7 +872,78 @@ impl ActionNode {
     }
 }
 
-fn is_http_url<S: AsRef<str>>(s: S) -> bool {
+/// The "city, country" of an address given as one comma-separated
+/// string, for a summary line that shouldn't carry the street.
+///
+/// These run street-first and country-last, with the postcode just
+/// before the country ("Bizetlaan 1, Zuidwest, Utrecht, 3533 KC,
+/// Netherlands"). So the country is the last part and the city is
+/// the last part before the postcode - which skips the borough when
+/// there is one, and copes with the postcode being fused onto the
+/// city ("4783 Saint-Vith") by trimming it off.
+fn flat_address_location(address: &str) -> Option<String> {
+    let parts: Vec<&str> = address
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    // Street plus one other part is the least that can carry a city.
+    if parts.len() < 2 {
+        return None;
+    }
+    let (country, rest) = parts.split_last()?;
+    // Everything before the country, minus any standalone postcode,
+    // and never the street - which is the first part.
+    let city = rest
+        .iter()
+        .skip(1)
+        .rev()
+        .find(|p| !is_postcode(p))
+        .map(|p| strip_leading_postcode(p));
+    match city {
+        Some(city) if !city.is_empty() => Some(format!("{city}, {country}")),
+        _ => Some(country.to_string()),
+    }
+}
+
+/// Drop a postcode that shares its part with the city, as Belgian
+/// and Norwegian addresses spell it ("4783 Saint-Vith").
+fn strip_leading_postcode(part: &str) -> &str {
+    match part.split_once(' ') {
+        Some((head, tail)) if is_postcode(head) && !tail.trim().is_empty() => tail.trim(),
+        _ => part,
+    }
+}
+
+/// True for an address part that is a postcode rather than a place:
+/// it has a digit in it and no lower-case letters, which covers
+/// "3512 BL", "0159", "SW1A 1AA" and "75008" without catching a
+/// place name.
+fn is_postcode(part: &str) -> bool {
+    part.chars().any(|c| c.is_ascii_digit())
+        && !part.chars().any(|c| c.is_lowercase())
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c.is_whitespace() || c == '-')
+}
+
+/// Expand a two-letter country code to its display name, leaving
+/// anything else alone. Reservations spell the country either way
+/// ("HR" or "Croatia"), and the long form is what reads well in a
+/// summary line.
+fn country_name(raw: &str) -> String {
+    match raw.len() == 2 {
+        true => crate::country::Country::from_alpha2(raw)
+            .map(|c| c.display.to_string())
+            .unwrap_or_else(|| raw.to_string()),
+        false => raw.to_string(),
+    }
+}
+
+/// True for the only URL schemes we will ever put in an `href`.
+/// Anything else (`javascript:`, `data:`) is dropped rather than
+/// rendered.
+pub fn is_http_url<S: AsRef<str>>(s: S) -> bool {
     let s = s.as_ref();
     s.starts_with("https://") || s.starts_with("http://")
 }
@@ -957,6 +1070,19 @@ impl Node {
         }
     }
 
+    /// The country, looked up the same way as [`Node::locality`].
+    fn country(&self) -> Option<String> {
+        match self {
+            Node::Object(o) => scalar(&o.address_country).or_else(|| {
+                o.address
+                    .as_ref()
+                    .and_then(Node::country)
+                    .or_else(|| o.location.as_ref().and_then(Node::country))
+            }),
+            _ => None,
+        }
+    }
+
     /// A `(lat, lon)` pair extracted from the node's own `latitude` and
     /// `longitude` (which is what a `GeoCoordinates` object looks like),
     /// or from a nested `geo`, `location`, or `address` block. Missing,
@@ -996,6 +1122,7 @@ impl Node {
             name: self.name(),
             code: self.code(),
             locality: self.locality(),
+            country: self.country(),
             address: nested_address.or_else(|| match self {
                 // A bare-string node is an address only when it isn't
                 // already serving as the name.
@@ -1125,8 +1252,21 @@ fn segment_from(r: Record) -> Option<Segment> {
             place.name = place.name.or(extra.name);
             place.code = place.code.or(extra.code);
             place.locality = place.locality.or(extra.locality);
+            place.country = place.country.or(extra.country);
             place.address = place.address.or(extra.address);
             place.coord = place.coord.or(extra.coord);
+        }
+        // An `address` given as one bare string is an address, not a
+        // name. `Node::place` treats a lone string as a name, since
+        // that is right everywhere else, so fill it in here where we
+        // know what the field meant.
+        if place.address.is_none()
+            && let Some(Node::Text(flat)) = f.address.as_ref()
+        {
+            let flat = flat.trim();
+            if !flat.is_empty() {
+                place.address = Some(flat.to_string());
+            }
         }
         (Some(place), None)
     };
@@ -1283,7 +1423,7 @@ mod tests {
             }
         }));
         assert_eq!(s.kind, SegmentKind::Lodging);
-        assert_eq!(s.summary(), "Stay at Hotel Alegria");
+        assert_eq!(s.summary(), "Stay at Hotel Alegria in Lisbon, Portugal");
         assert_eq!(
             s.start.date(),
             NaiveDate::from_ymd_opt(2026, 5, 14).unwrap()
@@ -1599,6 +1739,135 @@ mod tests {
         }));
         assert_eq!(s.provider.as_deref(), Some("Nederlandse Spoorwegen"));
         assert_eq!(s.summary(), "Train Utrecht Centraal to Amsterdam Centraal");
+    }
+
+    /// A hotel summary names the city and country, so a list of
+    /// bookings says where each stay is without opening it.
+    #[test]
+    fn lodging_summary_says_where_the_hotel_is() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinDate": "2026-05-14", "checkoutDate": "2026-05-16",
+            "reservationFor": {"name": "Hotel Jadran", "address": {
+                "addressLocality": "Split", "addressCountry": "Croatia"}}
+        }));
+        assert_eq!(s.summary(), "Stay at Hotel Jadran in Split, Croatia");
+    }
+
+    /// A two-letter country code is expanded, so the summary reads
+    /// as prose rather than as the raw ISO code.
+    #[test]
+    fn lodging_summary_expands_a_country_code() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinDate": "2026-05-14", "checkoutDate": "2026-05-16",
+            "reservationFor": {"name": "Hotel Jadran", "address": {
+                "addressLocality": "Split", "addressCountry": "HR"}}
+        }));
+        assert_eq!(s.summary(), "Stay at Hotel Jadran in Split, Croatia");
+    }
+
+    /// Half an address is still worth saying.
+    #[test]
+    fn lodging_summary_copes_with_a_partial_address() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinDate": "2026-05-14", "checkoutDate": "2026-05-16",
+            "reservationFor": {"name": "Hotel Solo", "address": {
+                "addressLocality": "Nowhere"}}
+        }));
+        assert_eq!(s.summary(), "Stay at Hotel Solo in Nowhere");
+    }
+
+    /// A flat, one-string address still yields a location: drop the
+    /// street and any postcode, keep the city and country.
+    #[test]
+    fn lodging_summary_reads_a_flat_address() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinTime": "2022-03-13T14:00:00", "checkoutTime": "2022-03-18T12:00:00",
+            "reservationFor": {"name": "Hotell Bondeheimen",
+                "address": "Kristian IVs gate 2, Oslo, 0159, Norway"}
+        }));
+        assert_eq!(s.summary(), "Stay at Hotell Bondeheimen in Oslo, Norway");
+    }
+
+    /// A flat address names the city and the country, and nothing
+    /// else: no street, no postcode, and not the borough either.
+    #[test]
+    fn lodging_summary_keeps_only_city_and_country() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinTime": "2022-03-13T14:00:00", "checkoutTime": "2022-03-18T12:00:00",
+            "reservationFor": {"name": "ibis Utrecht",
+                "address": "Bizetlaan 1, Zuidwest, Utrecht, 3533 KC, Netherlands"}
+        }));
+        assert_eq!(s.summary(), "Stay at ibis Utrecht in Utrecht, Netherlands");
+    }
+
+    /// The deepest shape in my archive: street, two levels of
+    /// borough, city, postcode, country.
+    #[test]
+    fn lodging_summary_picks_the_city_out_of_a_long_address() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinTime": "2022-03-13T14:00:00", "checkoutTime": "2022-03-18T12:00:00",
+            "reservationFor": {"name": "Some Flat",
+                "address": "198 West End Lane, West Hampstead, Camden, London, \
+                            NW6 1SG, United Kingdom"}
+        }));
+        assert_eq!(s.summary(), "Stay at Some Flat in London, United Kingdom");
+    }
+
+    /// Belgian and Norwegian addresses fuse the postcode onto the
+    /// city, so it has to come off the front of that part.
+    #[test]
+    fn lodging_summary_strips_a_postcode_fused_to_the_city() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinTime": "2022-03-13T14:00:00", "checkoutTime": "2022-03-18T12:00:00",
+            "reservationFor": {"name": "Gasthof",
+                "address": "168 Wiesenbach, 4783 Saint-Vith, Belgium"}
+        }));
+        assert_eq!(s.summary(), "Stay at Gasthof in Saint-Vith, Belgium");
+    }
+
+    /// With only a street and a country there is no city to find,
+    /// so the country stands on its own rather than the street
+    /// leaking into the summary.
+    #[test]
+    fn lodging_summary_falls_back_to_the_country_alone() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinTime": "2022-03-13T14:00:00", "checkoutTime": "2022-03-18T12:00:00",
+            "reservationFor": {"name": "Remote Cabin",
+                "address": "Hallebygda 253, Norway"}
+        }));
+        assert_eq!(s.summary(), "Stay at Remote Cabin in Norway");
+    }
+
+    /// A hotel with no address at all reads as it always did.
+    #[test]
+    fn lodging_summary_without_an_address_is_unchanged() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinDate": "2026-05-14", "checkoutDate": "2026-05-16",
+            "reservationFor": {"name": "Hotel Solo"}
+        }));
+        assert_eq!(s.summary(), "Stay at Hotel Solo");
+    }
+
+    /// When the hotel is named after its town, saying both would
+    /// read as "Stay at Hotel Split in Split".
+    #[test]
+    fn lodging_summary_avoids_repeating_the_name() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinDate": "2026-05-14", "checkoutDate": "2026-05-16",
+            "reservationFor": {"name": "Split", "address": {
+                "addressLocality": "Split", "addressCountry": "Croatia"}}
+        }));
+        assert_eq!(s.summary(), "Stay at Split in Croatia");
     }
 
     #[test]

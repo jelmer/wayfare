@@ -1637,6 +1637,130 @@ async fn the_unfiled_page_lists_stationary_reservations() {
     );
 }
 
+/// A hotel whose address is one flat string, the way Booking.com
+/// confirmations arrive, still shows where the hotel is. The address
+/// used to be dropped: only the structured PostalAddress form was
+/// read, so a string address rendered as nothing at all.
+#[tokio::test]
+async fn a_hotel_with_a_string_address_shows_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2022/bondeheimen.json",
+        br#"{"@type":"LodgingReservation",
+            "reservationNumber":"booking-com-3359885509",
+            "checkinTime":"2022-03-13T14:00:00","checkoutTime":"2022-03-18T12:00:00",
+            "reservationFor":{"@type":"LodgingBusiness","name":"Hotell Bondeheimen",
+              "address":"Kristian IVs gate 2, Oslo, 0159, Norway"}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/reservation/2022/bondeheimen.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let where_fact = where_fact_of(&body);
+    assert!(
+        where_fact.contains("Kristian IVs gate 2"),
+        "street missing: {where_fact}"
+    );
+    assert!(where_fact.contains("Oslo"), "city missing: {where_fact}");
+    assert!(
+        where_fact.contains("Norway"),
+        "country missing: {where_fact}"
+    );
+}
+
+/// An event's address hangs off the venue, not the booking. The
+/// "Where" line used to show only the act's name, which doesn't say
+/// where to turn up.
+#[tokio::test]
+async fn an_event_shows_its_venue_and_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2022/soen.json",
+        br#"{"@type":"EventReservation","reservationNumber":"21430084",
+            "reservationFor":{"@type":"Event","name":"Soen",
+              "startDate":"2022-04-25T19:30:00+02:00",
+              "location":{"@type":"Place","name":"Melkweg",
+                "address":{"@type":"PostalAddress",
+                  "streetAddress":"Lijnbaansgracht 234 A",
+                  "addressLocality":"Amsterdam","postalCode":"1017 PH"}}}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/reservation/2022/soen.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let where_fact = where_fact_of(&body);
+    assert!(
+        where_fact.contains("Melkweg"),
+        "venue missing: {where_fact}"
+    );
+    assert!(
+        where_fact.contains("Lijnbaansgracht 234 A"),
+        "street missing: {where_fact}"
+    );
+    assert!(
+        where_fact.contains("Amsterdam"),
+        "city missing: {where_fact}"
+    );
+}
+
+/// A Booking.com reservation carries no link of its own, so the page
+/// builds one to their lookup form with the confirmation number in
+/// it. Other agents' references get no such link.
+#[tokio::test]
+async fn booking_com_reservations_link_to_the_lookup_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2022/bondeheimen.json",
+        br#"{"@type":"LodgingReservation",
+            "reservationNumber":"booking-com-3359885509",
+            "checkinTime":"2022-03-13T14:00:00","checkoutTime":"2022-03-18T12:00:00",
+            "reservationFor":{"@type":"LodgingBusiness","name":"Hotell Bondeheimen",
+              "address":"Kristian IVs gate 2, Oslo, 0159, Norway"}}"#,
+    );
+    write(
+        tmp.path(),
+        "reservations/2022/elsewhere.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"XYZ-99",
+            "checkinTime":"2022-04-13T14:00:00","checkoutTime":"2022-04-15T12:00:00",
+            "reservationFor":{"@type":"LodgingBusiness","name":"Other Hotel",
+              "address":"Somewhere, Nowhere"}}"#,
+    );
+
+    let (_, body) = get_text(tmp.path(), "/reservation/2022/bondeheimen.json").await;
+    assert!(
+        body.contains("https://secure.booking.com/help.html?bn=3359885509"),
+        "no Booking.com link: {body}"
+    );
+    assert!(
+        body.contains("Find on Booking.com"),
+        "link is unlabelled: {body}"
+    );
+
+    let (_, other) = get_text(tmp.path(), "/reservation/2022/elsewhere.json").await;
+    assert!(
+        !other.contains("booking.com"),
+        "unrelated reference got a Booking.com link: {other}"
+    );
+}
+
+/// The `<dd>` of the "Where" row, so a test can assert on the
+/// address without matching the rest of the page.
+fn where_fact_of(body: &str) -> String {
+    let after = body
+        .split("<dt>Where</dt>")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no Where fact: {body}"));
+    let dd = after
+        .split("<dd>")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no dd after Where: {after}"));
+    dd[..dd.find("</dd>").expect("unterminated dd")].to_string()
+}
+
 /// Each unfiled booking links to its reservation page, so the
 /// details behind a one-line summary can be read without first
 /// filing it onto a trip.
