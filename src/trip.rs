@@ -3407,6 +3407,7 @@ mod tests {
     fn party_split_separates_you_from_others() {
         let user = crate::config::User {
             names: vec!["Ann".to_string()],
+            emails: Vec::new(),
         };
         let mut outbound = travel(
             "A",
@@ -3433,6 +3434,7 @@ mod tests {
     fn visible_segments_hide_others_but_keep_untagged() {
         let user = crate::config::User {
             names: vec!["Ann".to_string()],
+            emails: Vec::new(),
         };
         let mut mine = travel(
             "M",

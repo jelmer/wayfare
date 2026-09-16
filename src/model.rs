@@ -988,6 +988,8 @@ struct NodeFields {
     #[serde(default)]
     name: Option<Scalar>,
     #[serde(default)]
+    email: Option<Scalar>,
+    #[serde(default)]
     iata_code: Option<Scalar>,
     #[serde(default)]
     identifier: Option<Scalar>,
@@ -1020,7 +1022,11 @@ impl Node {
                 let t = s.trim();
                 (!t.is_empty()).then(|| t.to_string())
             }
-            Node::Object(o) => scalar(&o.name),
+            // A Person identified only by email carries no name;
+            // fall back to the address so the traveller is still
+            // recorded, and so it can be matched against the
+            // configured addresses.
+            Node::Object(o) => scalar(&o.name).or_else(|| scalar(&o.email)),
             Node::Other(_) => None,
         }
     }
@@ -1678,6 +1684,32 @@ mod tests {
     }
 
     /// An array of passenger names is a schema.org-valid shape for
+    /// A booking that identifies the traveller only by email address
+    /// still has to record them, both as a bare string and as a
+    /// Person carrying nothing but an `email`.
+    #[test]
+    fn under_name_accepts_an_email_address() {
+        let trip = json!({
+            "departureStation": {"name": "London Paddington"},
+            "arrivalStation": {"name": "Swansea"},
+            "departureTime": "2016-08-12T17:45:00+01:00",
+        });
+
+        let s = one(json!({
+            "@type": "TrainReservation",
+            "underName": "JELMER@JELMER.UK",
+            "reservationFor": trip,
+        }));
+        assert_eq!(s.under_name, vec!["JELMER@JELMER.UK".to_string()]);
+
+        let s = one(json!({
+            "@type": "TrainReservation",
+            "underName": {"@type": "Person", "email": "JELMER@JELMER.UK"},
+            "reservationFor": trip,
+        }));
+        assert_eq!(s.under_name, vec!["JELMER@JELMER.UK".to_string()]);
+    }
+
     /// `underName` (a booking made for a party), and every named person
     /// should reach the segment. Nested `Person` objects are unwrapped
     /// through their `name`.
