@@ -1637,6 +1637,199 @@ async fn the_unfiled_page_lists_stationary_reservations() {
     );
 }
 
+/// Each unfiled booking links to its reservation page, so the
+/// details behind a one-line summary can be read without first
+/// filing it onto a trip.
+#[tokio::test]
+async fn unfiled_bookings_link_to_their_reservation_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/hotel-solo-h-42.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"H-42",
+            "checkinDate":"2026-11-14","checkoutDate":"2026-11-16",
+            "reservationFor":{"name":"Hotel Solo",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/unfiled").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("href=\"/reservation/2026/hotel-solo-h-42.json\""),
+        "no link to the reservation page: {body}"
+    );
+
+    // And that page really does render the booking.
+    let (status, detail) = get_text(tmp.path(), "/reservation/2026/hotel-solo-h-42.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(detail.contains("Hotel Solo"), "detail page empty: {detail}");
+}
+
+/// Dismissing is one click: the button submits its own form rather
+/// than opening a popover to confirm. Nothing is deleted, and the
+/// dismissed section offers it back, so there is nothing to confirm.
+#[tokio::test]
+async fn dismissing_takes_one_click_with_no_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/dentist.json",
+        br#"{"@type":"FoodEstablishmentReservation","reservationNumber":"D-1",
+            "startTime":"2026-11-14T15:00:00",
+            "reservationFor":{"name":"Corner Bistro",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let (_, body) = get_text(tmp.path(), "/unfiled").await;
+    let form = body
+        .split("<form method=post action=\"/unfiled/dismiss\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no dismiss form: {body}"));
+    let form = &form[..form.find("</form>").expect("unterminated form")];
+    assert!(
+        form.contains("title=\"Dismiss this item\""),
+        "wrong hover text: {form}"
+    );
+    // The submit button is the icon itself - no popover in between,
+    // and nothing for the user to confirm.
+    assert!(
+        form.contains("<button type=submit class=iconbtn"),
+        "dismiss is not a direct submit: {form}"
+    );
+    assert!(
+        !form.contains("<details"),
+        "dismiss still pops over: {form}"
+    );
+    assert!(!form.contains("<p class=note>"), "asks to confirm: {form}");
+}
+
+/// Dismissing an unfiled booking takes it off the list and keeps it
+/// off across reloads, without touching the reservation on disk.
+#[tokio::test]
+async fn dismissing_an_unfiled_reservation_hides_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/dentist.json",
+        br#"{"@type":"FoodEstablishmentReservation","reservationNumber":"D-1",
+            "startTime":"2026-11-14T15:00:00",
+            "reservationFor":{"name":"Corner Bistro",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    let (_, before) = get_text_with(app.clone(), "/unfiled").await;
+    assert!(before.contains("Corner Bistro"), "not listed: {before}");
+
+    let (status, location) =
+        post_on(&app, "/unfiled/dismiss", "reservation=2026/dentist.json").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/unfiled"));
+
+    let (_, after) = get_text_with(app, "/unfiled").await;
+    assert!(
+        after.contains("Dismissed (1)"),
+        "no dismissed section: {after}"
+    );
+    // The reservation is still on disk, just not asking to be filed.
+    assert!(
+        tmp.path().join("reservations/2026/dentist.json").exists(),
+        "dismissing must not delete the reservation"
+    );
+}
+
+/// A dismissal can be taken back from the same page, and the booking
+/// returns to the unfiled list.
+#[tokio::test]
+async fn a_dismissed_reservation_can_be_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/dentist.json",
+        br#"{"@type":"FoodEstablishmentReservation","reservationNumber":"D-1",
+            "startTime":"2026-11-14T15:00:00",
+            "reservationFor":{"name":"Corner Bistro",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    post_on(&app, "/unfiled/dismiss", "reservation=2026/dentist.json").await;
+
+    let (status, location) =
+        post_on(&app, "/unfiled/restore", "reservation=2026/dentist.json").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/unfiled"));
+
+    let (_, body) = get_text_with(app, "/unfiled").await;
+    assert!(
+        !body.contains("Dismissed ("),
+        "dismissed section should be gone: {body}"
+    );
+    assert!(
+        body.contains("Corner Bistro"),
+        "not back on the list: {body}"
+    );
+}
+
+/// Dismissing is an edit, so it needs a token like every other one.
+#[tokio::test]
+async fn dismissing_without_a_token_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, _) = post_raw(
+        tmp.path(),
+        "/unfiled/dismiss",
+        "reservation=2026/dentist.json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Attaching a dismissed booking to a trip clears the dismissal: it
+/// has a trip now, so it must not linger in the dismissed list.
+#[tokio::test]
+async fn attaching_a_dismissed_reservation_clears_the_dismissal() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/late-hotel.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"L-1",
+            "checkinDate":"2026-05-20","checkoutDate":"2026-05-21",
+            "reservationFor":{"name":"Late Checkout Hotel",
+              "address":{"addressLocality":"Lisbon"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    let (status, _) = post_on(&app, "/unfiled/dismiss", "reservation=2026/late-hotel.json").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let dismissed = tmp.path().join("trips/.dismissed.yaml");
+    assert!(dismissed.exists(), "dismissal wasn't recorded");
+
+    let (status, _) = post_on(
+        &app,
+        "/unfiled/attach",
+        "reservation=2026/late-hotel.json&to=2026-05-lisbon",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // The list is empty again, so the file goes with it.
+    assert!(
+        !dismissed.exists(),
+        "dismissal should be cleared once the booking is filed"
+    );
+    let (_, body) = get_text_with(app, "/unfiled").await;
+    assert!(
+        !body.contains("Dismissed ("),
+        "dismissal should be cleared once filed: {body}"
+    );
+}
+
 /// Attaching an unfiled reservation to an existing trip moves it in
 /// and redirects to the trip page. The reservation appears on the
 /// trip afterwards.

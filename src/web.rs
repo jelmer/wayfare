@@ -19,6 +19,7 @@
 //! archive is a few thousand small files, and a stale trip list is a
 //! worse failure than a few milliseconds of I/O.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
@@ -246,6 +247,8 @@ pub fn router(state: AppState) -> Router {
         .route("/merge", post(merge_trips))
         .route("/create", post(create_trip))
         .route("/unfiled/attach", post(attach_unfiled))
+        .route("/unfiled/dismiss", post(dismiss_unfiled))
+        .route("/unfiled/restore", post(restore_dismissed))
         .merge(crate::api::routes())
         .with_state(Arc::new(state))
 }
@@ -521,8 +524,8 @@ async fn index(
 ) -> Result<Html<String>, Error> {
     let query = params.q.unwrap_or_default();
     let trimmed = query.trim();
-    let (_, scan, all_trips) = state.view_full().await?;
-    let unfiled_count = trip::unfiled(&scan, &all_trips).len();
+    let (store, scan, all_trips) = state.view_full().await?;
+    let unfiled_count = trip::unfiled(&scan, &all_trips, &store).len();
     let trips: Vec<Trip> = all_trips
         .into_iter()
         .filter(|t| t.matches(trimmed))
@@ -1458,10 +1461,11 @@ fn ticket_link(ticket: &Ticket, state: &AppState) -> String {
 /// with nearby-in-date trips suggested first.
 ///
 /// Read-only, so no CSRF. The forms it renders POST to
-/// `/unfiled/attach` and `/create`, which are token-checked.
+/// `/unfiled/attach`, `/unfiled/dismiss`, `/unfiled/restore` and
+/// `/create`, which are token-checked.
 async fn unfiled_page(State(state): State<Arc<AppState>>) -> Result<Html<String>, Error> {
-    let (_, scan, trips) = state.view_full().await?;
-    let items = trip::unfiled(&scan, &trips);
+    let (store, scan, trips) = state.view_full().await?;
+    let items = trip::unfiled(&scan, &trips, &store);
 
     let mut body = String::new();
     let _ = write!(
@@ -1475,15 +1479,84 @@ async fn unfiled_page(State(state): State<Arc<AppState>>) -> Result<Html<String>
 
     if items.is_empty() {
         body.push_str("<p class=empty>Nothing unfiled - every reservation is on a trip.</p>");
-        return Ok(Html(page("Unfiled", &body)));
+    } else {
+        body.push_str("<ul class=unfiled>");
+        for item in &items {
+            body.push_str(&unfiled_entry(item, &trips, &state));
+        }
+        body.push_str("</ul>");
     }
 
-    body.push_str("<ul class=unfiled>");
-    for item in &items {
-        body.push_str(&unfiled_entry(item, &trips, &state));
-    }
-    body.push_str("</ul>");
+    body.push_str(&dismissed_section(&scan, &store, &state));
     Ok(Html(page("Unfiled", &body)))
+}
+
+/// The dismissed reservations, listed under the unfiled ones so a
+/// dismissal can be taken back. Collapsed by default: this is a
+/// record of decisions already made, not a list that wants working
+/// through.
+///
+/// A dismissed reservation that has since left the archive is listed
+/// by its source path alone - we can't summarise segments that are no
+/// longer there, and dropping it silently would strand the entry with
+/// no way to undo it.
+fn dismissed_section(scan: &store::Scan, store: &Store, state: &AppState) -> String {
+    let dismissed = store.dismissed();
+    if dismissed.is_empty() {
+        return String::new();
+    }
+
+    let mut by_source: BTreeMap<&str, Vec<&Segment>> = BTreeMap::new();
+    for segment in scan.segments() {
+        if dismissed.contains(&segment.source) {
+            by_source.entry(&segment.source).or_default().push(segment);
+        }
+    }
+
+    let mut out = format!(
+        "<details class=dismissed-list><summary>Dismissed ({count})</summary>\
+         <p class=subtitle>Not part of any trip. Nothing here was deleted.</p>\
+         <ul class=unfiled>",
+        count = dismissed.len(),
+    );
+    for source in dismissed {
+        let summaries: Vec<String> = by_source
+            .get(source.as_str())
+            .map(|segments| segments.iter().map(|s| s.summary()).collect())
+            .unwrap_or_default();
+        let _ = write!(
+            out,
+            "<li class=unfiled-item><div class=meta>\
+             <span class=source>{source}</span></div><ul class=segments-plain>",
+            source = esc(source),
+        );
+        for summary in &summaries {
+            let _ = write!(
+                out,
+                "<li><a class=summary href=\"{href}\">{summary}</a></li>",
+                href = esc(&state.url(&format!("/reservation/{source}"))),
+                summary = esc(summary),
+            );
+        }
+        if summaries.is_empty() {
+            out.push_str("<li><span class=summary>No longer in the archive</span></li>");
+        }
+        out.push_str("</ul>");
+        if state.editable() {
+            let _ = write!(
+                out,
+                "<div class=actions><form method=post action=\"{action}\">{csrf}\
+                 <input type=hidden name=reservation value=\"{reservation}\">\
+                 <button type=submit>Restore</button></form></div>",
+                action = esc(&state.url("/unfiled/restore")),
+                csrf = state.csrf_field(),
+                reservation = esc(source),
+            );
+        }
+        out.push_str("</li>");
+    }
+    out.push_str("</ul></details>");
+    out
 }
 
 /// One row on the unfiled page: the date and summary of each segment
@@ -1491,6 +1564,7 @@ async fn unfiled_page(State(state): State<Arc<AppState>>) -> Result<Html<String>
 /// attach or split it off into a new trip.
 fn unfiled_entry(item: &trip::Unfiled, trips: &[Trip], state: &AppState) -> String {
     let dates = span_label(item);
+    let details = esc(&state.url(&format!("/reservation/{}", item.source)));
     let mut out = format!(
         "<li class=unfiled-item><div class=meta>\
          <span class=when>{dates}</span> \
@@ -1499,10 +1573,13 @@ fn unfiled_entry(item: &trip::Unfiled, trips: &[Trip], state: &AppState) -> Stri
         dates = esc(&dates),
         source = esc(&item.source),
     );
+    // The whole summary is the link to the booking, so clicking the
+    // row reads the way it does on a trip page - where the same
+    // reservation page sits behind an icon.
     for segment in &item.segments {
         let _ = write!(
             out,
-            "<li><span class=summary>{}</span></li>",
+            "<li><a class=summary href=\"{details}\">{}</a></li>",
             esc(&segment.summary())
         );
     }
@@ -1574,6 +1651,21 @@ fn unfiled_actions(item: &trip::Unfiled, trips: &[Trip], state: &AppState) -> St
         destinations = esc(&suggested.destinations.join(", ")),
         start = esc(&start.to_string()),
         end = esc(&end.to_string()),
+    );
+
+    // Dismissing submits straight away rather than asking first:
+    // nothing is deleted and the dismissed section at the bottom of
+    // the page offers it back, so a confirmation would only be in
+    // the way.
+    let _ = write!(
+        out,
+        "<form method=post action=\"{action}\" class=inline>{csrf}\
+         <input type=hidden name=reservation value=\"{reservation}\">\
+         <button type=submit class=iconbtn title=\"Dismiss this item\" \
+         aria-label=\"Dismiss\">&#x2715;</button></form>",
+        action = esc(&state.url("/unfiled/dismiss")),
+        csrf = state.csrf_field(),
+        reservation = esc(&item.source),
     );
 
     out.push_str("</div>");
@@ -2518,6 +2610,7 @@ button:hover{border-color:var(--accent)}\
 .danger button{border-color:#a5544a;color:#c06a5e}\
 .actions{display:flex;gap:.25rem;margin-top:.4rem}\
 .actions a.iconbtn{text-decoration:none}\
+.actions form.inline{display:contents}\
 .hero{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:6px;padding:1rem 1.15rem;margin:0 0 1.5rem}\
 .hero h1{margin:.1rem 0 .35rem}\
 .hero .kind-label{display:inline-block;font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);font-weight:600}\
@@ -2575,6 +2668,14 @@ button:hover{border-color:var(--accent)}\
 .segments-plain{font-size:.9rem}\
 .segments-plain li{padding:.05rem 0}\
 .segments-plain .summary{font-weight:600}\
+.segments-plain a.summary{color:inherit;text-decoration:none}\
+.segments-plain a.summary:hover{color:var(--accent);text-decoration:underline}\
+.dismissed-list{margin-top:1.5rem;border-top:1px solid var(--line);padding-top:1rem}\
+.dismissed-list>summary{cursor:pointer;font-size:.9rem;color:var(--dim)}\
+.dismissed-list>summary:hover{color:var(--fg)}\
+.dismissed-list .subtitle{margin:.4rem 0 .8rem}\
+.dismissed-list .unfiled-item{opacity:.75}\
+.dismissed-list .unfiled-item:hover{opacity:1}\
 ";
 
 /// Turns the per-segment `<details>` popovers into floating popups:
@@ -3117,8 +3218,8 @@ async fn create_trip(
     let id = match (explicit_id, reservation.as_deref()) {
         (Some(id), _) => id,
         (None, Some(source)) => {
-            let (_, scan, trips) = state.view_full().await?;
-            let item = trip::unfiled(&scan, &trips)
+            let (store, scan, trips) = state.view_full().await?;
+            let item = trip::unfiled(&scan, &trips, &store)
                 .into_iter()
                 .find(|u| u.source == source)
                 .ok_or_else(|| {
@@ -3212,4 +3313,53 @@ async fn attach_unfiled(
     })
     .await?;
     Ok(redirect(&state, &format!("/trip/{to}")))
+}
+
+#[derive(Deserialize)]
+struct DismissForm {
+    #[serde(flatten)]
+    csrf: Csrf,
+    reservation: String,
+}
+
+/// Take a reservation off the unfiled page for good.
+///
+/// Nothing is deleted: the reservation stays in the archive and the
+/// dismissal is a note in the trips directory, undone by
+/// [`restore_dismissed`]. A dismissed reservation is also orphaned,
+/// or the grouper would be free to pull it onto an inferred trip
+/// later and it would reappear as something the user never filed.
+async fn dismiss_unfiled(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<DismissForm>,
+) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
+    let reservation = form.reservation.clone();
+    with_store(&state, move |store, _| {
+        store.orphan(&reservation)?;
+        store.dismiss(&reservation)
+    })
+    .await?;
+    Ok(redirect(&state, "/unfiled"))
+}
+
+/// Put a dismissed reservation back on the unfiled page.
+///
+/// The matching un-orphan lets the grouper consider it again, so a
+/// restored booking can land on a trip by itself rather than waiting
+/// to be filed by hand.
+async fn restore_dismissed(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<DismissForm>,
+) -> Result<Response, Error> {
+    check_csrf(&state, &headers, &form.csrf.csrf)?;
+    let reservation = form.reservation.clone();
+    with_store(&state, move |store, _| {
+        store.undismiss(&reservation)?;
+        store.unorphan(&reservation)
+    })
+    .await?;
+    Ok(redirect(&state, "/unfiled"))
 }

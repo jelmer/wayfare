@@ -1530,14 +1530,19 @@ impl Unfiled {
 /// the user - "on disk, not on any trip" - so they land here
 /// together and can be attached from one place.
 ///
+/// Reservations the user has dismissed are left out: they are on
+/// disk and on no trip by choice, so listing them would mean
+/// dismissing them again every time.
+///
 /// Sorted newest first, matching how the past trips read on the
 /// index.
-pub fn unfiled(scan: &Scan, trips: &[Trip]) -> Vec<Unfiled> {
+pub fn unfiled(scan: &Scan, trips: &[Trip], store: &Store) -> Vec<Unfiled> {
     let filed: std::collections::BTreeSet<&str> = trips
         .iter()
         .flat_map(|t| t.segments.iter())
         .map(|s| s.source.as_str())
         .collect();
+    let dismissed = store.dismissed();
 
     // A reservation can produce more than one segment (a return
     // booking, a multi-leg itinerary sold as one). Group by source so
@@ -1545,7 +1550,7 @@ pub fn unfiled(scan: &Scan, trips: &[Trip]) -> Vec<Unfiled> {
     let mut by_source: std::collections::BTreeMap<String, Vec<Segment>> =
         std::collections::BTreeMap::new();
     for segment in scan.segments() {
-        if filed.contains(segment.source.as_str()) {
+        if filed.contains(segment.source.as_str()) || dismissed.contains(&segment.source) {
             continue;
         }
         by_source
@@ -3505,7 +3510,7 @@ mod tests {
             Vec::new(),
         );
         let trips = group(&scan, &Grouper::default());
-        let unfiled = unfiled(&scan, &trips);
+        let unfiled = unfiled(&scan, &trips, &Store::default());
         let sources: Vec<&str> = unfiled.iter().map(|u| u.source.as_str()).collect();
         assert_eq!(sources, ["2026/H-2026-11-14T15:00:00.json"]);
     }
@@ -3534,7 +3539,7 @@ mod tests {
             Vec::new(),
         );
         let trips = group(&scan, &Grouper::default());
-        assert!(unfiled(&scan, &trips).is_empty());
+        assert!(unfiled(&scan, &trips, &Store::default()).is_empty());
     }
 
     /// The closest trip in date is suggested first. A hotel booked
