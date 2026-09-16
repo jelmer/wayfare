@@ -14,6 +14,7 @@ pub mod csrf;
 pub mod edit;
 pub mod flight_status;
 pub mod geocode;
+mod html;
 pub mod ical;
 pub mod listen;
 pub mod map;
