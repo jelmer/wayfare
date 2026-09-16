@@ -206,8 +206,10 @@ pub fn move_reservations(
             }
         }
         target.reservations.push(reservation.clone());
-        // A reservation being filed on purpose is no longer an orphan.
+        // A reservation being filed on purpose is neither an orphan
+        // nor dismissed: it has just been given a trip.
         store.unorphan(reservation)?;
+        store.undismiss(reservation)?;
     }
 
     store.save(target)

@@ -1637,6 +1637,323 @@ async fn the_unfiled_page_lists_stationary_reservations() {
     );
 }
 
+/// A hotel whose address is one flat string, the way Booking.com
+/// confirmations arrive, still shows where the hotel is. The address
+/// used to be dropped: only the structured PostalAddress form was
+/// read, so a string address rendered as nothing at all.
+#[tokio::test]
+async fn a_hotel_with_a_string_address_shows_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2022/bondeheimen.json",
+        br#"{"@type":"LodgingReservation",
+            "reservationNumber":"booking-com-3359885509",
+            "checkinTime":"2022-03-13T14:00:00","checkoutTime":"2022-03-18T12:00:00",
+            "reservationFor":{"@type":"LodgingBusiness","name":"Hotell Bondeheimen",
+              "address":"Kristian IVs gate 2, Oslo, 0159, Norway"}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/reservation/2022/bondeheimen.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let where_fact = where_fact_of(&body);
+    assert!(
+        where_fact.contains("Kristian IVs gate 2"),
+        "street missing: {where_fact}"
+    );
+    assert!(where_fact.contains("Oslo"), "city missing: {where_fact}");
+    assert!(
+        where_fact.contains("Norway"),
+        "country missing: {where_fact}"
+    );
+}
+
+/// An event's address hangs off the venue, not the booking. The
+/// "Where" line used to show only the act's name, which doesn't say
+/// where to turn up.
+#[tokio::test]
+async fn an_event_shows_its_venue_and_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2022/soen.json",
+        br#"{"@type":"EventReservation","reservationNumber":"21430084",
+            "reservationFor":{"@type":"Event","name":"Soen",
+              "startDate":"2022-04-25T19:30:00+02:00",
+              "location":{"@type":"Place","name":"Melkweg",
+                "address":{"@type":"PostalAddress",
+                  "streetAddress":"Lijnbaansgracht 234 A",
+                  "addressLocality":"Amsterdam","postalCode":"1017 PH"}}}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/reservation/2022/soen.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let where_fact = where_fact_of(&body);
+    assert!(
+        where_fact.contains("Melkweg"),
+        "venue missing: {where_fact}"
+    );
+    assert!(
+        where_fact.contains("Lijnbaansgracht 234 A"),
+        "street missing: {where_fact}"
+    );
+    assert!(
+        where_fact.contains("Amsterdam"),
+        "city missing: {where_fact}"
+    );
+}
+
+/// A Booking.com reservation carries no link of its own, so the page
+/// builds one to their lookup form with the confirmation number in
+/// it. Other agents' references get no such link.
+#[tokio::test]
+async fn booking_com_reservations_link_to_the_lookup_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2022/bondeheimen.json",
+        br#"{"@type":"LodgingReservation",
+            "reservationNumber":"booking-com-3359885509",
+            "checkinTime":"2022-03-13T14:00:00","checkoutTime":"2022-03-18T12:00:00",
+            "reservationFor":{"@type":"LodgingBusiness","name":"Hotell Bondeheimen",
+              "address":"Kristian IVs gate 2, Oslo, 0159, Norway"}}"#,
+    );
+    write(
+        tmp.path(),
+        "reservations/2022/elsewhere.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"XYZ-99",
+            "checkinTime":"2022-04-13T14:00:00","checkoutTime":"2022-04-15T12:00:00",
+            "reservationFor":{"@type":"LodgingBusiness","name":"Other Hotel",
+              "address":"Somewhere, Nowhere"}}"#,
+    );
+
+    let (_, body) = get_text(tmp.path(), "/reservation/2022/bondeheimen.json").await;
+    assert!(
+        body.contains("https://secure.booking.com/help.html?bn=3359885509"),
+        "no Booking.com link: {body}"
+    );
+    assert!(
+        body.contains("Find on Booking.com"),
+        "link is unlabelled: {body}"
+    );
+
+    let (_, other) = get_text(tmp.path(), "/reservation/2022/elsewhere.json").await;
+    assert!(
+        !other.contains("booking.com"),
+        "unrelated reference got a Booking.com link: {other}"
+    );
+}
+
+/// The `<dd>` of the "Where" row, so a test can assert on the
+/// address without matching the rest of the page.
+fn where_fact_of(body: &str) -> String {
+    let after = body
+        .split("<dt>Where</dt>")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no Where fact: {body}"));
+    let dd = after
+        .split("<dd>")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no dd after Where: {after}"));
+    dd[..dd.find("</dd>").expect("unterminated dd")].to_string()
+}
+
+/// Each unfiled booking links to its reservation page, so the
+/// details behind a one-line summary can be read without first
+/// filing it onto a trip.
+#[tokio::test]
+async fn unfiled_bookings_link_to_their_reservation_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/hotel-solo-h-42.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"H-42",
+            "checkinDate":"2026-11-14","checkoutDate":"2026-11-16",
+            "reservationFor":{"name":"Hotel Solo",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/unfiled").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("href=\"/reservation/2026/hotel-solo-h-42.json\""),
+        "no link to the reservation page: {body}"
+    );
+
+    // And that page really does render the booking.
+    let (status, detail) = get_text(tmp.path(), "/reservation/2026/hotel-solo-h-42.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(detail.contains("Hotel Solo"), "detail page empty: {detail}");
+}
+
+/// Dismissing is one click: the button submits its own form rather
+/// than opening a popover to confirm. Nothing is deleted, and the
+/// dismissed section offers it back, so there is nothing to confirm.
+#[tokio::test]
+async fn dismissing_takes_one_click_with_no_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/dentist.json",
+        br#"{"@type":"FoodEstablishmentReservation","reservationNumber":"D-1",
+            "startTime":"2026-11-14T15:00:00",
+            "reservationFor":{"name":"Corner Bistro",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let (_, body) = get_text(tmp.path(), "/unfiled").await;
+    let form = body
+        .split("<form method=post action=\"/unfiled/dismiss\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no dismiss form: {body}"));
+    let form = &form[..form.find("</form>").expect("unterminated form")];
+    assert!(
+        form.contains("title=\"Dismiss this item\""),
+        "wrong hover text: {form}"
+    );
+    // The submit button is the icon itself - no popover in between,
+    // and nothing for the user to confirm.
+    assert!(
+        form.contains("<button type=submit class=iconbtn"),
+        "dismiss is not a direct submit: {form}"
+    );
+    assert!(
+        !form.contains("<details"),
+        "dismiss still pops over: {form}"
+    );
+    assert!(!form.contains("<p class=note>"), "asks to confirm: {form}");
+}
+
+/// Dismissing an unfiled booking takes it off the list and keeps it
+/// off across reloads, without touching the reservation on disk.
+#[tokio::test]
+async fn dismissing_an_unfiled_reservation_hides_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/dentist.json",
+        br#"{"@type":"FoodEstablishmentReservation","reservationNumber":"D-1",
+            "startTime":"2026-11-14T15:00:00",
+            "reservationFor":{"name":"Corner Bistro",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    let (_, before) = get_text_with(app.clone(), "/unfiled").await;
+    assert!(before.contains("Corner Bistro"), "not listed: {before}");
+
+    let (status, location) =
+        post_on(&app, "/unfiled/dismiss", "reservation=2026/dentist.json").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/unfiled"));
+
+    let (_, after) = get_text_with(app, "/unfiled").await;
+    assert!(
+        after.contains("Dismissed (1)"),
+        "no dismissed section: {after}"
+    );
+    // The reservation is still on disk, just not asking to be filed.
+    assert!(
+        tmp.path().join("reservations/2026/dentist.json").exists(),
+        "dismissing must not delete the reservation"
+    );
+}
+
+/// A dismissal can be taken back from the same page, and the booking
+/// returns to the unfiled list.
+#[tokio::test]
+async fn a_dismissed_reservation_can_be_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/dentist.json",
+        br#"{"@type":"FoodEstablishmentReservation","reservationNumber":"D-1",
+            "startTime":"2026-11-14T15:00:00",
+            "reservationFor":{"name":"Corner Bistro",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    post_on(&app, "/unfiled/dismiss", "reservation=2026/dentist.json").await;
+
+    let (status, location) =
+        post_on(&app, "/unfiled/restore", "reservation=2026/dentist.json").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/unfiled"));
+
+    let (_, body) = get_text_with(app, "/unfiled").await;
+    assert!(
+        !body.contains("Dismissed ("),
+        "dismissed section should be gone: {body}"
+    );
+    assert!(
+        body.contains("Corner Bistro"),
+        "not back on the list: {body}"
+    );
+}
+
+/// Dismissing is an edit, so it needs a token like every other one.
+#[tokio::test]
+async fn dismissing_without_a_token_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, _) = post_raw(
+        tmp.path(),
+        "/unfiled/dismiss",
+        "reservation=2026/dentist.json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Attaching a dismissed booking to a trip clears the dismissal: it
+/// has a trip now, so it must not linger in the dismissed list.
+#[tokio::test]
+async fn attaching_a_dismissed_reservation_clears_the_dismissal() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/late-hotel.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"L-1",
+            "checkinDate":"2026-05-20","checkoutDate":"2026-05-21",
+            "reservationFor":{"name":"Late Checkout Hotel",
+              "address":{"addressLocality":"Lisbon"}}}"#,
+    );
+
+    let app = session(tmp.path());
+    let (status, _) = post_on(&app, "/unfiled/dismiss", "reservation=2026/late-hotel.json").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let dismissed = tmp.path().join("trips/.dismissed.yaml");
+    assert!(dismissed.exists(), "dismissal wasn't recorded");
+
+    let (status, _) = post_on(
+        &app,
+        "/unfiled/attach",
+        "reservation=2026/late-hotel.json&to=2026-05-lisbon",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // The list is empty again, so the file goes with it.
+    assert!(
+        !dismissed.exists(),
+        "dismissal should be cleared once the booking is filed"
+    );
+    let (_, body) = get_text_with(app, "/unfiled").await;
+    assert!(
+        !body.contains("Dismissed ("),
+        "dismissal should be cleared once filed: {body}"
+    );
+}
+
 /// Attaching an unfiled reservation to an existing trip moves it in
 /// and redirects to the trip page. The reservation appears on the
 /// trip afterwards.

@@ -113,6 +113,13 @@ pub struct Store {
     /// ignore. Without this, a booking taken off a trip by hand would
     /// simply be re-absorbed the next time `persist` runs.
     orphans: BTreeSet<String>,
+    /// Reservation source paths the user has dismissed from the
+    /// unfiled page: bookings that belong to no trip and never will,
+    /// like a cancelled booking or a local restaurant reservation.
+    /// Kept separate from `orphans` because the two answer different
+    /// questions - an orphan is off a trip but still wants filing,
+    /// a dismissed reservation wants nothing.
+    dismissed: BTreeSet<String>,
     /// Files that couldn't be read or parsed, as `(path, reason)`.
     /// Reported rather than swallowed: a trip silently vanishing
     /// because of a typo would be worse than a loud complaint.
@@ -123,9 +130,15 @@ pub struct Store {
 /// Leading dot so `Store::load` doesn't pick it up as a trip file.
 const ORPHANS_FILE: &str = ".orphans.yaml";
 
+/// Filename the dismissed list is stored under, alongside the orphan
+/// list and hidden from `Store::load` the same way.
+const DISMISSED_FILE: &str = ".dismissed.yaml";
+
+/// The on-disk shape of both sidecars: orphans and dismissals are
+/// each just a list of reservation source paths.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct OrphansFile {
+struct ReservationList {
     reservations: BTreeSet<String>,
 }
 
@@ -172,19 +185,8 @@ impl Store {
             }
         }
 
-        let orphans_path = dir.join(ORPHANS_FILE);
-        match fs::read_to_string(&orphans_path) {
-            Ok(body) => match serde_norway::from_str::<OrphansFile>(&body) {
-                Ok(file) => store.orphans = file.reservations,
-                Err(e) => store
-                    .failures
-                    .push((orphans_path, format!("parsing orphans: {e:#}"))),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e).with_context(|| format!("reading {}", orphans_path.display()));
-            }
-        }
+        store.orphans = read_list(dir, ORPHANS_FILE, "orphans", &mut store.failures)?;
+        store.dismissed = read_list(dir, DISMISSED_FILE, "dismissed", &mut store.failures)?;
 
         Ok(store)
     }
@@ -212,21 +214,36 @@ impl Store {
         Ok(())
     }
 
-    fn write_orphans(&self) -> Result<()> {
-        let path = self.dir.join(ORPHANS_FILE);
-        if self.orphans.is_empty() {
-            match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
-            }
-        } else {
-            let body = serde_norway::to_string(&OrphansFile {
-                reservations: self.orphans.clone(),
-            })
-            .context("serialising orphans")?;
-            write_atomic(&path, body.as_bytes())
+    /// Reservation source paths the user has dismissed as belonging
+    /// to no trip.
+    pub fn dismissed(&self) -> &BTreeSet<String> {
+        &self.dismissed
+    }
+
+    /// Dismiss a reservation from the unfiled page and persist. A
+    /// no-op if it is already dismissed.
+    pub fn dismiss(&mut self, reservation: &str) -> Result<()> {
+        if self.dismissed.insert(reservation.to_string()) {
+            self.write_dismissed()?;
         }
+        Ok(())
+    }
+
+    /// Bring a dismissed reservation back to the unfiled page. A
+    /// no-op if it wasn't dismissed.
+    pub fn undismiss(&mut self, reservation: &str) -> Result<()> {
+        if self.dismissed.remove(reservation) {
+            self.write_dismissed()?;
+        }
+        Ok(())
+    }
+
+    fn write_orphans(&self) -> Result<()> {
+        write_list(&self.dir, ORPHANS_FILE, &self.orphans, "orphans")
+    }
+
+    fn write_dismissed(&self) -> Result<()> {
+        write_list(&self.dir, DISMISSED_FILE, &self.dismissed, "dismissed")
     }
 
     pub fn trips(&self) -> &[StoredTrip] {
@@ -302,6 +319,47 @@ impl Store {
         self.trips.remove(index);
         Ok(())
     }
+}
+
+/// Read one of the reservation-list sidecars (orphans, dismissed).
+/// A missing file is an empty list; an unparsable one is reported
+/// through `failures` rather than losing every trip in the directory.
+fn read_list(
+    dir: &Path,
+    name: &str,
+    what: &str,
+    failures: &mut Vec<(PathBuf, String)>,
+) -> Result<BTreeSet<String>> {
+    let path = dir.join(name);
+    match fs::read_to_string(&path) {
+        Ok(body) => match serde_norway::from_str::<ReservationList>(&body) {
+            Ok(file) => Ok(file.reservations),
+            Err(e) => {
+                failures.push((path, format!("parsing {what}: {e:#}")));
+                Ok(BTreeSet::new())
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Persist one of those lists, removing the file when the list is
+/// empty so an untouched trips directory stays clean.
+fn write_list(dir: &Path, name: &str, list: &BTreeSet<String>, what: &str) -> Result<()> {
+    let path = dir.join(name);
+    if list.is_empty() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+        };
+    }
+    let body = serde_norway::to_string(&ReservationList {
+        reservations: list.clone(),
+    })
+    .with_context(|| format!("serialising {what}"))?;
+    write_atomic(&path, body.as_bytes())
 }
 
 fn load_one(path: &Path) -> Result<StoredTrip> {
@@ -545,6 +603,41 @@ mod tests {
         store.unorphan("2026/a.json").unwrap();
         assert!(!tmp.path().join(ORPHANS_FILE).exists());
         assert!(store.orphans().is_empty());
+    }
+
+    /// Dismissals are kept in their own file, so a reservation can
+    /// be dismissed and orphaned at once without the two lists
+    /// treading on each other.
+    #[test]
+    fn dismissals_persist_separately_from_orphans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.orphan("2026/a.json").unwrap();
+        store.dismiss("2026/a.json").unwrap();
+        store.dismiss("2026/b.json").unwrap();
+
+        let reloaded = Store::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.failures.len(), 0);
+        assert_eq!(
+            reloaded.dismissed().iter().cloned().collect::<Vec<_>>(),
+            vec!["2026/a.json".to_string(), "2026/b.json".to_string()]
+        );
+        assert_eq!(
+            reloaded.orphans().iter().cloned().collect::<Vec<_>>(),
+            vec!["2026/a.json".to_string()]
+        );
+    }
+
+    #[test]
+    fn undismissing_the_last_entry_removes_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        store.dismiss("2026/a.json").unwrap();
+        assert!(tmp.path().join(DISMISSED_FILE).exists());
+
+        store.undismiss("2026/a.json").unwrap();
+        assert!(!tmp.path().join(DISMISSED_FILE).exists());
+        assert!(store.dismissed().is_empty());
     }
 
     /// The orphan file lives inside the trips dir but must not be
