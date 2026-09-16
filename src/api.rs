@@ -76,8 +76,8 @@ impl IntoResponse for ApiError {
 /// The store and reservations types both bail with distinctive
 /// prefixes exactly so this mapping stays honest: `no such ...` is a
 /// stale reference (404), `bad reservation path`, `does not hold` and
-/// `before it starts` are caller mistakes (400), anything else is the
-/// server (500).
+/// `before it starts` and `named more than once` are caller mistakes
+/// (400), anything else is the server (500).
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         let message = format!("{e:#}");
@@ -87,6 +87,7 @@ impl From<anyhow::Error> for ApiError {
         } else if message.contains("bad reservation path")
             || message.contains("does not hold")
             || message.contains("before it starts")
+            || message.contains("named more than once")
         {
             StatusCode::BAD_REQUEST
         } else {

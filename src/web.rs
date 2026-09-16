@@ -466,7 +466,7 @@ impl From<anyhow::Error> for Error {
         // is a form asking for a trip that ends before it starts.
         let status = if message.contains("no such trip") {
             StatusCode::NOT_FOUND
-        } else if message.contains("before it starts") {
+        } else if message.contains("before it starts") || message.contains("named more than once") {
             StatusCode::BAD_REQUEST
         } else {
             StatusCode::INTERNAL_SERVER_ERROR

@@ -163,6 +163,22 @@ pub fn delete(store: &mut Store, id: &str) -> Result<()> {
     store.delete(id)
 }
 
+/// Refuse a list that names the same reservation twice.
+///
+/// A duplicate is a caller mistake, and taking one at face value
+/// miscounts: `split` compares the list against what the trip holds
+/// to decide whether anything would be left, and `move_reservations`
+/// decides the same way whether a source trip has been emptied.
+fn reject_duplicates(reservations: &[String]) -> Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(reservations.len());
+    for reservation in reservations {
+        if !seen.insert(reservation.as_str()) {
+            bail!("reservation {reservation} named more than once");
+        }
+    }
+    Ok(())
+}
+
 /// Move reservations into `to`, taking them out of whatever holds
 /// them.
 ///
@@ -175,6 +191,7 @@ pub fn move_reservations(
     reservations: &[String],
     to: &str,
 ) -> Result<()> {
+    reject_duplicates(reservations)?;
     let target_trip = find(trips, to)?;
     let mut target = as_stored(store, target_trip);
 
@@ -298,6 +315,7 @@ pub fn split(
     if reservations.is_empty() {
         bail!("splitting takes at least one reservation");
     }
+    reject_duplicates(reservations)?;
     let source = find(trips, from)?;
     let mut stored = as_stored(store, source);
 
@@ -373,4 +391,151 @@ fn span(segments: &[&Segment]) -> (NaiveDate, NaiveDate) {
         .max()
         .unwrap_or(start);
     (start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Place, SegmentKind, Timestamp, parse_timestamp};
+    use crate::store::{Reservation, Scan};
+    use crate::trip::{Grouper, Grouping, group};
+
+    fn ts(s: &str) -> Timestamp {
+        parse_timestamp(s).expect("valid timestamp")
+    }
+
+    /// A flight from `from` to `to`, filed under `source`.
+    fn flight(source: &str, from: &str, to: &str, start: &str, end: &str) -> Segment {
+        Segment {
+            source: source.to_string(),
+            kind: SegmentKind::Flight,
+            reservation_number: Some(source.to_string()),
+            provider: Some("KLM".to_string()),
+            under_name: Vec::new(),
+            code: Some("100".to_string()),
+            provider_code: Some("KL".to_string()),
+            start: ts(start),
+            end: Some(ts(end)),
+            origin: Some(Place {
+                code: Some(from.to_string()),
+                locality: Some(from.to_string()),
+                ..Default::default()
+            }),
+            destination: Some(Place {
+                code: Some(to.to_string()),
+                locality: Some(to.to_string()),
+                ..Default::default()
+            }),
+            detail: None,
+            url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
+            actions: Vec::new(),
+        }
+    }
+
+    /// Group segments the way the application does, so these tests
+    /// run against the same trips the CLI and the web UI edit.
+    fn trips_of(segments: Vec<Segment>) -> Vec<Trip> {
+        let scan = Scan {
+            reservations: vec![Reservation {
+                path: "test".into(),
+                segments,
+            }],
+            tickets: Vec::new(),
+            failures: Vec::new(),
+        };
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            ..Grouper::default()
+        };
+        group(&scan, &ctx)
+    }
+
+    /// Two trips far enough apart that the grouper keeps them apart.
+    fn two_trips() -> Vec<Trip> {
+        trips_of(vec![
+            flight(
+                "2026/a.json",
+                "AMS",
+                "LIS",
+                "2026-05-14T07:25:00Z",
+                "2026-05-14T09:50:00Z",
+            ),
+            flight(
+                "2026/b.json",
+                "LIS",
+                "AMS",
+                "2026-05-17T18:40:00Z",
+                "2026-05-17T22:55:00Z",
+            ),
+            flight(
+                "2026/c.json",
+                "AMS",
+                "PRG",
+                "2026-09-01T09:00:00Z",
+                "2026-09-01T11:00:00Z",
+            ),
+        ])
+    }
+
+    /// The Lisbon trip (`2026/a.json` + `2026/b.json`) and the Prague
+    /// one (`2026/c.json`). Selected by id rather than position: the
+    /// grouper doesn't promise an order.
+    const LISBON: &str = "2026-05-lis";
+    const PRAGUE: &str = "2026-09-prg";
+
+    fn store_in(dir: &std::path::Path) -> Store {
+        Store::load(dir).expect("empty store")
+    }
+
+    /// Naming the same reservation twice is a caller mistake; taking
+    /// it at face value would double-count it when deciding whether
+    /// the source trip has been emptied.
+    #[test]
+    fn moving_the_same_reservation_twice_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let to = PRAGUE.to_string();
+
+        let err = move_reservations(
+            &mut store,
+            &trips,
+            &["2026/a.json".to_string(), "2026/a.json".to_string()],
+            &to,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "reservation 2026/a.json named more than once");
+    }
+
+    /// Without this, naming one reservation twice passes the
+    /// "not every reservation" check by counting it as two and
+    /// empties the trip it was meant to preserve.
+    #[test]
+    fn splitting_the_same_reservation_twice_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let id = LISBON.to_string();
+
+        let err = split(
+            &mut store,
+            &trips,
+            &id,
+            &["2026/a.json".to_string(), "2026/a.json".to_string()],
+            Some("new"),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "reservation 2026/a.json named more than once");
+    }
 }
