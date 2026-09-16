@@ -28,10 +28,16 @@ codes     = ["LGW", "LHR"]
 # half a dozen ways (VERNOOIJ/JELMER, Vernooij Jelmer, J Vernooij);
 # one full-name entry catches all of them.
 #
+# Some bookings identify you by email address instead of by name;
+# list those under `emails`. They are matched whole and
+# case-insensitively, so JELMER@JELMER.UK is a hit for the entry
+# below.
+#
 # If unset, tripmate falls back to the current OS user's GECOS
 # "real name" - so a single-user install usually needs nothing here.
 [user]
 names = ["Jelmer Vernooij"]
+emails = ["jelmer@jelmer.uk"]
 
 # Live flight-status pills on the trip page. Off unless api_key is
 # set. The key comes from RapidAPI: sign up, subscribe to the

@@ -197,6 +197,7 @@ async fn trip_page_shows_the_party_and_the_bookings() {
         grouping: Grouper::default(),
         user: tripmate::config::User {
             names: vec!["Jelmer".to_string()],
+            emails: Vec::new(),
         },
         base_path: String::new(),
         csrf: Default::default(),
@@ -263,6 +264,7 @@ async fn other_travellers_bookings_hide_and_reveal() {
             grouping: Grouper::default(),
             user: tripmate::config::User {
                 names: vec!["Jelmer".to_string()],
+                emails: Vec::new(),
             },
             base_path: String::new(),
             csrf: Default::default(),
@@ -332,6 +334,7 @@ async fn a_ticket_for_someone_else_is_labelled() {
         grouping: Grouper::default(),
         user: tripmate::config::User {
             names: vec!["Jelmer".to_string()],
+            emails: Vec::new(),
         },
         base_path: String::new(),
         csrf: Default::default(),

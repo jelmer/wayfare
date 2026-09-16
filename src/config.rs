@@ -317,6 +317,13 @@ fn airport_coord(code: &str) -> Option<crate::model::Coord> {
 /// own catches records that only carry it. A configured full name
 /// matches when every word of it appears in the traveller's name.
 ///
+/// Some extractors identify the traveller by email address rather
+/// than by name, so `emails` lists the addresses the user books
+/// under. Those are compared whole and case-insensitively, not as
+/// tokens: an address is a single opaque identifier, and substring
+/// matching would let `jelmer@jelmer.uk` hit
+/// `jelmer@jelmer.uk.example.net`.
+///
 /// When no names are configured, the GECOS field for the current OS
 /// user is used - the "real name" set at account creation. That
 /// covers the common case (one user, one account, name matches
@@ -325,6 +332,8 @@ fn airport_coord(code: &str) -> Option<crate::model::Coord> {
 pub struct User {
     #[serde(default)]
     pub names: Vec<String>,
+    #[serde(default)]
+    pub emails: Vec<String>,
 }
 
 impl User {
@@ -343,7 +352,7 @@ impl User {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty()
+        self.names.is_empty() && self.emails.is_empty()
     }
 
     /// Whether `name` looks like one of the configured user names.
@@ -354,8 +363,20 @@ impl User {
     /// `Jelmer Vernooij` in the config matches `VERNOOIJ/JELMER`,
     /// `Vernooij, Jelmer` and `J Vernooij`, but not a bare `Jelmer
     /// Ashton` who shares only one name.
+    ///
+    /// A configured email address matches only a candidate equal to
+    /// it, ignoring case and surrounding space. Addresses are
+    /// identifiers rather than names, so no token or substring
+    /// matching applies to them.
     pub fn matches(&self, name: &str) -> bool {
         let candidate = name.to_lowercase();
+        if self
+            .emails
+            .iter()
+            .any(|configured| configured.trim().eq_ignore_ascii_case(candidate.trim()))
+        {
+            return true;
+        }
         self.names.iter().any(|configured| {
             let tokens: Vec<String> = configured
                 .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
@@ -447,6 +468,7 @@ mod tests {
     fn user(names: &[&str]) -> User {
         User {
             names: names.iter().map(|s| (*s).to_string()).collect(),
+            emails: Vec::new(),
         }
     }
 
@@ -467,6 +489,45 @@ mod tests {
         assert!(u.matches("VERNOOIJ/JELMER"));
         assert!(u.matches("Vernooij, Jelmer"));
         assert!(!u.matches("Jelmer Ashton"));
+    }
+
+    /// Some extractors put the booking under the traveller's email
+    /// address instead of their name, so a configured address has to
+    /// match it regardless of the case either side is written in.
+    #[test]
+    fn matches_a_configured_email_address() {
+        let u = User {
+            names: Vec::new(),
+            emails: vec!["jelmer@jelmer.uk".to_string()],
+        };
+        assert!(u.matches("JELMER@JELMER.UK"));
+        assert!(u.matches("jelmer@jelmer.uk"));
+        assert!(u.matches(" jelmer@jelmer.uk "));
+        assert!(!u.matches("someone-else@example.com"));
+    }
+
+    /// Addresses are identifiers, not names: matching them as
+    /// substrings the way names are matched would let a lookalike
+    /// domain read as the user.
+    #[test]
+    fn email_matching_is_not_a_substring_match() {
+        let u = User {
+            names: Vec::new(),
+            emails: vec!["jelmer@jelmer.uk".to_string()],
+        };
+        assert!(!u.matches("jelmer@jelmer.uk.example.net"));
+        assert!(!u.matches("not-jelmer@jelmer.uk"));
+    }
+
+    /// An email-only config still identifies the user, so traveller
+    /// filtering has to stay switched on.
+    #[test]
+    fn a_user_with_only_an_email_is_not_empty() {
+        let u = User {
+            names: Vec::new(),
+            emails: vec!["jelmer@jelmer.uk".to_string()],
+        };
+        assert!(!u.is_empty());
     }
 
     #[test]

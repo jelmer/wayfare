@@ -159,6 +159,7 @@ configured names:
 ```toml
 [user]
 names = ["Jelmer Vernooij"]
+emails = ["jelmer@jelmer.uk"]
 ```
 
 Names are matched as case-insensitive tokens, so one entry catches
@@ -166,6 +167,13 @@ Names are matched as case-insensitive tokens, so one entry catches
 `J Vernooij` (rail). If `[user] names` is unset, tripmate falls back
 to the current OS user's GECOS "real name" - the one set at account
 creation - so single-user installs need no configuration at all.
+
+Some bookings name no one and carry only an email address, either as
+the `underName` itself or as a `Person` with nothing but an `email`.
+List the addresses you book under in `emails` to catch those. Unlike
+names, addresses are compared whole and case-insensitively -
+`JELMER@JELMER.UK` matches the entry above, while a lookalike like
+`jelmer@jelmer.uk.example.net` does not.
 
 Segments booked entirely for someone else are hidden from the
 timeline by default and can be revealed with a link on the trip page,
