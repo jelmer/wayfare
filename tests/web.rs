@@ -1440,6 +1440,53 @@ async fn distant_flights_get_no_pill() {
     );
 }
 
+/// The index carries a world map of every place the listed trips
+/// reached, including home - unlike the per-trip map, which hides it.
+#[tokio::test]
+async fn the_index_shows_a_world_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("id=world-map"), "no map container: {body}");
+    assert!(body.contains("Where you've been"), "no heading: {body}");
+    assert!(
+        body.contains("&quot;AMS&quot;"),
+        "no AMS in payload: {body}"
+    );
+    assert!(
+        body.contains("&quot;LIS&quot;"),
+        "no LIS in payload: {body}"
+    );
+    assert!(
+        body.contains("/assets/leaflet.js"),
+        "no local leaflet: {body}"
+    );
+}
+
+/// The map follows the search: a query that matches nothing leaves
+/// the index with no map at all rather than one showing every place.
+#[tokio::test]
+async fn a_search_with_no_matches_drops_the_world_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/?q=reykjavik").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("id=world-map"), "unexpected map: {body}");
+}
+
+/// An empty store has no map to draw.
+#[tokio::test]
+async fn an_empty_index_has_no_world_map() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let (status, body) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("id=world-map"), "unexpected map: {body}");
+}
+
 /// The trip page renders an embedded map with the stops encoded as
 /// JSON, and pulls in Leaflet from the tripmate binary rather than a
 /// third-party CDN.

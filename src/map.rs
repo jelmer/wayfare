@@ -1,8 +1,9 @@
-//! The set of geographic points shown on a trip's map.
+//! The geographic points shown on the maps.
 //!
-//! The trip page renders an embedded map when it can plot at least
-//! two distinct locations along the itinerary. Coordinates come from
-//! three sources, in order:
+//! Two of them: [`stops`] plots one trip's itinerary on its own page,
+//! and [`visited`] plots every place across all trips on the index.
+//! Both resolve coordinates the same way; they differ in what they
+//! keep. Coordinates come from three sources, in order:
 //!
 //! 1. A [`Place::coord`](crate::model::Place) parsed straight from the
 //!    reservation's `geo` block. Extractors set this for hotels,
@@ -18,11 +19,11 @@
 //! single point at their origin. Consecutive duplicates collapse - an
 //! arrival at AMS followed by a departure from AMS is one dot, not two.
 //!
-//! Home points are dropped when doing so still leaves at least two
-//! points on the map, since a round-trip from London to Rotterdam
+//! On a trip map, home points are dropped when doing so still leaves
+//! at least two points, since a round-trip from London to Rotterdam
 //! otherwise zooms out to include London and the map loses the trip.
 //! When dropping home would leave nothing worth plotting, the home
-//! points stay so the map isn't empty.
+//! points stay so the map isn't empty. The world map keeps home.
 
 use crate::config::Home;
 use crate::geocode::Cache;
@@ -73,6 +74,57 @@ pub async fn stops(trip: &Trip, home: &Home, geocode: &Cache) -> Vec<Stop> {
         return Vec::new();
     }
     kept
+}
+
+/// One place on the world map: a coordinate, a label and how many
+/// trips reached it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Visit {
+    pub coord: Coord,
+    pub label: String,
+    /// Number of trips that touched this location. Drives the marker
+    /// size, so the places you keep going back to read as such.
+    pub trips: usize,
+}
+
+/// Every distinct place across `trips`, for the index page's world
+/// map.
+///
+/// Unlike [`stops`], this is not an itinerary: the points carry no
+/// order and nothing is drawn between them. Home is kept - on a map
+/// of everywhere you have been, where you live belongs on it.
+///
+/// Places collapse by coordinate, so the same airport across twenty
+/// trips is one marker with a count of twenty rather than twenty
+/// markers stacked on one pixel. The label is the first one seen for
+/// that coordinate.
+pub async fn visited(trips: &[&Trip], geocode: &Cache) -> Vec<Visit> {
+    let mut out: Vec<Visit> = Vec::new();
+    for trip in trips {
+        // Per trip, so a return flight through the same airport
+        // counts once rather than twice.
+        let mut seen: Vec<Coord> = Vec::new();
+        for segment in &trip.segments {
+            for place in segment_places(segment) {
+                let Some(coord) = coord_of_async(place, geocode).await else {
+                    continue;
+                };
+                if seen.contains(&coord) {
+                    continue;
+                }
+                seen.push(coord);
+                match out.iter_mut().find(|v| v.coord == coord) {
+                    Some(visit) => visit.trips += 1,
+                    None => out.push(Visit {
+                        coord,
+                        label: place.label().to_string(),
+                        trips: 1,
+                    }),
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The places a segment contributes to the map, in the order they are
@@ -380,6 +432,127 @@ mod tests {
             unresolvable,
         ]);
         assert!(plot(&trip, &london_home()).is_empty());
+    }
+
+    /// Run `visited` under the same current-thread runtime trick as
+    /// `plot`.
+    fn world(trips: &[&Trip]) -> Vec<Visit> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(visited(trips, &Cache::default()))
+    }
+
+    /// The same airport on the outbound and the return is one marker
+    /// counted once, not two markers or a count of two.
+    #[test]
+    fn a_return_trip_counts_each_place_once() {
+        let trip = one_trip(vec![
+            flight("LHR", "LIS", "2026-05-14T08:00:00Z", "2026-05-14T11:00:00Z"),
+            flight("LIS", "LHR", "2026-05-17T18:00:00Z", "2026-05-17T22:00:00Z"),
+        ]);
+        let visits = world(&[&trip]);
+        let mut seen: Vec<(&str, usize)> =
+            visits.iter().map(|v| (v.label.as_str(), v.trips)).collect();
+        seen.sort();
+        assert_eq!(seen, [("LHR", 1), ("LIS", 1)]);
+    }
+
+    /// Two trips through the same airport collapse to one marker
+    /// whose count is two - that is what sizes the dot.
+    #[test]
+    fn repeat_visits_accumulate_across_trips() {
+        let first = one_trip(vec![flight(
+            "LHR",
+            "LIS",
+            "2026-05-14T08:00:00Z",
+            "2026-05-14T11:00:00Z",
+        )]);
+        let second = one_trip(vec![flight(
+            "LHR",
+            "AMS",
+            "2026-08-02T08:00:00Z",
+            "2026-08-02T10:00:00Z",
+        )]);
+        let visits = world(&[&first, &second]);
+        let mut seen: Vec<(&str, usize)> =
+            visits.iter().map(|v| (v.label.as_str(), v.trips)).collect();
+        seen.sort();
+        assert_eq!(seen, [("AMS", 1), ("LHR", 2), ("LIS", 1)]);
+    }
+
+    /// Home is kept: the world map is about everywhere you have been,
+    /// and the trip map's reason for hiding home does not apply.
+    #[test]
+    fn home_stays_on_the_world_map() {
+        // Two non-home stops, so the trip map's home-drop rule fires.
+        let trip = one_trip(vec![
+            flight("LHR", "AMS", "2026-05-14T08:00:00Z", "2026-05-14T10:00:00Z"),
+            flight("AMS", "LIS", "2026-05-14T12:00:00Z", "2026-05-14T15:00:00Z"),
+            flight("LIS", "LHR", "2026-05-17T18:00:00Z", "2026-05-17T22:00:00Z"),
+        ]);
+        assert_eq!(
+            plot(&trip, &london_home())
+                .iter()
+                .map(|s| s.label.as_str())
+                .collect::<Vec<_>>(),
+            ["AMS", "LIS"]
+        );
+        let visits = world(&[&trip]);
+        let mut labels: Vec<&str> = visits.iter().map(|v| v.label.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, ["AMS", "LHR", "LIS"]);
+    }
+
+    /// A hotel's own `geo` block lands on the map alongside the
+    /// flight endpoints that carried you there.
+    #[test]
+    fn a_geo_block_lands_on_the_world_map() {
+        let trip = one_trip(vec![
+            flight("LHR", "LIS", "2026-05-14T08:00:00Z", "2026-05-14T11:00:00Z"),
+            hotel(
+                "Alegria",
+                Coord {
+                    lat: 38.72,
+                    lon: -9.14,
+                },
+                "2026-05-14T15:00:00",
+                "2026-05-17T11:00:00",
+            ),
+        ]);
+        let visits = world(&[&trip]);
+        let mut labels: Vec<&str> = visits.iter().map(|v| v.label.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, ["Alegria", "LHR", "LIS"]);
+        assert!(visits.iter().all(|v| v.trips == 1));
+    }
+
+    /// Places that resolve to nothing are left off rather than
+    /// plotted at the origin.
+    #[test]
+    fn unresolvable_places_stay_off_the_world_map() {
+        let mut stay = hotel(
+            "Somewhere",
+            Coord { lat: 0.0, lon: 0.0 },
+            "2026-05-14T15:00:00",
+            "2026-05-17T11:00:00",
+        );
+        stay.origin.as_mut().unwrap().coord = None;
+        let trip = one_trip(vec![
+            flight("LHR", "LIS", "2026-05-14T08:00:00Z", "2026-05-14T11:00:00Z"),
+            stay,
+        ]);
+        let visits = world(&[&trip]);
+        let mut labels: Vec<&str> = visits.iter().map(|v| v.label.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, ["LHR", "LIS"]);
+    }
+
+    /// No trips, no map.
+    #[test]
+    fn no_trips_produce_no_points() {
+        assert_eq!(world(&[]), Vec::new());
     }
 
     /// No home configured: every point stays.
