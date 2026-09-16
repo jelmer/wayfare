@@ -38,7 +38,7 @@ use tracing::warn;
 
 use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
-use crate::map::{self, Stop};
+use crate::map::{self, Stop, Visit};
 use crate::model::{Money, Seat, Segment, SegmentKind};
 use crate::stats::Totals;
 use crate::store::{self, Reservations, Ticket};
@@ -572,6 +572,14 @@ async fn index(
         body.push_str(&trip_list(&past, &state));
     }
     if !upcoming.is_empty() || !past.is_empty() {
+        // Drawn from the trips in view, so a search narrows the map
+        // to the matches rather than always showing everything.
+        let in_view: Vec<&Trip> = upcoming.iter().chain(past.iter()).collect();
+        let visits = map::visited(&in_view, &state.geocode).await;
+        if !visits.is_empty() {
+            body.push_str("<h2>Where you've been</h2>");
+            body.push_str(&world_map_panel(&visits, &state));
+        }
         body.push_str("<h2>Totals</h2>");
         body.push_str(&totals_panel(upcoming.iter().chain(past.iter())));
     }
@@ -1046,6 +1054,37 @@ fn map_panel(stops: &[Stop], state: &AppState) -> String {
     format!(
         "<link rel=stylesheet href=\"{css}\">\
          <div class=trip-map id=trip-map data-stops='{payload}'></div>\
+         <script src=\"{js}\" defer></script>",
+        css = esc(&state.url("/assets/leaflet.css")),
+        js = esc(&state.url("/assets/leaflet.js")),
+        payload = esc(&payload),
+    )
+}
+
+/// The index page's world map: every place any trip reached, drawn
+/// as markers with no line between them. Sized by visit count, so
+/// the cities you return to stand out from the ones you passed
+/// through once.
+///
+/// Shares Leaflet and the tile source with [`map_panel`], but takes
+/// a separate container id - the two never appear on the same page,
+/// and the init script keys off the id to decide which to draw.
+fn world_map_panel(visits: &[Visit], state: &AppState) -> String {
+    let points: Vec<serde_json::Value> = visits
+        .iter()
+        .map(|v| {
+            serde_json::json!({
+                "lat": v.coord.lat,
+                "lon": v.coord.lon,
+                "label": v.label,
+                "trips": v.trips,
+            })
+        })
+        .collect();
+    let payload = serde_json::to_string(&points).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "<link rel=stylesheet href=\"{css}\">\
+         <div class=\"trip-map world-map\" id=world-map data-stops='{payload}'></div>\
          <script src=\"{js}\" defer></script>",
         css = esc(&state.url("/assets/leaflet.css")),
         js = esc(&state.url("/assets/leaflet.js")),
@@ -2526,6 +2565,8 @@ button:hover{border-color:var(--accent)}\
 .trip-map .leaflet-container{background:var(--card);height:100%;width:100%;font:inherit}\
 .trip-map .trip-map-dot{width:.7rem;height:.7rem;background:var(--accent);border:2px solid var(--card);border-radius:99px;box-shadow:0 0 0 1px var(--accent)}\
 .trip-map .trip-map-label{font:600 .75rem/1.1 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--fg);padding:.15rem .4rem;background:var(--card);border:1px solid var(--line);border-radius:4px;white-space:nowrap}\
+.world-map{height:24rem}\
+.world-map .world-map-dot{background:var(--accent);border:2px solid var(--card);border-radius:99px;opacity:.85;transform:translate(-50%,-50%)}\
 .unfiled-note{margin:0 0 1rem;font-size:.9rem;color:var(--dim)}\
 .unfiled{display:flex;flex-direction:column;gap:.6rem}\
 .unfiled-item{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.7rem 1rem}\
@@ -2556,22 +2597,37 @@ if(e.key!=='Escape')return;\
 for(let p of document.querySelectorAll('details.popover[open]'))p.open=false;\
 });\
 window.addEventListener('load',()=>{\
-let el=document.getElementById('trip-map');\
+let el=document.getElementById('trip-map')||document.getElementById('world-map');\
 if(!el||typeof L==='undefined')return;\
 let stops;try{stops=JSON.parse(el.dataset.stops||'[]')}catch(e){return}\
-if(stops.length<2)return;\
+let world=el.id==='world-map';\
+if(stops.length<(world?1:2))return;\
 let map=L.map(el,{scrollWheelZoom:false,attributionControl:true});\
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',\
 {maxZoom:19,attribution:'&copy; <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a>'}).addTo(map);\
 let latlngs=stops.map(s=>[s.lat,s.lon]);\
-L.polyline(latlngs,{color:'#3d7ebd',weight:3,opacity:.8}).addTo(map);\
+let esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));\
+/* The world map is a scatter of unrelated places; joining them in\
+   trip order would draw a journey that never happened. */\
+if(!world)L.polyline(latlngs,{color:'#3d7ebd',weight:3,opacity:.8}).addTo(map);\
 for(let s of stops){\
-let icon=L.divIcon({className:'',iconSize:null,\
-html:'<div class=trip-map-dot></div><div class=trip-map-label>'+\
-s.label.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))+'</div>'});\
-L.marker([s.lat,s.lon],{icon}).addTo(map);\
+let icon;\
+if(world){\
+/* Area grows with visits, capped so one much-repeated city stays\
+   a dot rather than a blob covering its neighbours. */\
+let d=Math.min(.55+Math.sqrt(s.trips||1)*.25,1.5);\
+icon=L.divIcon({className:'',iconSize:null,\
+html:'<div class=world-map-dot style=\"width:'+d+'rem;height:'+d+'rem\"></div>'});\
+}else{\
+icon=L.divIcon({className:'',iconSize:null,\
+html:'<div class=trip-map-dot></div><div class=trip-map-label>'+esc(s.label)+'</div>'});\
+}\
+let m=L.marker([s.lat,s.lon],{icon}).addTo(map);\
+if(world)m.bindTooltip(esc(s.label)+(s.trips>1?' ('+s.trips+' trips)':''));\
 }\
 map.fitBounds(L.latLngBounds(latlngs),{padding:[24,24]});\
+/* A single place would otherwise fill the frame at street level. */\
+if(world&&map.getZoom()>6)map.setZoom(6);\
 });\
 ";
 
