@@ -421,14 +421,14 @@ pub struct Service {
 
 impl Service {
     pub fn from_config(config: &Config) -> Result<Option<Self>> {
-        if !config.is_enabled() {
+        // No key means the feature is off, which is the default.
+        let Some(api_key) = config.api_key().map(str::to_string) else {
             return Ok(None);
-        }
+        };
         let Some(dir) = crate::config::flight_status_cache_dir() else {
             tracing::warn!("no cache directory available; flight status disabled");
             return Ok(None);
         };
-        let api_key = config.api_key.clone().unwrap();
         let provider: Box<dyn Provider> = Box::new(AeroDataBoxProvider::new(api_key)?);
         Ok(Some(Self {
             cache: Cache::new(dir, config.cache_ttl_minutes),

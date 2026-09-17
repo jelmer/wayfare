@@ -18,11 +18,12 @@
 //! mailsift writes to these directories continuously, a personal
 //! archive is a few thousand small files, and a stale trip list is a
 //! worse failure than a few milliseconds of I/O.
+//!
+//! Binding and serving the sockets these pages are served over lives
+//! in [`crate::listen`].
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,49 +40,13 @@ use tracing::warn;
 
 use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
+use crate::html::{esc, page};
 use crate::map::{self, Stop, Visit};
 use crate::model::{Money, Seat, Segment, SegmentKind};
 use crate::stats::Totals;
 use crate::store::{self, Reservations, Ticket};
 use crate::trip::{self, Booking, Grouper, Layover, Trip, format_duration};
 use crate::trips::Store;
-
-/// How the server should listen. Mirrors mailsift's
-/// `--listen unix:/path` / `host:port` convention so the two are
-/// deployed the same way.
-///
-/// Several of these can be served at once: a unix socket for a
-/// reverse proxy and a TCP port for direct access, say.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Listen {
-    Tcp(SocketAddr),
-    Unix(PathBuf),
-}
-
-impl Listen {
-    /// Parse `unix:/path`, or fall back to a TCP `SocketAddr`.
-    pub fn parse(spec: &str) -> Result<Self> {
-        if let Some(path) = spec.strip_prefix("unix:") {
-            if path.is_empty() {
-                anyhow::bail!("listen spec {spec:?} has an empty socket path");
-            }
-            return Ok(Self::Unix(PathBuf::from(path)));
-        }
-        let addr: SocketAddr = spec
-            .parse()
-            .with_context(|| format!("parsing listen spec {spec:?}"))?;
-        Ok(Self::Tcp(addr))
-    }
-}
-
-impl std::fmt::Display for Listen {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Tcp(addr) => write!(f, "{addr}"),
-            Self::Unix(path) => write!(f, "unix:{}", path.display()),
-        }
-    }
-}
 
 /// Normalise a user-supplied `--base-path`:
 /// - empty or `/` yields `""` (served at the site root)
@@ -97,11 +62,6 @@ pub fn normalise_base_path(raw: &str) -> String {
     }
     s
 }
-
-/// Permissions for a unix listen socket. 0666 so a reverse proxy
-/// running as another user can connect; the socket lives under $HOME,
-/// so the directory is what actually restricts access.
-pub const DEFAULT_SOCKET_MODE: u32 = 0o666;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -281,170 +241,6 @@ fn asset(body: &'static str, content_type: &'static str) -> Response {
         .into_response()
 }
 
-/// Serve the app on every requested socket at once.
-///
-/// All of them are bound before any is served, so a half-usable
-/// server isn't left running when the second address is already taken.
-/// Ctrl-C stops them together.
-pub async fn serve(state: AppState, listen: &[Listen], socket_mode: Option<u32>) -> Result<()> {
-    if listen.is_empty() {
-        anyhow::bail!("no listen address given");
-    }
-    let app = router(state);
-    let mode = socket_mode.unwrap_or(DEFAULT_SOCKET_MODE);
-
-    let mut bound = Vec::with_capacity(listen.len());
-    for spec in listen {
-        bound.push(bind(spec, mode).await?);
-    }
-
-    // One Ctrl-C wakes every accept loop: the signal future is
-    // awaited once and the result fanned out over a watch channel,
-    // since `tokio::signal::ctrl_c` can't be awaited from several
-    // places at once.
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
-        shutdown().await;
-        let _ = tx.send(true);
-    });
-
-    let mut tasks = Vec::with_capacity(bound.len());
-    for listener in bound {
-        let app = app.clone();
-        let rx = rx.clone();
-        tasks.push(tokio::spawn(async move { listener.serve(app, rx).await }));
-    }
-
-    // Any listener failing takes the whole server down: the remaining
-    // ones would otherwise keep the process alive while silently
-    // serving less than was asked for.
-    let mut result = Ok(());
-    for task in tasks {
-        match task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                if result.is_ok() {
-                    result = Err(err);
-                }
-            }
-            Err(err) => {
-                if result.is_ok() {
-                    result = Err(anyhow::Error::new(err).context("listener task panicked"));
-                }
-            }
-        }
-    }
-    result
-}
-
-/// A bound socket, ready to accept.
-enum Bound {
-    Tcp(tokio::net::TcpListener),
-    Unix(tokio::net::UnixListener, PathBuf),
-}
-
-/// Bind one [`Listen`], logging what was bound. Binding is separated
-/// from accepting so every address is checked before the first
-/// request is served.
-async fn bind(listen: &Listen, mode: u32) -> Result<Bound> {
-    match listen {
-        Listen::Tcp(addr) => {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("binding {addr}"))?;
-            let bound = listener.local_addr().unwrap_or(*addr);
-            tracing::info!(%bound, "listening");
-            Ok(Bound::Tcp(listener))
-        }
-        Listen::Unix(path) => {
-            // Best-effort removal of a stale socket. systemd's
-            // ExecStartPre does this too, but running by hand benefits.
-            let _ = fs::remove_file(path);
-            let listener = tokio::net::UnixListener::bind(path)
-                .with_context(|| format!("binding {}", path.display()))?;
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = fs::metadata(path)
-                    .with_context(|| format!("stat {}", path.display()))?
-                    .permissions();
-                perms.set_mode(mode);
-                fs::set_permissions(path, perms)
-                    .with_context(|| format!("chmod {}", path.display()))?;
-            }
-            tracing::info!(path = %path.display(), mode = format!("{mode:o}"), "listening");
-            Ok(Bound::Unix(listener, path.clone()))
-        }
-    }
-}
-
-impl Bound {
-    /// Accept until `shutdown` flips. The unix socket is unlinked on
-    /// the way out so a restart doesn't trip over it.
-    async fn serve(
-        self,
-        app: Router,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<()> {
-        match self {
-            Self::Tcp(listener) => axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown.wait_for(|stop| *stop).await;
-                })
-                .await
-                .context("serving HTTP"),
-            Self::Unix(listener, path) => {
-                let result = serve_unix(listener, app, shutdown).await;
-                let _ = fs::remove_file(&path);
-                result
-            }
-        }
-    }
-}
-
-/// Accept-loop for a unix socket. axum 0.7's `serve` only takes a
-/// `TcpListener`, so hyper is driven directly here. Each connection
-/// gets its own task and a `Router` clone, which is cheap (an `Arc`
-/// internally).
-async fn serve_unix(
-    listener: tokio::net::UnixListener,
-    app: Router,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    use hyper::body::Incoming;
-    use hyper::service::service_fn;
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
-    use tower_service::Service;
-
-    loop {
-        let stream = tokio::select! {
-            accepted = listener.accept() => accepted.context("accepting connection")?.0,
-            _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
-        };
-        let io = TokioIo::new(stream);
-        let app = app.clone();
-        tokio::spawn(async move {
-            let svc = service_fn(move |req: hyper::Request<Incoming>| {
-                let mut app = app.clone();
-                let req = req.map(axum::body::Body::new);
-                async move { app.call(req).await }
-            });
-            if let Err(err) = Builder::new(TokioExecutor::new())
-                .serve_connection(io, svc)
-                .await
-            {
-                warn!(error = %err, "connection failed");
-            }
-        });
-    }
-}
-
-async fn shutdown() {
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        warn!(error = %e, "failed to install Ctrl-C handler");
-    }
-}
-
 /// Anything that went wrong serving a request. Rendered as a plain
 /// status code plus message; there is no user to apologise to beyond
 /// the one running the binary.
@@ -462,10 +258,14 @@ impl From<anyhow::Error> for Error {
         warn!(error = message, "request failed");
         // Naming a trip or booking that doesn't exist is the caller's
         // mistake, not a server fault - a stale bookmark or a form
-        // submitted after the trip was deleted in another window.
-        let status = match message.contains("no such trip") {
-            true => StatusCode::NOT_FOUND,
-            false => StatusCode::INTERNAL_SERVER_ERROR,
+        // submitted after the trip was deleted in another window. So
+        // is a form asking for a trip that ends before it starts.
+        let status = if message.contains("no such trip") {
+            StatusCode::NOT_FOUND
+        } else if message.contains("before it starts") || message.contains("named more than once") {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
         };
         Error(status, message)
     }
@@ -2590,242 +2390,6 @@ fn time_range(segment: &Segment) -> String {
     format!("{left} - {right}")
 }
 
-/// Minimal HTML escaping for the five characters that matter in
-/// element text and double-quoted attribute values.
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-fn page(title: &str, body: &str) -> String {
-    format!(
-        "<!doctype html><html lang=en><head><meta charset=utf-8>\
-         <meta name=viewport content=\"width=device-width, initial-scale=1\">\
-         <title>{title} - tripmate</title><style>{STYLE}</style></head>\
-         <body><main>{body}</main><script>{SCRIPT}</script></body></html>",
-        title = esc(title),
-    )
-}
-
-/// Per-kind accent colours, keyed by the class [`SegmentKind::as_str`]
-/// puts on each entry.
-const STYLE: &str = "\
-:root{color-scheme:light dark;--fg:#1a1a1a;--dim:#666;--bg:#fdfdfc;--card:#fff;--line:#e2e2df;--accent:#2f5d8a}\
-@media(prefers-color-scheme:dark){:root{--fg:#e8e8e6;--dim:#9a9a96;--bg:#16171a;--card:#1e2024;--line:#2e3138;--accent:#7fb0e0}}\
-*{box-sizing:border-box}\
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}\
-main{max-width:46rem;margin:0 auto;padding:2rem 1.25rem 4rem}\
-a{color:var(--accent)}\
-h1{font-size:1.6rem;margin:0 0 .25rem}\
-h2{font-size:.85rem;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);margin:2rem 0 .75rem;font-weight:600}\
-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}\
-.subtitle{color:var(--dim);margin:0 0 1rem}\
-.back{margin:0 0 1rem;font-size:.9rem}\
-.empty{color:var(--dim)}\
-ul,ol{list-style:none;margin:0;padding:0}\
-.trips li{margin-bottom:.5rem}\
-.trips a{display:grid;grid-template-columns:9.5rem 1fr;gap:.15rem 1rem;\
-padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-radius:8px;text-decoration:none;color:inherit}\
-.trips a:hover{border-color:var(--accent)}\
-.trips .when{color:var(--dim);font-size:.9rem;display:flex;flex-direction:column;gap:.1rem}\
-.eta{color:var(--accent);font-size:.85rem}\
-.trips .eta{font-size:.8rem}\
-.trips .title{font-weight:600}\
-.trips .meta{color:var(--dim);font-size:.85rem;display:flex;flex-direction:column;gap:.1rem}\
-.trips .others{font-size:.8rem}\
-.trips .kinds{display:flex;flex-wrap:wrap;gap:.3rem}\
-.chip{font-size:.75rem;padding:.1rem .45rem;border-radius:99px;background:var(--line);color:var(--dim)}\
-.timeline .day{margin-bottom:1.5rem}\
-.timeline .day h2{margin:0 0 .5rem;color:var(--fg);text-transform:none;letter-spacing:0;font-size:.95rem}\
-.segment{display:grid;grid-template-columns:8rem 1fr;gap:1rem;padding:.7rem 1rem;\
-background:var(--card);border:1px solid var(--line);border-left:3px solid var(--dim);border-radius:6px;margin-bottom:.4rem}\
-.segment .time{color:var(--dim);font-size:.9rem;font-variant-numeric:tabular-nums}\
-.segment .summary{display:block;font-weight:600}\
-.segment .notes{display:block;color:var(--dim);font-size:.85rem}\
-.segment.flight{border-left-color:#3d7ebd}\
-.segment.train{border-left-color:#4f9a5e}\
-.segment.bus{border-left-color:#b08a3a}\
-.segment.boat{border-left-color:#3f9aa8}\
-.segment.lodging{border-left-color:#9a6bb5}\
-.segment.event{border-left-color:#c2643f}\
-.segment.food{border-left-color:#bf5d76}\
-.status{display:inline-block;margin-left:.5rem;padding:.05rem .45rem;border-radius:99px;\
-font-size:.7rem;font-weight:500;letter-spacing:.02em;vertical-align:.1rem;background:var(--line);color:var(--dim)}\
-.status-on-time,.status-boarding,.status-departed,.status-en-route,.status-landed{background:#204b30;color:#a7dcb2}\
-.status-delayed{background:#5a3b18;color:#f0c98a}\
-.status-cancelled,.status-diverted{background:#5a2222;color:#f3a8a8}\
-.layover{display:grid;grid-template-columns:8rem 1fr;gap:1rem;padding:.15rem 1rem .15rem 1rem;color:var(--dim);font-size:.85rem;font-style:italic;margin:.1rem 0}\
-.layover .summary{font-weight:normal}\
-.tickets{margin-top:.35rem;font-size:.85rem}\
-.tickets li{margin-top:.15rem}\
-.subtitle .party{color:var(--dim)}\
-.subtitle .you{color:var(--dim)}\
-.subtitle .others{color:var(--dim)}\
-.segment.for-others{opacity:.7;border-left-style:dashed}\
-.others-toggle{margin:1rem 0;font-size:.9rem}\
-.tickets .for-others .for{color:var(--dim);font-style:italic}\
-.bookings{display:flex;flex-direction:column;gap:.5rem}\
-.bookings>li{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.6rem .85rem}\
-.bookings .ref{font-size:.85rem;color:var(--dim)}\
-.bookings .party{font-size:.85rem;color:var(--dim);margin-top:.1rem}\
-.bookings .legs{margin-top:.3rem;font-size:.85rem}\
-.bookings .legs li{display:flex;gap:.6rem;padding:.05rem 0}\
-.bookings .legs .when{color:var(--dim);min-width:4rem}\
-.totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.5rem;\
-padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-radius:8px;margin:0}\
-.totals dt{color:var(--dim);font-size:.75rem;text-transform:uppercase;letter-spacing:.06em}\
-.totals dd{margin:.1rem 0 0;font-weight:600;font-variant-numeric:tabular-nums}\
-.edit{display:flex;flex-direction:column;gap:.75rem}\
-.edit form{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.85rem 1rem}\
-.edit .fields{display:flex;flex-wrap:wrap;gap:.6rem;align-items:flex-end}\
-.edit label{display:flex;flex-direction:column;gap:.2rem;font-size:.8rem;color:var(--dim)}\
-.edit .note{margin:0 0 .6rem;color:var(--dim);font-size:.85rem}\
-.edit .danger{border-color:#a5544a}\
-input,select{font:inherit;padding:.3rem .4rem;border:1px solid var(--line);border-radius:4px;\
-background:var(--bg);color:var(--fg)}\
-button{font:inherit;padding:.35rem .8rem;border:1px solid var(--line);border-radius:4px;\
-background:var(--bg);color:var(--fg);cursor:pointer}\
-button:hover{border-color:var(--accent)}\
-.danger button{border-color:#a5544a;color:#c06a5e}\
-.actions{display:flex;gap:.25rem;margin-top:.4rem}\
-.actions a.iconbtn{text-decoration:none}\
-.actions form.inline{display:contents}\
-.hero{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:6px;padding:1rem 1.15rem;margin:0 0 1.5rem}\
-.hero h1{margin:.1rem 0 .35rem}\
-.hero .kind-label{display:inline-block;font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);font-weight:600}\
-.hero .hero-date{margin:0;color:var(--dim)}\
-.hero.flight{border-left-color:#2f6fb2}\
-.hero.train{border-left-color:#4f9a5e}\
-.hero.bus{border-left-color:#b08a3a}\
-.hero.boat{border-left-color:#3f9aa8}\
-.hero.lodging{border-left-color:#9a6bb5}\
-.hero.event{border-left-color:#c2643f}\
-.hero.food{border-left-color:#bf5d76}\
-.facts{display:grid;grid-template-columns:7rem 1fr;gap:.35rem 1rem;margin:0 0 1.5rem}\
-.facts dt{color:var(--dim);font-size:.85rem;text-transform:uppercase;letter-spacing:.05em;font-weight:600}\
-.facts dd{margin:0;overflow-wrap:anywhere}\
-.facts div{display:contents}\
-.action-links{display:flex;flex-wrap:wrap;gap:.5rem;margin:0 0 1.5rem}\
-.action-link{display:inline-block;padding:.4rem .8rem;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--accent);text-decoration:none;font-size:.9rem}\
-.action-link:hover{border-color:var(--accent)}\
-.related{margin:0;font-size:.9rem}\
-.related li{margin:.15rem 0}\
-.raw-link{margin-top:2rem;color:var(--dim);font-size:.85rem}\
-.raw-link a{color:var(--dim)}\
-.popover{position:relative}\
-.iconbtn{display:inline-block;padding:.1rem .45rem;font-size:.9rem;line-height:1.2;color:var(--dim);background:none;border:1px solid transparent;border-radius:4px;cursor:pointer;user-select:none;list-style:none}\
-.iconbtn::-webkit-details-marker{display:none}\
-.iconbtn::marker{content:''}\
-.iconbtn:hover{color:var(--fg);border-color:var(--line);background:var(--card)}\
-.iconbtn.danger:hover{color:#c06a5e;border-color:#a5544a}\
-.popover[open]>.iconbtn{color:var(--fg);border-color:var(--line);background:var(--card)}\
-.popup{margin-top:.35rem;padding:.75rem .9rem;border:1px solid var(--line);border-radius:6px;background:var(--card)}\
-.popover.floating>.popup{position:absolute;top:100%;left:0;z-index:20;min-width:16rem;max-width:24rem;box-shadow:0 4px 14px rgba(0,0,0,.15)}\
-.header-actions{display:inline-flex;gap:.2rem;vertical-align:middle}\
-.header-popover{display:inline-block;vertical-align:middle}\
-.header-popover.floating>.popup{left:auto;right:0;max-width:30rem}\
-.header-popover.anchor-left.floating>.popup{left:0;right:auto}\
-.popup form.fields{display:flex;flex-wrap:wrap;gap:.5rem;align-items:flex-end;margin:0}\
-.popup form.fields+form.fields{margin-top:.55rem;padding-top:.55rem;border-top:1px solid var(--line)}\
-.popup .note{margin:0 0 .55rem;color:var(--dim);font-size:.85rem}\
-.popup label{display:flex;flex-direction:column;gap:.2rem;font-size:.8rem;color:var(--dim)}\
-.search{display:flex;gap:.4rem;margin:0 0 1rem}\
-.search label{flex:1;display:flex}\
-.search input{flex:1;width:100%;padding:.4rem .6rem}\
-.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}\
-.trip-map{height:20rem;margin:0 0 1.25rem;border:1px solid var(--line);border-radius:8px;background:var(--card);overflow:hidden}\
-.trip-map .leaflet-container{background:var(--card);height:100%;width:100%;font:inherit}\
-.trip-map .trip-map-dot{width:.7rem;height:.7rem;background:var(--accent);border:2px solid var(--card);border-radius:99px;box-shadow:0 0 0 1px var(--accent)}\
-.trip-map .trip-map-label{font:600 .75rem/1.1 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--fg);padding:.15rem .4rem;background:var(--card);border:1px solid var(--line);border-radius:4px;white-space:nowrap}\
-.world-map{height:24rem}\
-.world-map .world-map-dot{background:var(--accent);border:2px solid var(--card);border-radius:99px;opacity:.85;transform:translate(-50%,-50%)}\
-.unfiled-note{margin:0 0 1rem;font-size:.9rem;color:var(--dim)}\
-.unfiled{display:flex;flex-direction:column;gap:.6rem}\
-.unfiled-item{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.7rem 1rem}\
-.unfiled-item .meta{display:flex;justify-content:space-between;gap:1rem;font-size:.85rem;color:var(--dim);margin-bottom:.35rem}\
-.unfiled-item .source{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\
-.segments-plain{font-size:.9rem}\
-.segments-plain li{padding:.05rem 0}\
-.segments-plain .summary{font-weight:600}\
-.segments-plain a.summary{color:inherit;text-decoration:none}\
-.segments-plain a.summary:hover{color:var(--accent);text-decoration:underline}\
-.dismissed-list{margin-top:1.5rem;border-top:1px solid var(--line);padding-top:1rem}\
-.dismissed-list>summary{cursor:pointer;font-size:.9rem;color:var(--dim)}\
-.dismissed-list>summary:hover{color:var(--fg)}\
-.dismissed-list .subtitle{margin:.4rem 0 .8rem}\
-.dismissed-list .unfiled-item{opacity:.75}\
-.dismissed-list .unfiled-item:hover{opacity:1}\
-";
-
-/// Turns the per-segment `<details>` popovers into floating popups:
-/// only one is open at a time, and a click or Escape outside closes
-/// them. Without this the popovers still work; they just expand
-/// inline and don't auto-close.
-const SCRIPT: &str = "\
-for(let p of document.querySelectorAll('details.popover'))p.classList.add('floating');\
-document.addEventListener('click',e=>{\
-for(let p of document.querySelectorAll('details.popover[open]'))\
-if(!p.contains(e.target))p.open=false;\
-});\
-document.addEventListener('toggle',e=>{\
-if(!e.target.matches('details.popover')||!e.target.open)return;\
-for(let p of document.querySelectorAll('details.popover[open]'))\
-if(p!==e.target)p.open=false;\
-},true);\
-document.addEventListener('keydown',e=>{\
-if(e.key!=='Escape')return;\
-for(let p of document.querySelectorAll('details.popover[open]'))p.open=false;\
-});\
-window.addEventListener('load',()=>{\
-let el=document.getElementById('trip-map')||document.getElementById('world-map');\
-if(!el||typeof L==='undefined')return;\
-let stops;try{stops=JSON.parse(el.dataset.stops||'[]')}catch(e){return}\
-let world=el.id==='world-map';\
-if(stops.length<(world?1:2))return;\
-let map=L.map(el,{scrollWheelZoom:false,attributionControl:true});\
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',\
-{maxZoom:19,attribution:'&copy; <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a>'}).addTo(map);\
-let latlngs=stops.map(s=>[s.lat,s.lon]);\
-let esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));\
-/* The world map is a scatter of unrelated places; joining them in\
-   trip order would draw a journey that never happened. */\
-if(!world)L.polyline(latlngs,{color:'#3d7ebd',weight:3,opacity:.8}).addTo(map);\
-for(let s of stops){\
-let icon;\
-if(world){\
-/* Area grows with visits, capped so one much-repeated city stays\
-   a dot rather than a blob covering its neighbours. */\
-let d=Math.min(.55+Math.sqrt(s.trips||1)*.25,1.5);\
-icon=L.divIcon({className:'',iconSize:null,\
-html:'<div class=world-map-dot style=\"width:'+d+'rem;height:'+d+'rem\"></div>'});\
-}else{\
-icon=L.divIcon({className:'',iconSize:null,\
-html:'<div class=trip-map-dot></div><div class=trip-map-label>'+esc(s.label)+'</div>'});\
-}\
-let m=L.marker([s.lat,s.lon],{icon}).addTo(map);\
-if(world)m.bindTooltip(esc(s.label)+(s.trips>1?' ('+s.trips+' trips)':''));\
-}\
-map.fitBounds(L.latLngBounds(latlngs),{padding:[24,24]});\
-/* A single place would otherwise fill the frame at street level. */\
-if(world&&map.getZoom()>6)map.setZoom(6);\
-});\
-";
-
-/// Referenced so the kind classes above stay tied to the enum: adding
-/// a variant without a colour is a compile-time reminder, not a
-/// silently unstyled row.
-const _: fn(SegmentKind) -> &'static str = SegmentKind::as_str;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2954,33 +2518,6 @@ mod tests {
         seg.start = crate::model::parse_timestamp("2026-08-09").unwrap();
         seg.end = Some(crate::model::parse_timestamp("2026-08-14").unwrap());
         assert_eq!(duration_label(&seg).as_deref(), Some("5 nights"));
-    }
-
-    #[test]
-    fn listen_spec_picks_transport() {
-        assert_eq!(
-            Listen::parse("unix:/run/tripmate.sock").unwrap(),
-            Listen::Unix(PathBuf::from("/run/tripmate.sock"))
-        );
-        assert_eq!(
-            Listen::parse("127.0.0.1:3000").unwrap(),
-            Listen::Tcp("127.0.0.1:3000".parse().unwrap())
-        );
-        assert_eq!(
-            Listen::parse("not-an-address").unwrap_err().to_string(),
-            "parsing listen spec \"not-an-address\""
-        );
-        assert_eq!(
-            Listen::parse("unix:").unwrap_err().to_string(),
-            "listen spec \"unix:\" has an empty socket path"
-        );
-    }
-
-    #[test]
-    fn listen_spec_round_trips_through_display() {
-        for spec in ["127.0.0.1:3000", "unix:/run/tripmate.sock"] {
-            assert_eq!(Listen::parse(spec).unwrap().to_string(), spec);
-        }
     }
 }
 

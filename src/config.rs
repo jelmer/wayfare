@@ -85,12 +85,15 @@ impl Default for FlightStatus {
 }
 
 impl FlightStatus {
-    /// Whether the feature is on. Without a key we can't call the
-    /// provider, so there's nothing to render either.
-    pub fn is_enabled(&self) -> bool {
+    /// The API key, if the feature is on. Without a key we can't call
+    /// the provider, so there's nothing to render either - returning
+    /// the key rather than a bool keeps the check and the value that
+    /// depends on it from drifting apart.
+    pub fn api_key(&self) -> Option<&str> {
         self.api_key
             .as_deref()
-            .is_some_and(|k| !k.trim().is_empty())
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
     }
 }
 

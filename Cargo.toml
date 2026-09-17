@@ -52,4 +52,3 @@ pwd = "1"
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-async-trait = "0.1"

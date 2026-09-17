@@ -1010,6 +1010,42 @@ async fn edit_routes_reject_get() {
     }
 }
 
+/// A form asking for a trip that ends before it starts is the
+/// caller's mistake, not a server fault, and nothing is written.
+#[tokio::test]
+async fn creating_a_trip_that_ends_before_it_starts_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, _) = post(
+        tmp.path(),
+        "/create",
+        "id=backwards&name=Backwards&start=2026-05-10&end=2026-05-01",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!tmp.path().join("trips/backwards.yaml").exists());
+}
+
+/// The same rule holds when editing an existing trip: setting only
+/// the end date must not push it before the start.
+#[tokio::test]
+async fn updating_a_trip_to_end_before_it_starts_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let app = session(tmp.path());
+
+    let (status, _) = post_on(
+        &app,
+        "/trip/2026-05-lisbon/update",
+        "name=&destinations=&start=&end=2026-05-01",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 /// Without a place to write, the UI shouldn't offer buttons that can
 /// only fail.
 #[tokio::test]

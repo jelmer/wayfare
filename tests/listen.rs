@@ -5,8 +5,9 @@
 use std::path::Path;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tripmate::listen::{Listen, serve};
 use tripmate::trip::Grouper;
-use tripmate::web::{AppState, Listen, serve};
+use tripmate::web::AppState;
 
 fn state(root: &Path) -> AppState {
     AppState {

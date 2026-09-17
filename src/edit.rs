@@ -163,6 +163,22 @@ pub fn delete(store: &mut Store, id: &str) -> Result<()> {
     store.delete(id)
 }
 
+/// Refuse a list that names the same reservation twice.
+///
+/// A duplicate is a caller mistake, and taking one at face value
+/// miscounts: `split` compares the list against what the trip holds
+/// to decide whether anything would be left, and `move_reservations`
+/// decides the same way whether a source trip has been emptied.
+fn reject_duplicates(reservations: &[String]) -> Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(reservations.len());
+    for reservation in reservations {
+        if !seen.insert(reservation.as_str()) {
+            bail!("reservation {reservation} named more than once");
+        }
+    }
+    Ok(())
+}
+
 /// Move reservations into `to`, taking them out of whatever holds
 /// them.
 ///
@@ -175,6 +191,7 @@ pub fn move_reservations(
     reservations: &[String],
     to: &str,
 ) -> Result<()> {
+    reject_duplicates(reservations)?;
     let target_trip = find(trips, to)?;
     let mut target = as_stored(store, target_trip);
 
@@ -298,6 +315,7 @@ pub fn split(
     if reservations.is_empty() {
         bail!("splitting takes at least one reservation");
     }
+    reject_duplicates(reservations)?;
     let source = find(trips, from)?;
     let mut stored = as_stored(store, source);
 
@@ -373,4 +391,397 @@ fn span(segments: &[&Segment]) -> (NaiveDate, NaiveDate) {
         .max()
         .unwrap_or(start);
     (start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Place, SegmentKind, Timestamp, parse_timestamp};
+    use crate::store::{Reservation, Scan};
+    use crate::trip::{Grouper, Grouping, group};
+
+    fn ts(s: &str) -> Timestamp {
+        parse_timestamp(s).expect("valid timestamp")
+    }
+
+    /// A flight from `from` to `to`, filed under `source`.
+    fn flight(source: &str, from: &str, to: &str, start: &str, end: &str) -> Segment {
+        Segment {
+            source: source.to_string(),
+            kind: SegmentKind::Flight,
+            reservation_number: Some(source.to_string()),
+            provider: Some("KLM".to_string()),
+            under_name: Vec::new(),
+            code: Some("100".to_string()),
+            provider_code: Some("KL".to_string()),
+            start: ts(start),
+            end: Some(ts(end)),
+            origin: Some(Place {
+                code: Some(from.to_string()),
+                locality: Some(from.to_string()),
+                ..Default::default()
+            }),
+            destination: Some(Place {
+                code: Some(to.to_string()),
+                locality: Some(to.to_string()),
+                ..Default::default()
+            }),
+            detail: None,
+            url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
+            actions: Vec::new(),
+        }
+    }
+
+    /// Group segments the way the application does, so these tests
+    /// run against the same trips the CLI and the web UI edit.
+    fn trips_of(segments: Vec<Segment>) -> Vec<Trip> {
+        let scan = Scan {
+            reservations: vec![Reservation {
+                path: "test".into(),
+                segments,
+            }],
+            tickets: Vec::new(),
+            failures: Vec::new(),
+        };
+        let ctx = Grouper {
+            grouping: Grouping {
+                include_stationary: true,
+                ..Grouping::default()
+            },
+            ..Grouper::default()
+        };
+        group(&scan, &ctx)
+    }
+
+    /// Two trips far enough apart that the grouper keeps them apart.
+    fn two_trips() -> Vec<Trip> {
+        trips_of(vec![
+            flight(
+                "2026/a.json",
+                "AMS",
+                "LIS",
+                "2026-05-14T07:25:00Z",
+                "2026-05-14T09:50:00Z",
+            ),
+            flight(
+                "2026/b.json",
+                "LIS",
+                "AMS",
+                "2026-05-17T18:40:00Z",
+                "2026-05-17T22:55:00Z",
+            ),
+            flight(
+                "2026/c.json",
+                "AMS",
+                "PRG",
+                "2026-09-01T09:00:00Z",
+                "2026-09-01T11:00:00Z",
+            ),
+        ])
+    }
+
+    /// The Lisbon trip (`2026/a.json` + `2026/b.json`) and the Prague
+    /// one (`2026/c.json`). Selected by id rather than position: the
+    /// grouper doesn't promise an order.
+    const LISBON: &str = "2026-05-lis";
+    const PRAGUE: &str = "2026-09-prg";
+
+    fn store_in(dir: &std::path::Path) -> Store {
+        Store::load(dir).expect("empty store")
+    }
+
+    #[test]
+    fn creating_an_empty_trip_needs_an_id_and_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+
+        let err = create(&mut store, &[], None, &Fields::default())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "an id is required when creating an empty trip");
+
+        let err = create(
+            &mut store,
+            &[],
+            None,
+            &Fields {
+                id: Some("2027-01-japan"),
+                ..Fields::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "a start date is required when creating an empty trip");
+    }
+
+    #[test]
+    fn editing_a_field_pins_it_and_clearing_the_name_unpins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let id = LISBON.to_string();
+
+        update(
+            &mut store,
+            &trips,
+            &id,
+            &Fields {
+                name: Some("Holiday"),
+                ..Fields::default()
+            },
+        )
+        .unwrap();
+        let stored = store.get(&id).expect("trip was stored");
+        assert_eq!(stored.name, Some("Holiday".to_string()));
+        assert!(stored.is_pinned(Field::Name));
+
+        update(
+            &mut store,
+            &trips,
+            &id,
+            &Fields {
+                name: Some("  "),
+                ..Fields::default()
+            },
+        )
+        .unwrap();
+        let stored = store.get(&id).expect("trip is still stored");
+        assert_eq!(stored.name, None);
+        assert!(!stored.is_pinned(Field::Name));
+    }
+
+    #[test]
+    fn an_unknown_trip_is_named_in_the_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+
+        let err = update(&mut store, &[], "nope", &Fields::default())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "no such trip: nope");
+    }
+
+    #[test]
+    fn moving_a_reservation_takes_it_off_the_trip_that_held_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let (from, to) = (LISBON.to_string(), PRAGUE.to_string());
+
+        move_reservations(&mut store, &trips, &["2026/a.json".to_string()], &to).unwrap();
+
+        assert_eq!(
+            store.get(&to).expect("target stored").reservations,
+            vec!["2026/a.json".to_string(), "2026/c.json".to_string()]
+        );
+        assert_eq!(
+            store.get(&from).expect("source stored").reservations,
+            vec!["2026/b.json".to_string()]
+        );
+    }
+
+    /// A trip that has lost its last reservation is an empty record
+    /// with nothing to show, so it goes rather than lingering.
+    #[test]
+    fn a_trip_emptied_by_a_move_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let (from, to) = (PRAGUE.to_string(), LISBON.to_string());
+
+        move_reservations(&mut store, &trips, &["2026/c.json".to_string()], &to).unwrap();
+
+        assert!(store.get(&from).is_none(), "emptied trip should be gone");
+    }
+
+    /// Naming the same reservation twice is a caller mistake; taking
+    /// it at face value would double-count it when deciding whether
+    /// the source trip has been emptied.
+    #[test]
+    fn moving_the_same_reservation_twice_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let to = PRAGUE.to_string();
+
+        let err = move_reservations(
+            &mut store,
+            &trips,
+            &["2026/a.json".to_string(), "2026/a.json".to_string()],
+            &to,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "reservation 2026/a.json named more than once");
+    }
+
+    #[test]
+    fn splitting_off_every_reservation_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let id = LISBON.to_string();
+
+        let err = split(
+            &mut store,
+            &trips,
+            &id,
+            &["2026/a.json".to_string(), "2026/b.json".to_string()],
+            Some("new"),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            format!("splitting off every reservation would leave {id} empty; rename it instead")
+        );
+    }
+
+    /// Without this, naming one reservation twice passes the
+    /// "not every reservation" check by counting it as two and
+    /// empties the trip it was meant to preserve.
+    #[test]
+    fn splitting_the_same_reservation_twice_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let id = LISBON.to_string();
+
+        let err = split(
+            &mut store,
+            &trips,
+            &id,
+            &["2026/a.json".to_string(), "2026/a.json".to_string()],
+            Some("new"),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "reservation 2026/a.json named more than once");
+    }
+
+    #[test]
+    fn splitting_recomputes_the_dates_on_both_sides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let id = LISBON.to_string();
+
+        let new_id = split(
+            &mut store,
+            &trips,
+            &id,
+            &["2026/b.json".to_string()],
+            Some("return-leg"),
+            Some("Return"),
+        )
+        .unwrap();
+        assert_eq!(new_id, "return-leg");
+
+        let kept = store.get(&id).expect("source stored");
+        assert_eq!(kept.reservations, vec!["2026/a.json".to_string()]);
+        assert_eq!(kept.end, NaiveDate::from_ymd_opt(2026, 5, 14).unwrap());
+
+        let new = store.get("return-leg").expect("new trip stored");
+        assert_eq!(new.name, Some("Return".to_string()));
+        assert_eq!(new.start, NaiveDate::from_ymd_opt(2026, 5, 17).unwrap());
+    }
+
+    #[test]
+    fn splitting_a_reservation_the_trip_does_not_hold_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let id = LISBON.to_string();
+
+        let err = split(
+            &mut store,
+            &trips,
+            &id,
+            &["2026/c.json".to_string()],
+            Some("new"),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, format!("{id} does not hold 2026/c.json"));
+    }
+
+    #[test]
+    fn merging_keeps_the_first_id_and_absorbs_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let (first, second) = (LISBON.to_string(), PRAGUE.to_string());
+
+        let id = merge(&mut store, &trips, &[first.clone(), second.clone()], None).unwrap();
+        assert_eq!(id, first);
+
+        let merged = store.get(&first).expect("merged trip stored");
+        assert_eq!(
+            merged.reservations,
+            vec![
+                "2026/a.json".to_string(),
+                "2026/b.json".to_string(),
+                "2026/c.json".to_string()
+            ]
+        );
+        assert!(store.get(&second).is_none(), "absorbed trip should be gone");
+    }
+
+    #[test]
+    fn merging_needs_at_least_two_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+
+        let err = merge(&mut store, &trips, &[LISBON.to_string()], None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "merging takes at least two trips");
+    }
+
+    /// Removing orphans the reservation, so the grouper won't sweep
+    /// it straight back into the trip it was just taken off.
+    #[test]
+    fn removing_a_reservation_orphans_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let id = LISBON.to_string();
+        let lisbon = trips.iter().find(|t| t.id == LISBON).expect("Lisbon trip");
+        store.save(to_stored(lisbon)).unwrap();
+
+        remove_reservation(&mut store, &id, "2026/a.json").unwrap();
+
+        assert_eq!(
+            store.get(&id).expect("trip stored").reservations,
+            vec!["2026/b.json".to_string()]
+        );
+        assert!(store.orphans().contains("2026/a.json"));
+    }
+
+    #[test]
+    fn removing_a_reservation_the_trip_does_not_hold_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = two_trips();
+        let id = LISBON.to_string();
+        let lisbon = trips.iter().find(|t| t.id == LISBON).expect("Lisbon trip");
+        store.save(to_stored(lisbon)).unwrap();
+
+        let err = remove_reservation(&mut store, &id, "2026/zz.json")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!("trip {id} does not hold reservation 2026/zz.json")
+        );
+    }
 }
