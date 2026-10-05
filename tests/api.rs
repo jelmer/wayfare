@@ -446,6 +446,60 @@ async fn stats_sums_across_every_trip() {
     assert_eq!(countries, vec!["NL", "PT"]);
 }
 
+/// The fixture's trip to Lisbon is over. A return flight to Berlin far
+/// enough ahead never will be, whenever this runs.
+#[tokio::test]
+async fn stats_are_split_into_past_and_upcoming() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    for (day, from, to) in [("10", "AMS", "BER"), ("12", "BER", "AMS")] {
+        write(
+            tmp.path(),
+            &format!("reservations/2099/klm-zq4t7w-2099-06-{day}.json"),
+            format!(
+                r#"{{"@type":"FlightReservation","reservationNumber":"ZQ4T7W",
+                    "reservationFor":{{"flightNumber":"1775",
+                      "airline":{{"iataCode":"KL","name":"KLM"}},
+                      "departureAirport":{{"iataCode":"{from}"}},
+                      "arrivalAirport":{{"iataCode":"{to}"}},
+                      "departureTime":"2099-06-{day}T09:00:00+02:00",
+                      "arrivalTime":"2099-06-{day}T10:20:00+02:00"}}}}"#
+            )
+            .as_bytes(),
+        );
+    }
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/stats").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let figures = |totals: &serde_json::Value| {
+        serde_json::json!({
+            "trips": totals["trips"],
+            "nights": totals["nights"],
+            "flights": totals["flights"],
+            "countries": totals["countries"],
+        })
+    };
+    assert_eq!(
+        figures(&value["past"]),
+        serde_json::json!({"trips": 1, "nights": 3, "flights": 2, "countries": ["NL", "PT"]})
+    );
+    assert_eq!(
+        figures(&value["upcoming"]),
+        serde_json::json!({"trips": 1, "nights": 2, "flights": 2, "countries": ["DE", "NL"]})
+    );
+    // The top level still covers everything.
+    assert_eq!(
+        figures(&value),
+        serde_json::json!({"trips": 2, "nights": 5, "flights": 4, "countries": ["DE", "NL", "PT"]})
+    );
+    assert_eq!(
+        value["distance_km"].as_u64().unwrap(),
+        value["past"]["distance_km"].as_u64().unwrap()
+            + value["upcoming"]["distance_km"].as_u64().unwrap()
+    );
+}
+
 /// Without a trips directory the API refuses writes, the same way
 /// the HTML forms do.
 #[tokio::test]

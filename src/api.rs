@@ -26,13 +26,14 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{self, Fields};
 use crate::model::{Action, Money, Place, Seat, Segment};
 use crate::stats::Totals;
 use crate::store::Reservations;
+use crate::trip;
 use crate::trips::{Store, StoredTrip};
 use crate::web::AppState;
 
@@ -366,10 +367,10 @@ async fn remove_reservation_from_trip(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Aggregate totals across every trip, as the CLI's `stats` prints
+/// Aggregate totals across a set of trips, as the CLI's `stats` prints
 /// and the index page shows.
 #[derive(Debug, Serialize)]
-struct ApiStats {
+struct ApiTotals {
     trips: usize,
     nights: i64,
     flights: usize,
@@ -381,9 +382,9 @@ struct ApiStats {
     cost: std::collections::BTreeMap<String, f64>,
 }
 
-impl From<Totals> for ApiStats {
+impl From<Totals> for ApiTotals {
     fn from(t: Totals) -> Self {
-        ApiStats {
+        ApiTotals {
             trips: t.trips,
             nights: t.nights,
             flights: t.flights,
@@ -395,9 +396,30 @@ impl From<Totals> for ApiStats {
     }
 }
 
+/// The totals across every trip, and the same again for the trips
+/// that are over and for those still to come - what the CLI's `--past`
+/// and `--upcoming` select.
+///
+/// The overall figures sit at the top level, where they were before
+/// the split was reported, so a caller written against that keeps
+/// working.
+#[derive(Debug, Serialize)]
+struct ApiStats {
+    #[serde(flatten)]
+    all: ApiTotals,
+    past: ApiTotals,
+    upcoming: ApiTotals,
+}
+
 async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiStats>, ApiError> {
     let (_, trips) = state.view().await?;
-    Ok(Json(ApiStats::from(Totals::of(trips.iter()))))
+    let all = Totals::of(trips.iter());
+    let (upcoming, past) = trip::partition(trips, Utc::now());
+    Ok(Json(ApiStats {
+        all: all.into(),
+        past: Totals::of(past.iter()).into(),
+        upcoming: Totals::of(upcoming.iter()).into(),
+    }))
 }
 
 /// A place on a reservation, flattened to the fields a caller can act
