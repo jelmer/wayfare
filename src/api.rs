@@ -1004,12 +1004,17 @@ impl From<Totals> for ApiTotals {
 }
 
 /// Aggregate stats across every trip: the totals the CLI's `stats`
-/// prints, plus what the index page draws its charts, world map and
-/// year headings from.
+/// prints (overall at the top level, and split into `past` and
+/// `upcoming` as `--past` and `--upcoming` select), plus what the index
+/// page draws its charts, world map and year headings from.
 #[derive(Debug, Serialize, ToSchema)]
 struct ApiStats {
     #[serde(flatten)]
     totals: ApiTotals,
+    /// Totals across the trips that are over (`stats --past`).
+    past: ApiTotals,
+    /// Totals across the trips still to come (`stats --upcoming`).
+    upcoming: ApiTotals,
     days_away: ApiDaysAway,
     /// Every place any trip reached, for a world map. Places collapse
     /// by coordinate, so a city visited on several trips is one entry.
@@ -1122,7 +1127,7 @@ async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiStats>, Api
         .collect();
     let days_away = DaysAway::of(trips.iter(), today).into();
     let totals = Totals::of(trips.iter()).into();
-    let (_, past) = crate::trip::partition(trips, now);
+    let (upcoming, past) = crate::trip::partition(trips, now);
     let past_years = past_years(&past, today)
         .into_iter()
         .map(|y| ApiYearSummary {
@@ -1133,6 +1138,8 @@ async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiStats>, Api
         .collect();
     Ok(Json(ApiStats {
         totals,
+        past: Totals::of(past.iter()).into(),
+        upcoming: Totals::of(upcoming.iter()).into(),
         days_away,
         visited,
         past_years,
