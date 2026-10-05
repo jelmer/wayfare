@@ -674,6 +674,17 @@ async fn listing_reservations_returns_every_segment() {
     assert_eq!(reservations[2]["source"], "2026/klm-xk9p2r-2026-05-17.json");
     assert_eq!(reservations[2]["start_date"], "2026-05-17");
 
+    // A time keeps the offset the booking gave, next to the local
+    // time a ticket shows.
+    assert_eq!(reservations[1]["start"], "2026-05-14 07:25");
+    assert_eq!(reservations[1]["start_zoned"], "2026-05-14T07:25:00+02:00");
+    assert_eq!(reservations[1]["end"], "2026-05-14 09:50");
+    assert_eq!(reservations[1]["end_zoned"], "2026-05-14T09:50:00+01:00");
+    // A check-in day has no offset to report.
+    assert_eq!(reservations[0]["start"], "2026-05-14");
+    assert_eq!(reservations[0]["start_zoned"], serde_json::Value::Null);
+    assert_eq!(reservations[0]["end_zoned"], serde_json::Value::Null);
+
     // Every segment names the trip it was grouped into.
     let trip = reservations[0]["trip"].as_str().unwrap();
     assert!(!trip.is_empty());

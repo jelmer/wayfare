@@ -26,11 +26,11 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{self, Fields};
-use crate::model::{Action, Money, Place, Seat, Segment};
+use crate::model::{Action, Money, Place, Seat, Segment, Timestamp};
 use crate::stats::Totals;
 use crate::store::Reservations;
 use crate::trip;
@@ -553,6 +553,15 @@ struct ApiReservation {
     start: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     end: Option<String>,
+    /// `start` and `end` again as RFC 3339, with the UTC offset the
+    /// booking gave. Those two are the time on the clock there, which
+    /// is what a ticket says but not enough to tell when it is anywhere
+    /// else. Absent when the booking named no offset: many don't, and
+    /// guessing one would read as a fact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_zoned: Option<DateTime<FixedOffset>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_zoned: Option<DateTime<FixedOffset>>,
     /// The dates the segment covers, which are what `?from=`/`?to=`
     /// match against.
     start_date: NaiveDate,
@@ -601,6 +610,8 @@ impl ApiReservation {
             reservation_number: segment.reservation_number.clone(),
             start: segment.start.to_string(),
             end: segment.end.map(|e| e.to_string()),
+            start_zoned: segment.start.zoned(),
+            end_zoned: segment.end.and_then(Timestamp::zoned),
             start_date: segment.start.date(),
             end_date: segment.end.unwrap_or(segment.start).date(),
             origin: segment.origin.as_ref().map(ApiPlace::from),

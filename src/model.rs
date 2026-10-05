@@ -471,6 +471,16 @@ impl Timestamp {
         }
     }
 
+    /// The time with its UTC offset, if the booking gave one. Unlike
+    /// [`Self::instant`] this doesn't guess: a floating time or a bare
+    /// date has no offset to report.
+    pub fn zoned(self) -> Option<DateTime<FixedOffset>> {
+        match self {
+            Timestamp::Zoned(dt) => Some(dt),
+            Timestamp::Floating(_) | Timestamp::Date(_) => None,
+        }
+    }
+
     /// Whether the booking gave a day but no time of day.
     pub fn is_date_only(self) -> bool {
         matches!(self, Timestamp::Date(_))
