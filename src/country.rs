@@ -2,11 +2,11 @@
 //!
 //! What tripmate has to go on varies with the extractor: an airport
 //! reservation carries an IATA code (or often just a city name), a
-//! hotel booking usually carries a `PostalAddress`-shaped string
-//! whose tail is the country name. Neither reaches tripmate as a
-//! structured country field, so this module distils "country" out of
-//! whichever fields are present, and normalises to a stable short
-//! form used for trip titles.
+//! structured `PostalAddress` carries an `addressCountry` that may be
+//! a name or an ISO code, and a booking.com-style address string has
+//! the country as its last comma-separated part. This module distils
+//! "country" out of whichever of those is present, and normalises to
+//! a stable short form used for trip titles.
 //!
 //! Short form matters: `isocountry`'s official names ("United
 //! Kingdom of Great Britain and Northern Ireland", "United States of
@@ -18,12 +18,18 @@ use isocountry::CountryCode;
 use crate::model::Place;
 
 /// The country a place is in, if we can work it out. Airports resolve
-/// via `airport-data`; anything else has to say so in its address.
+/// via `airport-data`; anything else has to say so in its
+/// `addressCountry` or at the tail of its address.
 pub fn country_of(place: &Place) -> Option<Country> {
     if let Some(code) = place.code.as_deref()
         && let Some(code) = airport_country(code)
     {
         return Country::from_alpha2(code);
+    }
+    if let Some(raw) = place.country.as_deref()
+        && let Some(country) = country_from_text(raw)
+    {
+        return Some(country);
     }
     if let Some(address) = place.address.as_deref()
         && let Some(country) = country_from_address(address)
@@ -101,21 +107,23 @@ fn airport_country(code: &str) -> Option<&'static str> {
 
 /// Parse a country name off the tail of a booking.com-style address
 /// string ("Bizetlaan 1, Zuidwest, Utrecht, 3533 KC, Netherlands").
-/// Matches against the friendly-name overrides first (so "United
-/// Kingdom" resolves without needing "United Kingdom of Great
-/// Britain and Northern Ireland") and falls back to isocountry.
 fn country_from_address(address: &str) -> Option<Country> {
-    let tail = address.rsplit(',').next()?.trim();
-    if tail.is_empty() {
+    country_from_text(address.rsplit(',').next()?)
+}
+
+/// Resolve a country from however a reservation spelled it: a short
+/// common name ("UK"), isocountry's official name, or a bare ISO
+/// alpha-2 or alpha-3 code in any case. The friendly overrides are
+/// searched first so "United Kingdom" resolves without needing
+/// "United Kingdom of Great Britain and Northern Ireland".
+fn country_from_text(text: &str) -> Option<Country> {
+    let text = text.trim();
+    if text.is_empty() {
         return None;
     }
-
-    // Search the friendly overrides first, so short common spellings
-    // ("US", "UK", "Netherlands") land on the right entry without a
-    // roundtrip through isocountry's full names.
     for (alpha2, aliases, display, article) in FRIENDLY {
         for alias in *aliases {
-            if tail.eq_ignore_ascii_case(alias) {
+            if text.eq_ignore_ascii_case(alias) {
                 return Some(Country {
                     alpha2,
                     display,
@@ -124,13 +132,17 @@ fn country_from_address(address: &str) -> Option<Country> {
             }
         }
     }
-    // Fall back to isocountry's own name (case-insensitive).
     for iso in ALL_COUNTRY_CODES {
-        if tail.eq_ignore_ascii_case(iso.name()) {
+        if text.eq_ignore_ascii_case(iso.name()) {
             return Some(Country::from_iso(*iso));
         }
     }
-    None
+    let iso = match text.len() {
+        2 => CountryCode::for_alpha2_caseless(text).ok()?,
+        3 => CountryCode::for_alpha3_caseless(text).ok()?,
+        _ => return None,
+    };
+    Some(Country::from_iso(iso))
 }
 
 /// Short names and article rules for countries whose ISO 3166-1
@@ -292,6 +304,36 @@ mod tests {
         assert_eq!(country.alpha2, "NO");
         assert_eq!(country.display, "Norway");
         assert!(!country.definite_article);
+    }
+
+    /// booking.com writes the country as a bare ISO code in whatever
+    /// case the hotel typed it; every such spelling should resolve.
+    #[test]
+    fn bare_iso_codes_resolve_whatever_the_case() {
+        for (spelling, alpha2) in [
+            ("Nyhavn 1, 1051 Copenhagen, dk", "DK"),
+            ("Rua Augusta 1, 1100-053 Lisboa, PT", "PT"),
+            ("Rue Neuve 1, 1000 Bruxelles, be", "BE"),
+            ("Drottninggatan 1, 111 51 Stockholm, SE", "SE"),
+            ("Shibuya 1-1, Tokyo, JPN", "JP"),
+        ] {
+            let p = place_with_address(spelling);
+            assert_eq!(country_of(&p).map(|c| c.alpha2), Some(alpha2), "{spelling}");
+        }
+    }
+
+    /// A reservation that spells the country out in `addressCountry`
+    /// resolves from that field alone, without an address line.
+    #[test]
+    fn the_country_field_resolves_on_its_own() {
+        for (raw, alpha2) in [("Chile", "CL"), ("HR", "HR"), ("United Kingdom", "GB")] {
+            let p = Place {
+                name: Some("Somewhere".to_string()),
+                country: Some(raw.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(country_of(&p).map(|c| c.alpha2), Some(alpha2), "{raw}");
+        }
     }
 
     /// An address with no recognised country tail yields nothing -

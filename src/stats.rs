@@ -1,25 +1,29 @@
 //! Totals across a set of trips: nights, flights, distance flown, and
 //! countries visited.
 //!
-//! Nights and flight counts come from the segments as-is. Distance and
-//! country come from an IATA lookup ([`airport_data`]): a flight whose
-//! codes we can't resolve counts as a flight but contributes no miles
-//! and no country, which is honest - guessing at a distance or a
-//! country from what remains would read as a fact.
+//! Nights and flight counts come from the segments as-is. Distance
+//! comes from an IATA lookup ([`airport_data`]): a flight whose codes
+//! we can't resolve counts as a flight but contributes no miles,
+//! which is honest - guessing at a distance from what remains would
+//! read as a fact.
 //!
 //! Non-flight travel (train, bus, ferry) is left out of the distance
 //! total: without station or port coordinates in the reservation there
 //! is nothing to measure it from.
 //!
-//! Countries are aggregated across every flight whose origin or
-//! destination has an IATA code we know: a flight to Lisbon and back
-//! to Amsterdam counts both PT and NL. That means home is included as
-//! long as it is one of the airports flown from or to, and the total
-//! reads as "countries you set foot in" rather than "countries away
-//! from home".
+//! Countries are aggregated across every segment's origin and
+//! destination that [`crate::country::country_of`] can place: an
+//! airport with a known IATA code, a station or terminal with an
+//! `addressCountry`, a hotel whose address ends in a country. A
+//! flight to Lisbon and back to Amsterdam counts both PT and NL, so
+//! home is included as long as it is somewhere flown from or to, and
+//! the total reads as "countries you set foot in" rather than
+//! "countries away from home". A place that names only a city
+//! contributes nothing rather than a guess.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::country::country_of;
 use crate::model::{Segment, SegmentKind};
 use crate::trip::Trip;
 
@@ -35,7 +39,7 @@ pub struct Totals {
     /// Distance flown in kilometres, summed across every flight whose
     /// origin and destination both resolve to a known IATA airport.
     pub distance_km: u64,
-    /// ISO 3166-1 alpha-2 codes of the countries any flight touched.
+    /// ISO 3166-1 alpha-2 codes of the countries any segment touched.
     pub countries: BTreeSet<String>,
     /// How many flights the IATA lookup didn't recognise, so a caller
     /// can say "distance is a lower bound" rather than pretend it is
@@ -66,6 +70,14 @@ impl Totals {
         if let Some(price) = &segment.price {
             *self.cost.entry(price.currency.clone()).or_default() += price.amount;
         }
+        for place in [&segment.origin, &segment.destination]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(country) = country_of(place) {
+                self.countries.insert(country.alpha2.to_string());
+            }
+        }
         if segment.kind != SegmentKind::Flight {
             return;
         }
@@ -78,13 +90,6 @@ impl Totals {
         };
         let origin = lookup(segment.origin.as_ref());
         let destination = lookup(segment.destination.as_ref());
-
-        if let Some(a) = destination {
-            self.countries.insert(a.country_code.clone());
-        }
-        if let Some(a) = origin {
-            self.countries.insert(a.country_code.clone());
-        }
         match (origin, destination) {
             (Some(o), Some(d)) => {
                 self.distance_km +=
@@ -257,6 +262,50 @@ mod tests {
         let totals = Totals::of(trips.iter());
         assert_eq!(totals.flights, 2);
         assert_eq!(totals.nights, 3);
+    }
+
+    /// A hotel whose address ends in a country name puts that
+    /// country on the list, even though no flight went there.
+    #[test]
+    fn lodging_addresses_count_towards_countries() {
+        let mut hotel = stay("Ryokan", "2026-05-14T15:00:00", "2026-05-17T11:00:00");
+        hotel.origin.as_mut().unwrap().address = Some("1-1 Chiyoda, Tokyo, Japan".to_string());
+        let scan = scan_of(vec![
+            flight("AMS", "LIS", "2026-05-14T07:00:00Z", "2026-05-14T09:00:00Z"),
+            hotel,
+        ]);
+        let trips = group(&scan, &Grouper::default());
+        let totals = Totals::of(trips.iter());
+        assert_eq!(
+            totals.countries,
+            ["JP", "NL", "PT"].into_iter().map(String::from).collect()
+        );
+    }
+
+    /// A bus terminal with a structured `addressCountry` counts the
+    /// same way as an airport code would.
+    #[test]
+    fn a_places_country_field_counts() {
+        let mut bus = flight("XXX", "ZZZ", "2026-05-14T07:00:00Z", "2026-05-14T09:00:00Z");
+        bus.kind = SegmentKind::Bus;
+        bus.origin = Some(Place {
+            name: Some("Terminal Bus-Sur Punta Arenas".to_string()),
+            country: Some("Chile".to_string()),
+            ..Default::default()
+        });
+        bus.destination = Some(Place {
+            name: Some("Terminal El Calafate".to_string()),
+            country: Some("AR".to_string()),
+            ..Default::default()
+        });
+        let scan = scan_of(vec![bus]);
+        let trips = group(&scan, &Grouper::default());
+        let totals = Totals::of(trips.iter());
+        assert_eq!(totals.flights, 0);
+        assert_eq!(
+            totals.countries,
+            ["AR", "CL"].into_iter().map(String::from).collect()
+        );
     }
 
     #[test]
