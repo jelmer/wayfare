@@ -1,15 +1,16 @@
-//! Totals across a set of trips: nights, flights, distance flown, and
-//! countries visited.
+//! Totals across a set of trips: nights, journeys, distance travelled,
+//! and countries visited.
 //!
-//! Nights and flight counts come from the segments as-is. Distance
-//! comes from an IATA lookup ([`airport_data`]): a flight whose codes
-//! we can't resolve counts as a flight but contributes no miles,
-//! which is honest - guessing at a distance from what remains would
-//! read as a fact.
+//! Nights and journey counts come from the segments as-is. Distance
+//! comes from the same coordinate lookup the map uses
+//! ([`crate::map::coord_of`]): the reservation's own `geo` block, the
+//! bundled airport data for IATA codes, or the geocode cache. A journey
+//! whose ends we can't both place counts as a journey but contributes
+//! no distance, which is honest - guessing at a distance from what
+//! remains would read as a fact.
 //!
-//! Non-flight travel (train, bus, ferry) is left out of the distance
-//! total: without station or port coordinates in the reservation there
-//! is nothing to measure it from.
+//! Flights and trains are summed separately as well as together with
+//! buses and ferries, which only show up in the overall travel total.
 //!
 //! Countries are aggregated across every segment's origin and
 //! destination that [`crate::country::country_of`] can place: an
@@ -23,9 +24,43 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Serialize;
+
 use crate::country::country_of;
-use crate::model::{Segment, SegmentKind};
+use crate::model::{Coord, Place, Segment, SegmentKind};
 use crate::trip::Trip;
+
+/// Journeys of one kind of travel, and how far they went.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Travelled {
+    pub journeys: usize,
+    /// Journeys whose origin or destination we could not place. While
+    /// this is non-zero `distance_km` is a lower bound, and a caller
+    /// should say so rather than pretend it is the whole picture.
+    pub unknown_route: usize,
+    /// Great-circle kilometres, summed over the journeys we could place.
+    pub distance_km: u64,
+}
+
+impl Travelled {
+    /// "3700 km", or "3700 km (lower bound)" while some journeys are
+    /// unmeasured.
+    pub fn distance_label(&self) -> String {
+        if self.unknown_route > 0 {
+            format!("{} km (lower bound)", self.distance_km)
+        } else {
+            format!("{} km", self.distance_km)
+        }
+    }
+
+    fn add(&mut self, distance_km: Option<u64>) {
+        self.journeys += 1;
+        match distance_km {
+            Some(km) => self.distance_km += km,
+            None => self.unknown_route += 1,
+        }
+    }
+}
 
 /// One aggregate view of a set of trips.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -34,17 +69,12 @@ pub struct Totals {
     pub trips: usize,
     /// Nights away, summed across trips. Uses [`Trip::nights`] on each.
     pub nights: i64,
-    /// Flight segments across the trips.
-    pub flights: usize,
-    /// Distance flown in kilometres, summed across every flight whose
-    /// origin and destination both resolve to a known IATA airport.
-    pub distance_km: u64,
+    pub flights: Travelled,
+    pub trains: Travelled,
+    /// Every travel segment: flights, trains, buses and ferries.
+    pub travel: Travelled,
     /// ISO 3166-1 alpha-2 codes of the countries any segment touched.
     pub countries: BTreeSet<String>,
-    /// How many flights the IATA lookup didn't recognise, so a caller
-    /// can say "distance is a lower bound" rather than pretend it is
-    /// the whole picture.
-    pub flights_unknown_route: usize,
     /// Cost of the segments that carried a price, grouped by ISO 4217
     /// currency code. Kept per-currency because converting through a
     /// live rate would drift with time - the underlying numbers stay
@@ -60,13 +90,13 @@ impl Totals {
             out.trips += 1;
             out.nights += trip.nights();
             for segment in &trip.segments {
-                out.add_segment(segment);
+                out.add_segment(segment, |place| trip.coord_of(place));
             }
         }
         out
     }
 
-    fn add_segment(&mut self, segment: &Segment) {
+    fn add_segment(&mut self, segment: &Segment, coord_of: impl Fn(&Place) -> Option<Coord>) {
         if let Some(price) = &segment.price {
             *self.cost.entry(price.currency.clone()).or_default() += price.amount;
         }
@@ -78,51 +108,28 @@ impl Totals {
                 self.countries.insert(country.alpha2.to_string());
             }
         }
-        if segment.kind != SegmentKind::Flight {
+        if !segment.kind.is_travel() {
             return;
         }
-        self.flights += 1;
-
-        let data = airports();
-        let lookup = |place: Option<&crate::model::Place>| -> Option<&airport_data::Airport> {
-            let code = place?.code.as_deref()?.to_ascii_uppercase();
-            data.get_airport_by_iata(&code).ok()
+        let distance_km = match (&segment.origin, &segment.destination) {
+            (Some(origin), Some(destination)) => coord_of(origin)
+                .zip(coord_of(destination))
+                .map(|(o, d)| o.distance_km(&d).round() as u64),
+            _ => None,
         };
-        let origin = lookup(segment.origin.as_ref());
-        let destination = lookup(segment.destination.as_ref());
-        match (origin, destination) {
-            (Some(o), Some(d)) => {
-                self.distance_km +=
-                    haversine_km(o.latitude, o.longitude, d.latitude, d.longitude).round() as u64;
-            }
-            _ => self.flights_unknown_route += 1,
+        self.travel.add(distance_km);
+        match segment.kind {
+            SegmentKind::Flight => self.flights.add(distance_km),
+            SegmentKind::Train => self.trains.add(distance_km),
+            _ => {}
         }
     }
-}
-
-/// The shared IATA lookup. Loaded lazily so tests and short-lived
-/// commands don't pay for it up front.
-fn airports() -> &'static airport_data::AirportData {
-    static DATA: std::sync::OnceLock<airport_data::AirportData> = std::sync::OnceLock::new();
-    DATA.get_or_init(airport_data::AirportData::new)
-}
-
-/// Great-circle distance in kilometres between two `(lat, lon)` points
-/// in degrees. Earth radius taken as the mean 6371 km, which is what
-/// aviation distances are normally quoted against.
-fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let r = 6371.0_f64;
-    let (phi1, phi2) = (lat1.to_radians(), lat2.to_radians());
-    let dphi = (lat2 - lat1).to_radians();
-    let dlambda = (lon2 - lon1).to_radians();
-    let a = (dphi / 2.0).sin().powi(2) + phi1.cos() * phi2.cos() * (dlambda / 2.0).sin().powi(2);
-    2.0 * r * a.sqrt().asin()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Place, Timestamp, parse_timestamp};
+    use crate::model::{Coord, Place, Timestamp, parse_timestamp};
     use crate::store::{Reservation, Scan};
     use crate::trip::{Grouper, group};
 
@@ -199,16 +206,6 @@ mod tests {
     }
 
     #[test]
-    fn haversine_matches_known_distance() {
-        // AMS (52.309, 4.763) to LIS (38.770, -9.128) is about 1850 km.
-        let d = haversine_km(52.309069, 4.763385, 38.770043, -9.128165);
-        assert!(
-            (1840.0..1860.0).contains(&d),
-            "AMS-LIS should be ~1850 km, got {d}"
-        );
-    }
-
-    #[test]
     fn flights_add_distance_and_countries() {
         let scan = scan_of(vec![
             flight("AMS", "LIS", "2026-05-14T07:00:00Z", "2026-05-14T09:00:00Z"),
@@ -217,13 +214,15 @@ mod tests {
         let trips = group(&scan, &Grouper::default());
         let totals = Totals::of(trips.iter());
         assert_eq!(totals.trips, 1);
-        assert_eq!(totals.flights, 2);
-        assert_eq!(totals.flights_unknown_route, 0);
+        assert_eq!(totals.flights.journeys, 2);
+        assert_eq!(totals.flights.unknown_route, 0);
         assert!(
-            (3680..3720).contains(&totals.distance_km),
+            (3680..3720).contains(&totals.flights.distance_km),
             "AMS-LIS return should be ~3700 km, got {}",
-            totals.distance_km
+            totals.flights.distance_km
         );
+        assert_eq!(totals.trains, Travelled::default());
+        assert_eq!(totals.travel, totals.flights);
         assert_eq!(
             totals.countries,
             ["NL", "PT"].into_iter().map(String::from).collect()
@@ -243,16 +242,20 @@ mod tests {
         )]);
         let trips = group(&scan, &Grouper::default());
         let totals = Totals::of(trips.iter());
-        assert_eq!(totals.flights, 1);
-        assert_eq!(totals.flights_unknown_route, 1);
-        assert_eq!(totals.distance_km, 0);
+        let expected = Travelled {
+            journeys: 1,
+            unknown_route: 1,
+            distance_km: 0,
+        };
+        assert_eq!(totals.flights, expected);
+        assert_eq!(totals.travel, expected);
         assert!(totals.countries.is_empty());
     }
 
-    /// Trains, hotels and the like are not flights, so they don't
-    /// bring in a distance and don't bump the flight count.
+    /// Hotels are not journeys, so they don't bring in a distance and
+    /// don't bump any count.
     #[test]
-    fn non_flight_segments_do_not_contribute_distance() {
+    fn stays_do_not_contribute_distance() {
         let scan = scan_of(vec![
             flight("AMS", "LIS", "2026-05-14T07:00:00Z", "2026-05-14T09:00:00Z"),
             stay("Hotel", "2026-05-14T15:00:00", "2026-05-17T11:00:00"),
@@ -260,8 +263,114 @@ mod tests {
         ]);
         let trips = group(&scan, &Grouper::default());
         let totals = Totals::of(trips.iter());
-        assert_eq!(totals.flights, 2);
+        assert_eq!(totals.flights.journeys, 2);
+        assert_eq!(totals.travel.journeys, 2);
         assert_eq!(totals.nights, 3);
+    }
+
+    fn train(from: Place, to: Place, start: &str, end: &str) -> Segment {
+        Segment {
+            kind: SegmentKind::Train,
+            provider: Some("NS".to_string()),
+            code: Some("1234".to_string()),
+            provider_code: None,
+            origin: Some(from),
+            destination: Some(to),
+            ..flight("", "", start, end)
+        }
+    }
+
+    fn station(name: &str, lat: f64, lon: f64) -> Place {
+        Place {
+            name: Some(name.to_string()),
+            coord: Some(Coord { lat, lon }),
+            ..Default::default()
+        }
+    }
+
+    /// A train whose stations carry coordinates is measured between
+    /// them and lands in both the train and the overall totals, but
+    /// never among the flights.
+    #[test]
+    fn trains_add_their_own_distance() {
+        // Amsterdam Centraal to Rotterdam Centraal is about 57 km.
+        let scan = scan_of(vec![
+            flight("AMS", "LIS", "2026-05-14T07:00:00Z", "2026-05-14T09:00:00Z"),
+            flight("LIS", "AMS", "2026-05-17T18:00:00Z", "2026-05-17T20:00:00Z"),
+            train(
+                station("Amsterdam Centraal", 52.3791, 4.9003),
+                station("Rotterdam Centraal", 51.9244, 4.4690),
+                "2026-06-10T08:00:00",
+                "2026-06-10T08:40:00",
+            ),
+        ]);
+        let trips = group(&scan, &Grouper::default());
+        let totals = Totals::of(trips.iter());
+        assert_eq!(totals.flights.journeys, 2);
+        assert_eq!(totals.trains.journeys, 1);
+        assert_eq!(totals.trains.unknown_route, 0);
+        assert!(
+            (55..60).contains(&totals.trains.distance_km),
+            "Amsterdam-Rotterdam should be ~57 km, got {}",
+            totals.trains.distance_km
+        );
+        assert_eq!(totals.travel.journeys, 3);
+        assert_eq!(
+            totals.travel.distance_km,
+            totals.flights.distance_km + totals.trains.distance_km
+        );
+    }
+
+    /// A train between stations nobody could place still counts as a
+    /// journey, and marks the distance as a lower bound.
+    #[test]
+    fn a_train_without_coordinates_is_an_unknown_route() {
+        let scan = scan_of(vec![train(
+            Place {
+                name: Some("Somewhere".to_string()),
+                ..Default::default()
+            },
+            Place {
+                name: Some("Elsewhere".to_string()),
+                ..Default::default()
+            },
+            "2026-06-10T08:00:00",
+            "2026-06-10T08:40:00",
+        )]);
+        let trips = group(&scan, &Grouper::default());
+        let totals = Totals::of(trips.iter());
+        let expected = Travelled {
+            journeys: 1,
+            unknown_route: 1,
+            distance_km: 0,
+        };
+        assert_eq!(totals.trains, expected);
+        assert_eq!(totals.travel, expected);
+        assert_eq!(totals.flights, Travelled::default());
+    }
+
+    /// Buses and ferries only show up in the overall total.
+    #[test]
+    fn buses_count_towards_travel_only() {
+        let mut bus = train(
+            station("Punta Arenas", -53.1638, -70.9171),
+            station("El Calafate", -50.3379, -72.2648),
+            "2026-06-10T08:00:00",
+            "2026-06-10T14:00:00",
+        );
+        bus.kind = SegmentKind::Bus;
+        let scan = scan_of(vec![bus]);
+        let trips = group(&scan, &Grouper::default());
+        let totals = Totals::of(trips.iter());
+        assert_eq!(totals.flights, Travelled::default());
+        assert_eq!(totals.trains, Travelled::default());
+        assert_eq!(totals.travel.journeys, 1);
+        assert_eq!(totals.travel.unknown_route, 0);
+        assert!(
+            (320..340).contains(&totals.travel.distance_km),
+            "Punta Arenas-El Calafate should be ~330 km, got {}",
+            totals.travel.distance_km
+        );
     }
 
     /// A hotel whose address ends in a country name puts that
@@ -301,7 +410,7 @@ mod tests {
         let scan = scan_of(vec![bus]);
         let trips = group(&scan, &Grouper::default());
         let totals = Totals::of(trips.iter());
-        assert_eq!(totals.flights, 0);
+        assert_eq!(totals.flights, Travelled::default());
         assert_eq!(
             totals.countries,
             ["AR", "CL"].into_iter().map(String::from).collect()
@@ -318,7 +427,7 @@ mod tests {
         assert_eq!(trips.len(), 2);
         let totals = Totals::of(trips.iter());
         assert_eq!(totals.trips, 2);
-        assert_eq!(totals.flights, 2);
+        assert_eq!(totals.flights.journeys, 2);
         assert_eq!(
             totals.countries,
             ["DE", "NL", "PT"].into_iter().map(String::from).collect()

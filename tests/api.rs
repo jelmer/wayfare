@@ -431,12 +431,18 @@ async fn stats_sums_across_every_trip() {
     let (status, value) = get_json(app(tmp.path()), "/api/v1/stats").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value["trips"], 1);
-    assert_eq!(value["flights"], 2);
-    assert_eq!(value["flights_unknown_route"], 0);
+    assert_eq!(value["flights"]["journeys"], 2);
+    assert_eq!(value["flights"]["unknown_route"], 0);
     assert_eq!(value["nights"], 3);
     // The fixture flies AMS-LIS return, whose great-circle is ~1850 km.
-    let distance = value["distance_km"].as_u64().unwrap();
+    let distance = value["flights"]["distance_km"].as_u64().unwrap();
     assert!((3680..3720).contains(&distance), "distance was {distance}");
+    assert_eq!(
+        value["trains"],
+        serde_json::json!({"journeys": 0, "unknown_route": 0, "distance_km": 0})
+    );
+    // Nothing but the flights, so the overall travel matches them.
+    assert_eq!(value["travel"], value["flights"]);
     let countries: Vec<String> = value["countries"]
         .as_array()
         .unwrap()

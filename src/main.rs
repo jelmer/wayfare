@@ -11,7 +11,7 @@ use tripmate::config::Config;
 use tripmate::edit;
 use tripmate::listen::{Listen, serve};
 use tripmate::model::Segment;
-use tripmate::stats::Totals;
+use tripmate::stats::{Totals, Travelled};
 use tripmate::store;
 use tripmate::trip::{self, Grouper, Grouping, Trip, format_duration};
 use tripmate::trips::Store;
@@ -392,6 +392,18 @@ fn stats(config: &Config, grouping: &Grouper, upcoming_only: bool, past_only: bo
     Ok(())
 }
 
+/// "3 flights (1 without a known route), 3700 km (lower bound)".
+fn travelled_label(t: &Travelled, one: &'static str, many: &'static str) -> String {
+    let mut out = format!("{} {}", t.journeys, plural(t.journeys, one, many));
+    if t.unknown_route > 0 {
+        let _ = write!(out, " ({} without a known route)", t.unknown_route);
+    }
+    if t.journeys > 0 {
+        let _ = write!(out, ", {}", t.distance_label());
+    }
+    out
+}
+
 fn print_totals(totals: &Totals) {
     let scope = format!("{} {}", totals.trips, plural(totals.trips, "trip", "trips"));
     println!("{scope}");
@@ -400,25 +412,15 @@ fn print_totals(totals: &Totals) {
         totals.nights,
         plural(totals.nights as usize, "night", "nights"),
     );
-    let mut flights = format!(
-        "{} {}",
-        totals.flights,
-        plural(totals.flights, "flight", "flights"),
+    println!(
+        "  Flights:   {}",
+        travelled_label(&totals.flights, "flight", "flights")
     );
-    if totals.flights_unknown_route > 0 {
-        let _ = write!(
-            flights,
-            " ({} without a known route)",
-            totals.flights_unknown_route
-        );
-    }
-    println!("  Flights:   {flights}");
-    let distance = if totals.flights_unknown_route > 0 {
-        format!("{} km (lower bound)", totals.distance_km)
-    } else {
-        format!("{} km", totals.distance_km)
-    };
-    println!("  Distance:  {distance}");
+    println!(
+        "  Trains:    {}",
+        travelled_label(&totals.trains, "journey", "journeys")
+    );
+    println!("  Distance:  {}", totals.travel.distance_label());
     let countries = match totals.countries.is_empty() {
         true => "-".to_string(),
         false => {
