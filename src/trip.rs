@@ -261,6 +261,12 @@ impl Trip {
         !self.home.is_empty() && self.home.matches(place, &self.geocode)
     }
 
+    /// The best coordinate for a place, resolved against the geocode
+    /// snapshot this trip was grouped with. See [`crate::map::coord_of`].
+    pub fn coord_of(&self, place: &Place) -> Option<Coord> {
+        crate::map::coord_of(place, &self.geocode)
+    }
+
     /// Whether this trip was read from the store rather than inferred.
     pub fn is_stored(&self) -> bool {
         self.stored.is_some()

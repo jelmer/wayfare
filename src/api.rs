@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::edit::{self, Fields};
 use crate::model::{Action, Money, Place, Seat, Segment};
-use crate::stats::Totals;
+use crate::stats::{Totals, Travelled};
 use crate::store::Reservations;
 use crate::trips::{Store, StoredTrip};
 use crate::web::AppState;
@@ -372,9 +372,12 @@ async fn remove_reservation_from_trip(
 struct ApiStats {
     trips: usize,
     nights: i64,
-    flights: usize,
-    flights_unknown_route: usize,
-    distance_km: u64,
+    /// Each carries `journeys`, `unknown_route` and `distance_km`;
+    /// while `unknown_route` is non-zero the distance is a lower bound.
+    flights: Travelled,
+    trains: Travelled,
+    /// Flights, trains, buses and ferries together.
+    travel: Travelled,
     countries: Vec<String>,
     /// Cost per currency (ISO 4217 code -> amount). Kept separate
     /// rather than summed at a live rate so the numbers stay stable.
@@ -387,8 +390,8 @@ impl From<Totals> for ApiStats {
             trips: t.trips,
             nights: t.nights,
             flights: t.flights,
-            flights_unknown_route: t.flights_unknown_route,
-            distance_km: t.distance_km,
+            trains: t.trains,
+            travel: t.travel,
             countries: t.countries.into_iter().collect(),
             cost: t.cost,
         }

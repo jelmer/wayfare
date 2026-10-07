@@ -489,8 +489,10 @@ async fn index_shows_totals_across_the_trips() {
     let (status, body) = get_text(tmp.path(), "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Totals"), "{body}");
-    // The fixture is a return AMS-LIS: two flights, roughly 3700 km.
-    assert!(body.contains("<dd>2</dd>"), "flight count: {body}");
+    // The fixture is a return AMS-LIS: two flights, roughly 3700 km,
+    // and no trains.
+    assert!(body.contains("<dt>Flights</dt><dd>2, 3"), "flights: {body}");
+    assert!(body.contains("<dt>Trains</dt><dd>0</dd>"), "trains: {body}");
     assert!(body.contains("NL"), "countries: {body}");
     assert!(body.contains("PT"), "countries: {body}");
 }

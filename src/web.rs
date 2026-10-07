@@ -43,7 +43,7 @@ use crate::edit::{self, Fields};
 use crate::html::{esc, page};
 use crate::map::{self, Stop, Visit};
 use crate::model::{Money, Seat, Segment, SegmentKind};
-use crate::stats::Totals;
+use crate::stats::{Totals, Travelled};
 use crate::store::{self, Reservations, Ticket};
 use crate::trip::{self, Booking, Grouper, Layover, Trip, format_duration};
 use crate::trips::Store;
@@ -465,7 +465,19 @@ fn trip_list(trips: &[Trip], state: &AppState) -> String {
     out
 }
 
-/// Nights, flights, mileage and countries across the given trips,
+/// "2 (1 without a known route), 3700 km (lower bound)".
+fn travelled_label(t: &Travelled) -> String {
+    let mut out = t.journeys.to_string();
+    if t.unknown_route > 0 {
+        let _ = write!(out, " ({} without a known route)", t.unknown_route);
+    }
+    if t.journeys > 0 {
+        let _ = write!(out, ", {}", t.distance_label());
+    }
+    out
+}
+
+/// Nights, journeys, mileage and countries across the given trips,
 /// rendered as a small definition list.
 fn totals_panel<'a>(trips: impl IntoIterator<Item = &'a Trip>) -> String {
     let t = Totals::of(trips);
@@ -474,22 +486,13 @@ fn totals_panel<'a>(trips: impl IntoIterator<Item = &'a Trip>) -> String {
         out,
         "<div><dt>Nights</dt><dd>{}</dd></div>\
          <div><dt>Flights</dt><dd>{flights}</dd></div>\
+         <div><dt>Trains</dt><dd>{trains}</dd></div>\
          <div><dt>Distance</dt><dd>{distance}</dd></div>\
          <div><dt>Countries</dt><dd>{countries}</dd></div>",
         t.nights,
-        flights = if t.flights_unknown_route > 0 {
-            format!(
-                "{} ({} without a known route)",
-                t.flights, t.flights_unknown_route
-            )
-        } else {
-            t.flights.to_string()
-        },
-        distance = if t.flights_unknown_route > 0 {
-            format!("{} km (lower bound)", t.distance_km)
-        } else {
-            format!("{} km", t.distance_km)
-        },
+        flights = travelled_label(&t.flights),
+        trains = travelled_label(&t.trains),
+        distance = t.travel.distance_label(),
         countries = if t.countries.is_empty() {
             "-".to_string()
         } else {

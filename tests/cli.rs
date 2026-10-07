@@ -114,7 +114,17 @@ fn stats_sums_the_archive() {
     assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
     assert!(out.stdout.contains("1 trip"), "{}", out.stdout);
     assert!(out.stdout.contains("Nights:"), "{}", out.stdout);
-    assert!(out.stdout.contains("Flights:"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("Flights:   2 flights, 3"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("Trains:    0 journeys"),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("Distance:  3"), "{}", out.stdout);
 }
 
 /// `create` freezes an inferred trip, which is what makes it editable.
