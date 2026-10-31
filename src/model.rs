@@ -58,7 +58,7 @@ impl SegmentKind {
 
     /// Whether this kind moves you between places. Travel segments
     /// bound a trip; lodging and events happen inside one, and on
-    /// their own don't make a trip.
+    /// their own only make a trip when the lodging is away from home.
     pub fn is_travel(self) -> bool {
         matches!(
             self,
