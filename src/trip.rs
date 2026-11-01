@@ -39,7 +39,8 @@ use crate::trips::{Field, Store, StoredTrip};
 pub struct Grouping {
     /// Longest quiet stretch that still counts as the same trip.
     pub max_gap: Duration,
-    /// Whether to keep groups that contain no travel segment.
+    /// Whether to keep groups with neither travel nor a hotel away
+    /// from home in them.
     pub include_stationary: bool,
 }
 
@@ -975,7 +976,11 @@ fn infer(
 
     groups
         .into_iter()
-        .filter(|g| ctx.grouping.include_stationary || g.iter().any(|s| s.kind.is_travel()))
+        .filter(|g| {
+            ctx.grouping.include_stationary
+                || g.iter()
+                    .any(|s| s.kind.is_travel() || stays_away(s, &ctx.home, &ctx.geocode))
+        })
         .map(|segments| {
             let trip_tickets = collect_tickets(&segments, tickets);
             Trip {
@@ -1320,6 +1325,25 @@ fn returns_home(segment: &Segment, home: &Home, geocode: &crate::geocode::Snapsh
         .destination
         .as_ref()
         .is_some_and(|p| home.matches(p, geocode))
+}
+
+/// Whether this is a night somewhere other than home, which makes a
+/// trip even when the travel there was never booked by mail (or
+/// predates the extractors).
+///
+/// Needs a home to compare against and a hotel that says where it is:
+/// a listing titled "Bright studio near the tube" could be anywhere,
+/// home included.
+fn stays_away(segment: &Segment, home: &Home, geocode: &crate::geocode::Snapshot) -> bool {
+    if home.is_empty() || segment.kind != SegmentKind::Lodging {
+        return false;
+    }
+    segment.origin.as_ref().is_some_and(|p| {
+        let located = p.locality.is_some()
+            || p.address.is_some()
+            || crate::map::coord_of(p, geocode).is_some();
+        located && !home.matches(p, geocode)
+    })
 }
 
 /// Whether this segment sets out from home, which starts a trip.
@@ -1933,6 +1957,49 @@ mod tests {
             ..Grouper::default()
         };
         assert_eq!(group(&scan, &opts).len(), 1);
+    }
+
+    #[test]
+    fn a_hotel_away_from_home_is_a_trip() {
+        let hotel = stay_with(
+            "H",
+            "ibis Hamburg",
+            None,
+            Some("Holzdamm 4, 20099 Hamburg, Germany"),
+            "2026-12-27T15:00:00",
+            "2026-12-30T12:00:00",
+        );
+        let scan = scan_of(vec![hotel], Vec::new());
+        let trips = group(&scan, &home_of(&["London"], &[]));
+        assert_eq!(trips.len(), 1);
+        assert_eq!(trips[0].nights(), 3);
+    }
+
+    #[test]
+    fn a_hotel_at_home_is_not_a_trip() {
+        let hotel = stay_with(
+            "H",
+            "Euro Hotel Clapham",
+            Some("London"),
+            None,
+            "2026-12-27T15:00:00",
+            "2026-12-28T11:00:00",
+        );
+        let scan = scan_of(vec![hotel], Vec::new());
+        assert_eq!(group(&scan, &home_of(&["London"], &[])).len(), 0);
+    }
+
+    /// Without an address there's no telling whether it's at home.
+    #[test]
+    fn a_hotel_with_no_location_is_not_a_trip() {
+        let hotel = stay(
+            "H",
+            "Bright studio near the tube",
+            "2026-12-27T15:00:00",
+            "2026-12-28T11:00:00",
+        );
+        let scan = scan_of(vec![hotel], Vec::new());
+        assert_eq!(group(&scan, &home_of(&["London"], &[])).len(), 0);
     }
 
     /// Both legs of a return booking carry one reference, so a

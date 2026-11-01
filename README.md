@@ -47,7 +47,9 @@ Both are overridable per-run with `--home` and `--home-code`.
 
 A group with no travel in it - a restaurant booking, a concert at home -
 isn't a trip, and is left out unless `--include-stationary` says
-otherwise. Cancelled reservations are ignored.
+otherwise. The exception is a hotel away from home: once `[home]` is
+set, a night in a hotel that says where it is, and isn't at home,
+makes a trip even when the flight there never reached the archive. Cancelled reservations are ignored.
 
 Tickets are attached through the booking reference in the `.meta.json`
 sidecar mailsift writes beside each blob. Both legs of a return booking
