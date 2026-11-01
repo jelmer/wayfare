@@ -163,8 +163,8 @@ async fn resolve(
 /// order:
 ///
 /// 1. The reservation's own `geo` block ([`Place::coord`]).
-/// 2. The bundled `airport-data` set, if `place.code` is an IATA
-///    code.
+/// 2. The bundled `airport-data` set, if the place is an airport
+///    with an IATA code.
 /// 3. A [`Snapshot`] of the geocode cache, which the async caller
 ///    took earlier under the cache's lock.
 ///
@@ -174,7 +174,7 @@ pub fn coord_of(place: &Place, geocode: &crate::geocode::Snapshot) -> Option<Coo
     if let Some(c) = place.coord {
         return Some(c);
     }
-    if let Some(c) = airport_coord(place.code.as_deref()) {
+    if let Some(c) = airport_coord(place.iata()) {
         return Some(c);
     }
     // `Some(None)` means Nominatim was asked and had no hit; treat
@@ -188,7 +188,7 @@ async fn coord_of_async(place: &Place, geocode: &Cache) -> Option<Coord> {
     if let Some(c) = place.coord {
         return Some(c);
     }
-    if let Some(c) = airport_coord(place.code.as_deref()) {
+    if let Some(c) = airport_coord(place.iata()) {
         return Some(c);
     }
     geocode.get(place).await.flatten()
@@ -256,10 +256,12 @@ mod tests {
             end: Some(ts(end)),
             origin: Some(Place {
                 code: Some(from.to_string()),
+                code_is_iata: true,
                 ..Default::default()
             }),
             destination: Some(Place {
                 code: Some(to.to_string()),
+                code_is_iata: true,
                 ..Default::default()
             }),
             detail: None,

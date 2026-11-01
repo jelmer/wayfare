@@ -278,6 +278,10 @@ pub struct Place {
     pub name: Option<String>,
     /// Airport IATA code, or a station identifier.
     pub code: Option<String>,
+    /// Whether `code` came from an `iataCode`. Station identifiers can
+    /// look exactly like one (NS uses "ASD" for Amsterdam Centraal), so
+    /// the shape of the code alone doesn't make a place an airport.
+    pub code_is_iata: bool,
     pub locality: Option<String>,
     /// The country the place is in, as the reservation spelled it -
     /// a name ("Croatia") or an ISO code ("HR"), whichever arrived.
@@ -339,6 +343,11 @@ impl Place {
             };
         }
         std::borrow::Cow::Borrowed(self.label())
+    }
+
+    /// The IATA code, when this place is an airport.
+    pub fn iata(&self) -> Option<&str> {
+        self.code.as_deref().filter(|_| self.code_is_iata)
     }
 
     /// Shortest unambiguous label: the code when there is one (`AMS`),
@@ -1127,6 +1136,7 @@ impl Node {
         Place {
             name: self.name(),
             code: self.code(),
+            code_is_iata: matches!(self, Node::Object(o) if scalar(&o.iata_code).is_some()),
             locality: self.locality(),
             country: self.country(),
             address: nested_address.or_else(|| match self {
@@ -1256,7 +1266,10 @@ fn segment_from(r: Record) -> Option<Segment> {
         {
             let extra = node.place();
             place.name = place.name.or(extra.name);
-            place.code = place.code.or(extra.code);
+            if place.code.is_none() {
+                place.code = extra.code;
+                place.code_is_iata = extra.code_is_iata;
+            }
             place.locality = place.locality.or(extra.locality);
             place.country = place.country.or(extra.country);
             place.address = place.address.or(extra.address);
@@ -1492,6 +1505,50 @@ mod tests {
         let destination = s.destination.unwrap().coord.unwrap();
         assert_eq!(destination.lat, 48.8809);
         assert_eq!(destination.lon, 2.3553);
+    }
+
+    /// A station identifier can collide with an IATA code - NS calls
+    /// Amsterdam Centraal "ASD", which is also an airport in the
+    /// Bahamas - so only an `iataCode` makes a place an airport.
+    #[test]
+    fn a_station_identifier_is_not_an_airport_code() {
+        let s = one(json!({
+            "@type": "TrainReservation",
+            "reservationNumber": "NS-1",
+            "reservationFor": {
+                "trainNumber": "1234",
+                "departureStation": {"name": "Amsterdam Centraal", "identifier": "ASD"},
+                "arrivalStation": {"name": "Utrecht Centraal", "identifier": "UT"},
+                "departureTime": "2026-07-01T09:00:00+02:00",
+                "arrivalTime": "2026-07-01T09:30:00+02:00"
+            }
+        }));
+        let origin = s.origin.unwrap();
+        assert_eq!(origin.code.as_deref(), Some("ASD"));
+        assert_eq!(origin.iata(), None);
+        let snapshot = crate::geocode::Snapshot::default();
+        assert_eq!(crate::map::coord_of(&origin, &snapshot), None);
+        assert_eq!(crate::country::country_of(&origin), None);
+        assert_eq!(
+            crate::geocode::query_for(&origin).as_deref(),
+            Some("amsterdam centraal")
+        );
+    }
+
+    #[test]
+    fn an_iata_code_is_an_airport_code() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "KL-1",
+            "reservationFor": {
+                "flightNumber": "100",
+                "departureAirport": {"iataCode": "AMS"},
+                "arrivalAirport": {"iataCode": "LIS"},
+                "departureTime": "2026-07-01T09:00:00+02:00",
+                "arrivalTime": "2026-07-01T11:00:00+01:00"
+            }
+        }));
+        assert_eq!(s.origin.unwrap().iata(), Some("AMS"));
     }
 
     /// For a hotel, `geo` sits under `location`; the compose loop

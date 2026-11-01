@@ -21,7 +21,7 @@ use crate::model::Place;
 /// via `airport-data`; anything else has to say so in its
 /// `addressCountry` or at the tail of its address.
 pub fn country_of(place: &Place) -> Option<Country> {
-    if let Some(code) = place.code.as_deref()
+    if let Some(code) = place.iata()
         && let Some(code) = airport_country(code)
     {
         return Country::from_alpha2(code);
