@@ -372,14 +372,14 @@ impl User {
     /// identifiers rather than names, so no token or substring
     /// matching applies to them.
     pub fn matches(&self, name: &str) -> bool {
-        let candidate = name.to_lowercase();
         if self
             .emails
             .iter()
-            .any(|configured| configured.trim().eq_ignore_ascii_case(candidate.trim()))
+            .any(|configured| crate::email::same_address(configured, name))
         {
             return true;
         }
+        let candidate = name.to_lowercase();
         self.names.iter().any(|configured| {
             let tokens: Vec<String> = configured
                 .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
