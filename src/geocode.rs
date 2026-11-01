@@ -223,8 +223,7 @@ impl From<&Coord> for DiskCoord {
 /// lower-cased and with whitespace collapsed, so trivially-different
 /// spellings share a cache entry.
 pub fn query_for(place: &Place) -> Option<String> {
-    // A place with a plausible IATA code is an airport in this data.
-    if place.code.as_deref().is_some_and(is_iata_code) {
+    if place.iata().is_some() {
         return None;
     }
     let parts = [
@@ -288,10 +287,6 @@ fn lookup(entries: &HashMap<String, Option<Coord>>, place: &Place) -> Option<Opt
         }
     }
     Some(None)
-}
-
-fn is_iata_code(s: &str) -> bool {
-    s.len() == 3 && s.chars().all(|c| c.is_ascii_alphabetic())
 }
 
 fn normalise(s: &str) -> String {
@@ -510,14 +505,14 @@ mod tests {
         let ams = Place {
             name: Some("Amsterdam Schiphol".to_string()),
             code: Some("AMS".to_string()),
+            code_is_iata: true,
             locality: Some("Amsterdam".to_string()),
             ..Default::default()
         };
         assert_eq!(query_for(&ams), None);
     }
 
-    /// A station identifier - anything that isn't a 3-letter alpha
-    /// code - isn't recognised as an airport, so it still needs
+    /// A station identifier isn't an airport, so it still needs
     /// geocoding.
     #[test]
     fn a_station_identifier_still_geocodes() {

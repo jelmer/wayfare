@@ -1707,11 +1707,13 @@ mod tests {
             end: Some(ts(end)),
             origin: Some(Place {
                 code: Some(from.to_string()),
+                code_is_iata: true,
                 locality: Some(from.to_string()),
                 ..Default::default()
             }),
             destination: Some(Place {
                 code: Some(to.to_string()),
+                code_is_iata: true,
                 locality: Some(to.to_string()),
                 ..Default::default()
             }),
@@ -2613,6 +2615,7 @@ mod tests {
         let snap = crate::geocode::Snapshot::default();
         let gatwick = Place {
             code: Some("LGW".to_string()),
+            code_is_iata: true,
             ..Default::default()
         };
         assert!(home.matches(&gatwick, &snap));

@@ -181,11 +181,13 @@ mod tests {
             end: Some(ts("2026-05-14T09:50:00+01:00")),
             origin: Some(Place {
                 code: Some("AMS".to_string()),
+                code_is_iata: true,
                 locality: Some("Amsterdam".to_string()),
                 ..Default::default()
             }),
             destination: Some(Place {
                 code: Some("LIS".to_string()),
+                code_is_iata: true,
                 locality: Some("Lisbon".to_string()),
                 ..Default::default()
             }),

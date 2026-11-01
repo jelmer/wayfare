@@ -231,10 +231,12 @@ mod tests {
             end: Some(ts(end)),
             origin: Some(Place {
                 code: Some(from.to_string()),
+                code_is_iata: true,
                 ..Default::default()
             }),
             destination: Some(Place {
                 code: Some(to.to_string()),
+                code_is_iata: true,
                 ..Default::default()
             }),
             detail: None,
