@@ -497,6 +497,20 @@ async fn index_shows_totals_across_the_trips() {
     assert!(body.contains("PT"), "countries: {body}");
 }
 
+/// The fixture's trip is four calendar days in May 2026, all in one
+/// year, so only the monthly chart appears.
+#[tokio::test]
+async fn index_charts_days_away() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("<h2>Days away</h2>"), "{body}");
+    assert!(body.contains("<title>May 2026: 4 days</title>"), "{body}");
+    assert!(!body.contains("Per year"), "{body}");
+}
+
 /// Text from an extractor reaches the page as data, never as markup.
 #[tokio::test]
 async fn venue_names_are_escaped() {

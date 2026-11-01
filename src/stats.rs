@@ -21,9 +21,13 @@
 //! the total reads as "countries you set foot in" rather than
 //! "countries away from home". A place that names only a city
 //! contributes nothing rather than a guess.
+//!
+//! [`DaysAway`] counts calendar days away per month and per year, for
+//! the charts on the index page.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
 
 use crate::country::country_of;
@@ -123,6 +127,83 @@ impl Totals {
             SegmentKind::Train => self.trains.add(distance_km),
             _ => {}
         }
+    }
+}
+
+/// Days away within one month or year, split around `today`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DayCount {
+    /// Days up to and including today.
+    pub past: u32,
+    /// Days after today, on trips that are booked but haven't
+    /// happened yet.
+    pub planned: u32,
+}
+
+impl DayCount {
+    pub fn total(&self) -> u32 {
+        self.past + self.planned
+    }
+
+    fn add(&mut self, day: NaiveDate, today: NaiveDate) {
+        if day <= today {
+            self.past += 1;
+        } else {
+            self.planned += 1;
+        }
+    }
+}
+
+/// Calendar days away from home, per month and per year.
+///
+/// Both the departure and the return day count, so a day trip is one
+/// day and Friday to Sunday is three. A day covered by overlapping
+/// trips counts once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DaysAway {
+    /// Every month from the first trip's to the last one's, keyed by
+    /// (year, month), including the months with no days away.
+    pub months: BTreeMap<(i32, u32), DayCount>,
+    /// Every year from the first trip's to the last one's.
+    pub years: BTreeMap<i32, DayCount>,
+}
+
+impl DaysAway {
+    pub fn of<'a>(trips: impl IntoIterator<Item = &'a Trip>, today: NaiveDate) -> Self {
+        let mut days = BTreeSet::new();
+        for trip in trips {
+            days.extend(
+                trip.start_date()
+                    .iter_days()
+                    .take_while(|d| *d <= trip.end_date()),
+            );
+        }
+        let mut out = Self::default();
+        let (Some(first), Some(last)) = (days.first(), days.last()) else {
+            return out;
+        };
+        let mut month = (first.year(), first.month());
+        while month <= (last.year(), last.month()) {
+            out.months.insert(month, DayCount::default());
+            out.years.insert(month.0, DayCount::default());
+            month = match month {
+                (y, 12) => (y + 1, 1),
+                (y, m) => (y, m + 1),
+            };
+        }
+        for day in days {
+            let month = out
+                .months
+                .get_mut(&(day.year(), day.month()))
+                .expect("every month in range was inserted");
+            month.add(day, today);
+            let year = out
+                .years
+                .get_mut(&day.year())
+                .expect("every year in range was inserted");
+            year.add(day, today);
+        }
+        out
     }
 }
 
@@ -431,6 +512,98 @@ mod tests {
         assert_eq!(
             totals.countries,
             ["DE", "NL", "PT"].into_iter().map(String::from).collect()
+        );
+    }
+
+    fn date(s: &str) -> NaiveDate {
+        s.parse().expect("valid date")
+    }
+
+    /// The departure and return days both count, and a trip spanning
+    /// a month boundary splits across both months.
+    #[test]
+    fn days_away_split_by_month() {
+        let scan = scan_of(vec![
+            flight("AMS", "LIS", "2026-05-30T07:00:00Z", "2026-05-30T09:00:00Z"),
+            flight("LIS", "AMS", "2026-06-02T18:00:00Z", "2026-06-02T20:00:00Z"),
+        ]);
+        let trips = group(&scan, &Grouper::default());
+        let days = DaysAway::of(trips.iter(), date("2026-12-31"));
+        let past = |n| DayCount {
+            past: n,
+            planned: 0,
+        };
+        assert_eq!(
+            days.months,
+            [((2026, 5), past(2)), ((2026, 6), past(2))].into()
+        );
+        assert_eq!(days.years, [(2026, past(4))].into());
+    }
+
+    /// Months and years between trips are present with zero days, so
+    /// a chart doesn't silently close the gap.
+    #[test]
+    fn days_away_fill_the_gaps() {
+        let scan = scan_of(vec![
+            flight("AMS", "LIS", "2025-11-14T07:00:00Z", "2025-11-14T09:00:00Z"),
+            flight("AMS", "BER", "2027-02-10T08:00:00Z", "2027-02-10T10:00:00Z"),
+        ]);
+        let trips = group(&scan, &Grouper::default());
+        let days = DaysAway::of(trips.iter(), date("2026-06-01"));
+        assert_eq!(days.months.len(), 16);
+        assert_eq!(days.months[&(2026, 6)], DayCount::default());
+        assert_eq!(
+            days.years,
+            [
+                (
+                    2025,
+                    DayCount {
+                        past: 1,
+                        planned: 0
+                    }
+                ),
+                (2026, DayCount::default()),
+                (
+                    2027,
+                    DayCount {
+                        past: 0,
+                        planned: 1
+                    }
+                ),
+            ]
+            .into()
+        );
+    }
+
+    /// Overlapping trips don't double-count the days they share, and
+    /// days after today count as planned.
+    #[test]
+    fn days_away_count_overlaps_once() {
+        let scan = scan_of(vec![
+            flight("AMS", "LIS", "2026-05-14T07:00:00Z", "2026-05-14T09:00:00Z"),
+            flight("LIS", "AMS", "2026-05-17T18:00:00Z", "2026-05-17T20:00:00Z"),
+        ]);
+        let trips = group(&scan, &Grouper::default());
+        let again = group(&scan, &Grouper::default());
+        let days = DaysAway::of(trips.iter().chain(again.iter()), date("2026-05-15"));
+        assert_eq!(
+            days.years,
+            [(
+                2026,
+                DayCount {
+                    past: 2,
+                    planned: 2
+                }
+            )]
+            .into()
+        );
+    }
+
+    #[test]
+    fn no_trips_no_days_away() {
+        assert_eq!(
+            DaysAway::of(std::iter::empty(), date("2026-05-15")),
+            DaysAway::default()
         );
     }
 }
