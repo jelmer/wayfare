@@ -104,14 +104,11 @@ padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-r
 .days-away{padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-radius:8px}\
 .days-away figure{margin:0 0 .75rem}\
 .days-away figcaption{color:var(--dim);font-size:.75rem;text-transform:uppercase;letter-spacing:.06em}\
-.bar-chart{display:block;width:100%;height:auto}\
-.bar-chart .grid{stroke:var(--line);stroke-width:1}\
-.bar-chart .axis{fill:var(--dim);font-size:11px;font-variant-numeric:tabular-nums}\
-.bar-chart .hit{fill:transparent}\
-.bar-chart .past,.days-away .swatch.past{fill:var(--accent);background:var(--accent)}\
-.bar-chart .planned,.days-away .swatch.planned{fill:color-mix(in srgb,var(--accent) 40%,var(--card));\
-background:color-mix(in srgb,var(--accent) 40%,var(--card))}\
-.bar-chart .bar:hover .hit{fill:var(--line);opacity:.5}\
+.days-away svg{display:block;width:100%;height:auto}\
+.days-away svg text{fill:var(--dim);font:11px system-ui,-apple-system,Segoe UI,sans-serif}\
+.days-away svg line,.days-away svg polyline{stroke:var(--line)}\
+.days-away svg rect,.days-away .swatch.past{fill:var(--accent);background:var(--accent)}\
+.days-away .swatch.planned{background:var(--accent);opacity:.4}\
 .days-away .legend{margin:0;color:var(--dim);font-size:.8rem;display:flex;align-items:center;gap:.4rem}\
 .days-away .swatch{display:inline-block;width:.7rem;height:.7rem;border-radius:2px;margin-left:.6rem}\
 .days-away .swatch:first-child{margin-left:0}\
