@@ -12,6 +12,7 @@ pub mod config;
 pub mod country;
 pub mod csrf;
 pub mod edit;
+pub mod email;
 pub mod flight_status;
 pub mod geocode;
 mod html;

@@ -2188,16 +2188,22 @@ fn render_who_fact(out: &mut String, segment: Option<&Segment>, extras: &Reserva
     if !seg.under_name.is_empty() {
         lines.push(esc(&seg.under_name.join(", ")));
     }
-    for email in [&extras.email, &extras.passenger_email] {
-        if let Some(email) = email
-            && !lines.iter().any(|l| l.contains(email.as_str()))
-        {
-            lines.push(format!(
-                "<a href=\"mailto:{}\">{}</a>",
-                esc(email),
-                esc(email),
-            ));
+    // Extractors often put the booker's address in `underName` as
+    // well, so skip any already shown.
+    let mut shown: Vec<&str> = seg.under_name.iter().map(String::as_str).collect();
+    for email in [&extras.email, &extras.passenger_email]
+        .into_iter()
+        .flatten()
+    {
+        if shown.iter().any(|s| crate::email::same_address(s, email)) {
+            continue;
         }
+        lines.push(format!(
+            "<a href=\"mailto:{}\">{}</a>",
+            esc(email),
+            esc(email),
+        ));
+        shown.push(email);
     }
     render_fact_raw(out, "Traveller", &lines);
 }
@@ -2521,6 +2527,44 @@ mod tests {
         seg.start = crate::model::parse_timestamp("2026-08-09").unwrap();
         seg.end = Some(crate::model::parse_timestamp("2026-08-14").unwrap());
         assert_eq!(duration_label(&seg).as_deref(), Some("5 nights"));
+    }
+
+    /// The booker's address is already shown as the traveller name,
+    /// in a different case; it shouldn't be listed again.
+    #[test]
+    fn who_fact_skips_email_differing_only_in_case() {
+        let seg = Segment {
+            source: String::new(),
+            kind: SegmentKind::Train,
+            reservation_number: None,
+            provider: None,
+            under_name: vec!["TRAVELLER@EXAMPLE.COM".to_string()],
+            code: None,
+            provider_code: None,
+            start: crate::model::parse_timestamp("2026-09-07T18:04:00").unwrap(),
+            end: None,
+            origin: None,
+            destination: None,
+            detail: None,
+            url: None,
+            seat: None,
+            cabin: None,
+            price: None,
+            num_adults: None,
+            num_rooms: None,
+            actions: Vec::new(),
+        };
+        let extras = ReservationExtras {
+            email: Some("traveller@example.com".to_string()),
+            passenger_email: Some("Traveller@Example.com".to_string()),
+            ..Default::default()
+        };
+        let mut out = String::new();
+        render_who_fact(&mut out, Some(&seg), &extras);
+        assert_eq!(
+            out,
+            "<div><dt>Traveller</dt><dd>TRAVELLER@EXAMPLE.COM</dd></div>"
+        );
     }
 }
 
