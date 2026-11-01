@@ -528,6 +528,10 @@ fn totals_panel<'a>(trips: impl IntoIterator<Item = &'a Trip>) -> String {
     out
 }
 
+/// How many months the monthly chart covers, counting back from the
+/// last trip. Any more and the bars get too thin to read.
+const RECENT_MONTHS: usize = 5 * 12;
+
 /// Bar charts of the days away per year and per month. The yearly
 /// chart is left out while everything falls in a single year, since
 /// one bar says nothing the monthly chart doesn't.
@@ -547,10 +551,14 @@ fn days_away_panel(days: &DaysAway) -> Result<String> {
     }
     // Every month gets a label while the range stays within one year;
     // beyond that only January does, carrying the year.
-    let every_month = !days.months.keys().any(|(_, m)| *m == 1);
-    let bars: Vec<_> = days
+    let recent: Vec<_> = days
         .months
         .iter()
+        .skip(days.months.len().saturating_sub(RECENT_MONTHS))
+        .collect();
+    let every_month = !recent.iter().any(|((_, m), _)| *m == 1);
+    let bars: Vec<_> = recent
+        .into_iter()
         .map(|(&(year, month), c)| {
             let label = match (every_month, month) {
                 (true, _) => NaiveDate::from_ymd_opt(year, month, 1)
@@ -2607,6 +2615,34 @@ mod tests {
         // Non-URL passes through unchanged: some extractors emit the
         // bare word already.
         assert_eq!(reservation_status_label("Confirmed"), "Confirmed");
+    }
+
+    /// The monthly chart covers only the last five years, while the
+    /// yearly chart keeps every year.
+    #[test]
+    fn monthly_chart_covers_the_last_five_years() {
+        let mut days = DaysAway::default();
+        for year in 2015..=2026 {
+            for month in 1..=12 {
+                days.months.insert((year, month), DayCount::default());
+            }
+            days.years.insert(year, DayCount::default());
+        }
+        let html = days_away_panel(&days).unwrap();
+        let (yearly, monthly) = html.split_once("Per month").unwrap();
+        let labels = |svg: &str| -> Vec<String> {
+            svg.split("<text")
+                .skip(1)
+                .filter_map(|t| t.split_once('>'))
+                .map(|(_, rest)| rest.split('<').next().unwrap().trim().to_string())
+                .filter(|l| l.len() == 4)
+                .collect()
+        };
+        let years = |range: std::ops::RangeInclusive<i32>| -> Vec<String> {
+            range.map(|y| y.to_string()).collect()
+        };
+        assert_eq!(labels(yearly), years(2015..=2026));
+        assert_eq!(labels(monthly), years(2022..=2026));
     }
 
     #[test]
