@@ -116,7 +116,7 @@ fn country_from_address(address: &str) -> Option<Country> {
 /// alpha-2 or alpha-3 code in any case. The friendly overrides are
 /// searched first so "United Kingdom" resolves without needing
 /// "United Kingdom of Great Britain and Northern Ireland".
-fn country_from_text(text: &str) -> Option<Country> {
+pub(crate) fn country_from_text(text: &str) -> Option<Country> {
     let text = text.trim();
     if text.is_empty() {
         return None;

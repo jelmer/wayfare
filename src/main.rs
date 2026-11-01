@@ -304,10 +304,11 @@ async fn warm_geocode_cache(
             if place.coord.is_some() {
                 continue;
             }
-            let Some(key) = tripmate::geocode::query_for(place) else {
-                continue;
-            };
-            if !seen.insert(key) {
+            let keys: Vec<String> = tripmate::geocode::queries_for(place)
+                .iter()
+                .map(tripmate::geocode::Query::key)
+                .collect();
+            if keys.is_empty() || !seen.insert(keys) {
                 continue;
             }
             places.push(place.clone());
