@@ -15,10 +15,16 @@
 //!
 //! [usage policy]: https://operations.osmfoundation.org/policies/nominatim/
 //!
+//! A place is tried as a sequence of [`Query`]s, most precise first,
+//! and resolves to the first one Nominatim has a hit for. Nominatim's
+//! free-text search gives up when the text has words it can't place,
+//! so a hotel's own name tends to sink an otherwise good address; see
+//! [`queries_for`] for the order.
+//!
 //! The cache is stored under `$XDG_CACHE_HOME/tripmate/geocode.json`
-//! as a flat map from query string to result (or `null` for a miss, so
-//! a place with no hit isn't asked about again on the next start-up).
-//! It is safe to delete: everything in it will be re-fetched.
+//! as a flat map from [`Query::key`] to result (or `null` for a miss,
+//! so a query with no hit isn't asked again on the next start-up). It
+//! is safe to delete: everything in it will be re-fetched.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,6 +38,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::config::Geocode;
+use crate::country::{Country, country_from_text, country_of};
 use crate::model::{Coord, Place};
 
 /// A shared cache handle. Cheap to clone.
@@ -82,8 +89,11 @@ impl Cache {
     /// it or accept a missing marker). `Some(None)` means the cache
     /// has recorded that Nominatim itself has no hit.
     pub async fn get(&self, place: &Place) -> Option<Option<Coord>> {
-        let inner = self.inner.lock().await;
-        lookup(&inner.entries, place)
+        resolve(&self.inner.lock().await.entries, place)
+    }
+
+    async fn get_key(&self, key: &str) -> Option<Option<Coord>> {
+        self.inner.lock().await.entries.get(key).copied()
     }
 
     /// A cheap snapshot of every cached entry, taken under the lock
@@ -136,13 +146,13 @@ impl Snapshot {
     /// asked; `Some(None)` means asked and no hit; `Some(Some(c))`
     /// is a resolved coordinate.
     pub fn get(&self, place: &Place) -> Option<Option<Coord>> {
-        lookup(&self.entries, place)
+        resolve(&self.entries, place)
     }
 
-    /// Build a snapshot from an iterator of `(query, result)` pairs.
+    /// Build a snapshot from an iterator of `(key, result)` pairs.
     /// Useful for tests that want to hand-seed cache entries without
-    /// running the async warm-up. Query strings must match what
-    /// [`queries_for`] would produce for the places being looked up.
+    /// running the async warm-up. Keys must match the [`Query::key`]s
+    /// [`queries_for`] produces for the places being looked up.
     pub fn from_entries<I>(entries: I) -> Self
     where
         I: IntoIterator<Item = (String, Option<Coord>)>,
@@ -215,82 +225,160 @@ impl From<&Coord> for DiskCoord {
     }
 }
 
-/// The lookup key for a place.
-///
-/// Airports are deliberately skipped: `airport-data` has coordinates
-/// for every IATA, so hitting Nominatim for one would waste quota.
-/// Anything else is the concatenation of its meaningful text fields,
-/// lower-cased and with whitespace collapsed, so trivially-different
-/// spellings share a cache entry.
-pub fn query_for(place: &Place) -> Option<String> {
-    if place.iata().is_some() {
-        return None;
-    }
-    let parts = [
-        place.name.as_deref(),
-        place.address.as_deref(),
-        place.locality.as_deref(),
-    ];
-    let joined: String = parts.into_iter().flatten().collect::<Vec<_>>().join(", ");
-    let normalised = normalise(&joined);
-    (!normalised.is_empty()).then_some(normalised)
-}
-
-/// Every query to try for a place, most specific first.
-///
-/// Nominatim rarely matches a hotel name glued to its full address, so
-/// a miss on [`query_for`] falls back to the address on its own, then
-/// to the locality and country, which at least places the visit in the
-/// right town. A region in brackets, as in "Las Vegas (Nevada)", is
-/// turned into a plain comma-separated part, which Nominatim handles.
-pub fn queries_for(place: &Place) -> Vec<String> {
-    let Some(first) = query_for(place) else {
-        return Vec::new();
-    };
-    let mut out = vec![first];
-    let fallbacks = [
-        place.address.as_deref().map(unbracket),
-        place.locality.as_deref().map(|locality| {
-            [Some(locality), place.country.as_deref()]
-                .into_iter()
-                .flatten()
-                .map(unbracket)
-                .collect::<Vec<_>>()
-                .join(", ")
-        }),
-    ];
-    for query in fallbacks.into_iter().flatten().map(|q| normalise(&q)) {
-        if !query.is_empty() && !out.contains(&query) {
-            out.push(query);
+/// The first hit among a place's queries, in order. `None` while some
+/// query is still unasked and none of the asked ones hit;
+/// `Some(None)` once every query has been asked and missed.
+fn resolve(entries: &HashMap<String, Option<Coord>>, place: &Place) -> Option<Option<Coord>> {
+    let mut unasked = false;
+    for query in queries_for(place) {
+        match entries.get(&query.key()) {
+            Some(Some(coord)) => return Some(Some(*coord)),
+            Some(None) => {}
+            None => unasked = true,
         }
     }
+    (!unasked).then_some(None)
+}
+
+/// One Nominatim search: free text or structured fields, optionally
+/// restricted to a country. Values are normalised so trivially
+/// different spellings share a cache entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Query {
+    params: Vec<(&'static str, String)>,
+}
+
+impl Query {
+    fn new(params: &[(&'static str, &str)], country: Option<&Country>) -> Self {
+        let mut params: Vec<(&'static str, String)> =
+            params.iter().map(|(k, v)| (*k, normalise(v))).collect();
+        if let Some(country) = country {
+            params.push(("countrycodes", country.alpha2.to_ascii_lowercase()));
+        }
+        Self { params }
+    }
+
+    /// The cache key. A bare free-text query is keyed by its text;
+    /// anything else spells out its parameters.
+    pub fn key(&self) -> String {
+        match self.params.as_slice() {
+            [("q", text)] => text.clone(),
+            params => params
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&"),
+        }
+    }
+}
+
+/// The searches to try for a place, most precise first:
+///
+/// 1. Its address, without the name.
+/// 2. Its postal code, within its country.
+/// 3. Its name and locality, then (when the country is known, so the
+///    search can't wander off to a namesake abroad) its name alone.
+/// 4. Its locality, within its country. Lands on the town centre
+///    rather than the door, which is still the right dot on a map of
+///    where you've been.
+///
+/// Repeated address parts are dropped, as is the country, which goes
+/// in `countrycodes` instead: some providers put the whole address in
+/// `streetAddress` and then send the parts again, and Nominatim treats
+/// the leftovers as more words it has to place.
+///
+/// Airports are skipped entirely: `airport-data` has coordinates for
+/// every IATA code, so asking Nominatim would waste quota.
+pub fn queries_for(place: &Place) -> Vec<Query> {
+    if place.iata().is_some() {
+        return Vec::new();
+    }
+    let country = country_of(place);
+    let country = country.as_ref();
+    let locality = place.locality.as_deref();
+    let mut out = Vec::new();
+    let mut push = |query: Query| {
+        if !out.contains(&query) {
+            out.push(query);
+        }
+    };
+    // A station's "address" is often just its town; searching for that
+    // first would put every station at the town centre. An address with
+    // nothing beyond the name and locality is left to those searches.
+    let name = place.name.as_deref();
+    if let Some(address) = place.address.as_deref()
+        && let Some(text) = clean([Some(address), locality], country)
+        && clean([name, locality, Some(&text)], country) != clean([name, locality], country)
+    {
+        push(Query::new(&[("q", &text)], country));
+    }
+    if let (Some(postal_code), Some(_)) = (place.postal_code.as_deref(), country) {
+        push(Query::new(&[("postalcode", postal_code)], country));
+    }
+    if let Some(name) = place.name.as_deref() {
+        if let Some(text) = clean([Some(name), locality], country) {
+            push(Query::new(&[("q", &text)], country));
+        }
+        if country.is_some()
+            && let Some(text) = clean([Some(name)], country)
+        {
+            push(Query::new(&[("q", &text)], country));
+        }
+    }
+    if let (Some(locality), Some(_)) = (locality, country) {
+        // "Las Vegas (Nevada)": the bracketed region isn't part of
+        // the city's name.
+        let city = locality.split(" (").next().unwrap_or(locality);
+        push(Query::new(&[("city", city)], country));
+    }
     out
+}
+
+/// Join the comma-separated parts of `fields` into one search string,
+/// leaving out any part whose words have all appeared already and any
+/// part naming `country`. A region in brackets, as in "Las Vegas
+/// (Nevada)", becomes a part of its own, which Nominatim handles.
+/// `None` when nothing is left.
+fn clean<'a>(
+    fields: impl IntoIterator<Item = Option<&'a str>>,
+    country: Option<&Country>,
+) -> Option<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+    let fields: Vec<String> = fields.into_iter().flatten().map(unbracket).collect();
+    for part in fields.iter().flat_map(|f| f.split(',')) {
+        let part = normalise(part);
+        if part.is_empty() {
+            continue;
+        }
+        if country.is_some() && country_from_text(&part).as_ref() == country {
+            continue;
+        }
+        let words: Vec<&str> = part.split(' ').collect();
+        if words.iter().all(|w| seen.iter().any(|s| s == w)) {
+            continue;
+        }
+        seen.extend(words.iter().map(|w| w.to_string()));
+        kept.push(part);
+    }
+    (!kept.is_empty()).then(|| kept.join(", "))
 }
 
 fn unbracket(s: &str) -> String {
     s.replace(" (", ", ").replace(['(', ')'], "")
 }
 
-/// Resolve `place` against cached entries, walking [`queries_for`] in
-/// order. `None` means some query hasn't been asked yet, so a later
-/// warm-up may still find it; `Some(None)` means every query missed.
-fn lookup(entries: &HashMap<String, Option<Coord>>, place: &Place) -> Option<Option<Coord>> {
-    let queries = queries_for(place);
-    if queries.is_empty() {
-        return None;
-    }
-    for query in &queries {
-        match entries.get(query) {
-            Some(Some(coord)) => return Some(Some(*coord)),
-            Some(None) => continue,
-            None => return None,
-        }
-    }
-    Some(None)
-}
-
+/// Lower-case and collapse whitespace. Invisible formatting characters
+/// (a stray left-to-right mark after a town name, say) go too, since
+/// they would otherwise make two spellings of one place differ.
 fn normalise(s: &str) -> String {
     s.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'))
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
@@ -337,12 +425,13 @@ impl Client {
     /// Ask Nominatim for coordinates matching `query`. Returns `None`
     /// when the service has no hit; propagates errors so the caller
     /// can decide whether a transient failure should stop warm-up.
-    pub async fn lookup(&self, query: &str) -> Result<Option<Coord>> {
+    pub async fn lookup(&self, query: &Query) -> Result<Option<Coord>> {
         self.wait_for_slot().await;
         let body: Vec<NominatimHit> = self
             .http
             .get(NOMINATIM_URL)
-            .query(&[("q", query), ("format", "jsonv2"), ("limit", "1")])
+            .query(&query.params)
+            .query(&[("format", "jsonv2"), ("limit", "1")])
             .send()
             .await
             .with_context(|| format!("requesting {query:?}"))?
@@ -417,37 +506,42 @@ pub async fn warm(cache: &Cache, client: &Client, places: impl IntoIterator<Item
     let mut skipped: usize = 0;
 
     for place in places {
-        let queries = queries_for(&place);
-        if queries.is_empty() || cache.get(&place).await.is_some() {
-            skipped += 1;
-            continue;
-        }
-        for query in queries {
-            if cache.inner.lock().await.entries.contains_key(&query) {
-                continue;
+        let mut asked = false;
+        for query in queries_for(&place) {
+            let key = query.key();
+            match cache.get_key(&key).await {
+                Some(Some(_)) => break,
+                Some(None) => continue,
+                None => {}
             }
-            match client.lookup(&query).await {
-                Ok(hit) => {
-                    match hit {
-                        Some(_) => hits += 1,
-                        None => misses += 1,
-                    }
-                    debug!(?query, hit = ?hit, "geocoded");
-                    cache.insert(query, hit).await;
-                    fetched += 1;
-                    if fetched.is_multiple_of(FLUSH_EVERY) {
-                        info!(fetched, hits, misses, skipped, "geocode warm-up progress");
-                        flush(cache).await;
-                    }
-                    if hit.is_some() {
-                        break;
-                    }
-                }
+            asked = true;
+            let hit = match client.lookup(&query).await {
+                Ok(hit) => hit,
                 Err(err) => {
-                    warn!(?query, "geocoding failed: {err:#}");
+                    // Leave the rest of this place's queries for the
+                    // next start-up rather than skipping ahead to a
+                    // coarser one.
+                    warn!(?key, "geocoding failed: {err:#}");
                     break;
                 }
+            };
+            match hit {
+                Some(_) => hits += 1,
+                None => misses += 1,
             }
+            debug!(?key, hit = ?hit, "geocoded");
+            cache.insert(key, hit).await;
+            fetched += 1;
+            if fetched.is_multiple_of(FLUSH_EVERY) {
+                info!(fetched, hits, misses, skipped, "geocode warm-up progress");
+                flush(cache).await;
+            }
+            if hit.is_some() {
+                break;
+            }
+        }
+        if !asked {
+            skipped += 1;
         }
     }
     info!(fetched, hits, misses, skipped, "geocode warm-up finished");
@@ -477,25 +571,118 @@ mod tests {
         }
     }
 
-    #[test]
-    fn query_joins_the_informative_fields() {
-        let p = Place {
+    fn keys(place: &Place) -> Vec<String> {
+        queries_for(place).iter().map(Query::key).collect()
+    }
+
+    fn lisbon_hotel() -> Place {
+        Place {
             name: Some("Hotel Alegria".to_string()),
-            address: Some("Rua Garrett 12, Lisbon, Portugal".to_string()),
+            address: Some("Rua Garrett 12, 1200-203, Lisbon, Portugal".to_string()),
+            postal_code: Some("1200-203".to_string()),
             locality: Some("Lisbon".to_string()),
+            country: Some("Portugal".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// The address goes first, without the hotel's name; the country
+    /// moves into `countrycodes`.
+    #[test]
+    fn queries_go_from_precise_to_coarse() {
+        assert_eq!(
+            keys(&lisbon_hotel()),
+            [
+                "q=rua garrett 12, 1200-203, lisbon&countrycodes=pt",
+                "postalcode=1200-203&countrycodes=pt",
+                "q=hotel alegria, lisbon&countrycodes=pt",
+                "q=hotel alegria&countrycodes=pt",
+                "city=lisbon&countrycodes=pt",
+            ]
+        );
+    }
+
+    /// Some providers put the whole address in `streetAddress` and
+    /// then send the parts again; the repeats are dropped.
+    #[test]
+    fn repeated_address_parts_are_dropped() {
+        let p = Place {
+            address: Some(
+                "Via Conti Lodron 5, 38060 Rovereto, Italy, 38060, Rovereto, Rovereto, IT"
+                    .to_string(),
+            ),
+            locality: Some("Rovereto".to_string()),
             ..Default::default()
         };
         assert_eq!(
-            query_for(&p).as_deref(),
-            Some("hotel alegria, rua garrett 12, lisbon, portugal, lisbon"),
+            keys(&p)[0],
+            "q=via conti lodron 5, 38060 rovereto&countrycodes=it"
+        );
+    }
+
+    /// An address that is only the town says nothing the locality
+    /// search doesn't, and would beat the station's own name to it.
+    #[test]
+    fn an_address_that_is_just_the_town_is_not_searched_first() {
+        let p = Place {
+            name: Some("Moscow Belorussky".to_string()),
+            address: Some("Moscow, RU".to_string()),
+            locality: Some("Moscow".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            keys(&p),
+            [
+                "q=moscow belorussky&countrycodes=ru",
+                "city=moscow&countrycodes=ru",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_address_contained_in_the_name_is_not_searched_first() {
+        let p = Place {
+            name: Some("London Kings Cross".to_string()),
+            address: Some("London".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(keys(&p), ["london kings cross"]);
+    }
+
+    /// A region in brackets becomes its own part in free text, and is
+    /// left out of the structured city search.
+    #[test]
+    fn a_bracketed_region_is_unbracketed() {
+        let p = Place {
+            address: Some("12 Main Street, NV 89000, Springfield (Nevada)".to_string()),
+            locality: Some("Springfield (Nevada)".to_string()),
+            country: Some("United States of America".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            keys(&p),
+            [
+                "q=12 main street, nv 89000, springfield, nevada&countrycodes=us",
+                "city=springfield&countrycodes=us",
+            ]
+        );
+    }
+
+    /// Without a country, the name isn't searched for on its own: a
+    /// namesake on another continent would make a confidently wrong dot.
+    #[test]
+    fn without_a_country_the_name_keeps_its_locality() {
+        assert_eq!(
+            keys(&place("Hotel Unplugged", "Rotterdam")),
+            ["hotel unplugged, rotterdam"]
         );
     }
 
     #[test]
     fn different_spellings_share_a_key() {
-        let a = place("Hotel  Alegria", "Lisbon");
+        let a = place("Hotel  Alegria", "Lisbon\u{200e}");
         let b = place("HOTEL ALEGRIA", "LISBON");
-        assert_eq!(query_for(&a), query_for(&b));
+        assert_eq!(keys(&a), keys(&b));
     }
 
     /// An airport's IATA code is enough to look it up in `airport-data`;
@@ -509,7 +696,7 @@ mod tests {
             locality: Some("Amsterdam".to_string()),
             ..Default::default()
         };
-        assert_eq!(query_for(&ams), None);
+        assert_eq!(queries_for(&ams), []);
     }
 
     /// A station identifier isn't an airport, so it still needs
@@ -522,71 +709,42 @@ mod tests {
             locality: Some("Rotterdam".to_string()),
             ..Default::default()
         };
-        assert!(query_for(&rtd).is_some());
+        assert_eq!(keys(&rtd), ["rotterdam centraal"]);
     }
 
     #[test]
     fn a_place_with_nothing_to_say_yields_no_query() {
-        assert_eq!(query_for(&Place::default()), None);
+        assert_eq!(queries_for(&Place::default()), []);
     }
 
-    fn hotel() -> Place {
-        Place {
-            name: Some("Example Hotel & Spa".to_string()),
-            address: Some("12 Main Street, NV 89000, Springfield (Nevada)".to_string()),
-            locality: Some("Springfield (Nevada)".to_string()),
-            country: Some("United States of America".to_string()),
-            ..Default::default()
-        }
-    }
+    const LISBON: Coord = Coord {
+        lat: 38.7167,
+        lon: -9.1393,
+    };
 
+    /// A miss falls through to the next query; the first hit wins.
     #[test]
-    fn fallbacks_drop_the_name_then_the_address() {
-        assert_eq!(
-            queries_for(&hotel()),
-            vec![
-                "example hotel & spa, 12 main street, nv 89000, springfield (nevada), \
-                 springfield (nevada)"
-                    .to_string(),
-                "12 main street, nv 89000, springfield, nevada".to_string(),
-                "springfield, nevada, united states of america".to_string(),
-            ],
-        );
-    }
-
-    #[test]
-    fn a_name_and_locality_alone_has_one_fallback() {
-        assert_eq!(
-            queries_for(&place("Rotterdam Centraal", "Rotterdam")),
-            vec![
-                "rotterdam centraal, rotterdam".to_string(),
-                "rotterdam".to_string()
-            ],
-        );
-    }
-
-    #[test]
-    fn a_miss_falls_back_to_the_address() {
-        let coord = Coord { lat: 1.0, lon: 2.0 };
-        let queries = queries_for(&hotel());
+    fn a_miss_falls_through_to_the_next_query() {
+        let place = lisbon_hotel();
+        let k = keys(&place);
         let snapshot = Snapshot::from_entries([
-            (queries[0].clone(), None),
-            (queries[1].clone(), Some(coord)),
+            (k[0].clone(), None),
+            (k[1].clone(), Some(LISBON)),
+            (k[4].clone(), Some(Coord { lat: 0.0, lon: 0.0 })),
         ]);
-        assert_eq!(snapshot.get(&hotel()), Some(Some(coord)));
+        assert_eq!(snapshot.get(&place), Some(Some(LISBON)));
     }
 
+    /// Until every query has been asked, a place that hasn't hit yet
+    /// is unknown rather than a miss.
     #[test]
-    fn an_unasked_fallback_is_not_yet_a_miss() {
-        let queries = queries_for(&hotel());
-        let snapshot = Snapshot::from_entries([(queries[0].clone(), None)]);
-        assert_eq!(snapshot.get(&hotel()), None);
-    }
-
-    #[test]
-    fn every_query_missing_is_a_miss() {
-        let snapshot = Snapshot::from_entries(queries_for(&hotel()).into_iter().map(|q| (q, None)));
-        assert_eq!(snapshot.get(&hotel()), Some(None));
+    fn unasked_queries_leave_the_place_unknown() {
+        let place = lisbon_hotel();
+        let k = keys(&place);
+        let partial = Snapshot::from_entries([(k[0].clone(), None)]);
+        assert_eq!(partial.get(&place), None);
+        let all = Snapshot::from_entries(k.into_iter().map(|key| (key, None)));
+        assert_eq!(all.get(&place), Some(None));
     }
 
     /// A Nominatim response is an array of results with `lat`/`lon` as
@@ -644,6 +802,8 @@ mod tests {
             name: Some("Nowhere in particular".to_string()),
             ..Default::default()
         };
+        assert_eq!(keys(&hit), ["hotel alegria, lisbon"]);
+        assert_eq!(keys(&miss), ["nowhere in particular"]);
         assert_eq!(
             cache.get(&hit).await,
             Some(Some(Coord {

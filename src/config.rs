@@ -212,8 +212,8 @@ impl Home {
                 continue;
             }
             // Build a Place that carries this location as both name
-            // and locality, so the snapshot's query_for matches how
-            // the warm-up recorded it.
+            // and locality, so the snapshot's queries match how the
+            // warm-up recorded them.
             let stand_in = crate::model::Place {
                 name: Some(location.to_string()),
                 locality: Some(location.to_string()),

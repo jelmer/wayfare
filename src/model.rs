@@ -287,6 +287,10 @@ pub struct Place {
     /// a name ("Croatia") or an ISO code ("HR"), whichever arrived.
     pub country: Option<String>,
     pub address: Option<String>,
+    /// Postal code, when the reservation gave one as its own field.
+    /// Also part of `address`; kept apart so the geocoder can search
+    /// on it alone.
+    pub postal_code: Option<String>,
     /// Latitude/longitude in degrees, when the reservation carries a
     /// `geo` block. Airports get coordinates separately via
     /// `airport-data`, so this is typically populated only for stations,
@@ -1085,6 +1089,19 @@ impl Node {
         }
     }
 
+    /// The postal code, looked up the same way as [`Node::locality`].
+    fn postal_code(&self) -> Option<String> {
+        match self {
+            Node::Object(o) => scalar(&o.postal_code).or_else(|| {
+                o.address
+                    .as_ref()
+                    .and_then(Node::postal_code)
+                    .or_else(|| o.location.as_ref().and_then(Node::postal_code))
+            }),
+            _ => None,
+        }
+    }
+
     /// The country, looked up the same way as [`Node::locality`].
     fn country(&self) -> Option<String> {
         match self {
@@ -1139,6 +1156,7 @@ impl Node {
             code_is_iata: matches!(self, Node::Object(o) if scalar(&o.iata_code).is_some()),
             locality: self.locality(),
             country: self.country(),
+            postal_code: self.postal_code(),
             address: nested_address.or_else(|| match self {
                 // A bare-string node is an address only when it isn't
                 // already serving as the name.
@@ -1273,6 +1291,7 @@ fn segment_from(r: Record) -> Option<Segment> {
             place.locality = place.locality.or(extra.locality);
             place.country = place.country.or(extra.country);
             place.address = place.address.or(extra.address);
+            place.postal_code = place.postal_code.or(extra.postal_code);
             place.coord = place.coord.or(extra.coord);
         }
         // An `address` given as one bare string is an address, not a
@@ -1529,10 +1548,11 @@ mod tests {
         let snapshot = crate::geocode::Snapshot::default();
         assert_eq!(crate::map::coord_of(&origin, &snapshot), None);
         assert_eq!(crate::country::country_of(&origin), None);
-        assert_eq!(
-            crate::geocode::query_for(&origin).as_deref(),
-            Some("amsterdam centraal")
-        );
+        let keys: Vec<String> = crate::geocode::queries_for(&origin)
+            .iter()
+            .map(crate::geocode::Query::key)
+            .collect();
+        assert_eq!(keys, ["amsterdam centraal"]);
     }
 
     #[test]
@@ -1549,6 +1569,32 @@ mod tests {
             }
         }));
         assert_eq!(s.origin.unwrap().iata(), Some("AMS"));
+    }
+
+    /// The postal code is kept on its own, for the geocoder.
+    #[test]
+    fn a_lodging_keeps_its_postal_code() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "reservationNumber": "H-1",
+            "reservationFor": {
+                "name": "Hotel Alegria",
+                "address": {
+                    "streetAddress": "Rua Garrett 12",
+                    "postalCode": "1200-203",
+                    "addressLocality": "Lisbon",
+                    "addressCountry": "PT"
+                }
+            },
+            "checkinTime": "2026-07-01T15:00:00+01:00",
+            "checkoutTime": "2026-07-03T11:00:00+01:00"
+        }));
+        let place = s.origin.unwrap();
+        assert_eq!(place.postal_code.as_deref(), Some("1200-203"));
+        assert_eq!(
+            place.address.as_deref(),
+            Some("Rua Garrett 12, 1200-203, Lisbon, PT")
+        );
     }
 
     /// For a hotel, `geo` sits under `location`; the compose loop
