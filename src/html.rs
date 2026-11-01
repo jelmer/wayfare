@@ -101,6 +101,20 @@ font-size:.7rem;font-weight:500;letter-spacing:.02em;vertical-align:.1rem;backgr
 .bookings .legs .when{color:var(--dim);min-width:4rem}\
 .totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.5rem;\
 padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-radius:8px;margin:0}\
+.days-away{padding:.85rem 1rem;background:var(--card);border:1px solid var(--line);border-radius:8px}\
+.days-away figure{margin:0 0 .75rem}\
+.days-away figcaption{color:var(--dim);font-size:.75rem;text-transform:uppercase;letter-spacing:.06em}\
+.bar-chart{display:block;width:100%;height:auto}\
+.bar-chart .grid{stroke:var(--line);stroke-width:1}\
+.bar-chart .axis{fill:var(--dim);font-size:11px;font-variant-numeric:tabular-nums}\
+.bar-chart .hit{fill:transparent}\
+.bar-chart .past,.days-away .swatch.past{fill:var(--accent);background:var(--accent)}\
+.bar-chart .planned,.days-away .swatch.planned{fill:color-mix(in srgb,var(--accent) 40%,var(--card));\
+background:color-mix(in srgb,var(--accent) 40%,var(--card))}\
+.bar-chart .bar:hover .hit{fill:var(--line);opacity:.5}\
+.days-away .legend{margin:0;color:var(--dim);font-size:.8rem;display:flex;align-items:center;gap:.4rem}\
+.days-away .swatch{display:inline-block;width:.7rem;height:.7rem;border-radius:2px;margin-left:.6rem}\
+.days-away .swatch:first-child{margin-left:0}\
 .totals dt{color:var(--dim);font-size:.75rem;text-transform:uppercase;letter-spacing:.06em}\
 .totals dd{margin:.1rem 0 0;font-weight:600;font-variant-numeric:tabular-nums}\
 .edit{display:flex;flex-direction:column;gap:.75rem}\
