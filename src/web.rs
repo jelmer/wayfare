@@ -386,7 +386,7 @@ async fn index(
         let days = DaysAway::of(in_view.iter().copied(), Utc::now().date_naive());
         if !days.months.is_empty() {
             body.push_str("<h2>Days away</h2>");
-            body.push_str(&days_away_panel(&days));
+            body.push_str(&days_away_panel(&days)?);
         }
         body.push_str("<h2>Totals</h2>");
         body.push_str(&totals_panel(upcoming.iter().chain(past.iter())));
@@ -531,45 +531,43 @@ fn totals_panel<'a>(trips: impl IntoIterator<Item = &'a Trip>) -> String {
 /// Bar charts of the days away per year and per month. The yearly
 /// chart is left out while everything falls in a single year, since
 /// one bar says nothing the monthly chart doesn't.
-fn days_away_panel(days: &DaysAway) -> String {
+fn days_away_panel(days: &DaysAway) -> Result<String> {
     let mut out = String::from("<div class=days-away>");
     if days.years.len() > 1 {
-        let bars: Vec<Bar> = days
+        let bars: Vec<_> = days
             .years
             .iter()
-            .map(|(year, count)| Bar {
-                label: Some(year.to_string()),
-                name: year.to_string(),
-                count: *count,
-            })
+            .map(|(y, c)| (y.to_string(), *c))
             .collect();
-        out.push_str("<figure><figcaption>Per year</figcaption>");
-        out.push_str(&bar_chart(&bars));
-        out.push_str("</figure>");
+        let _ = write!(
+            out,
+            "<figure><figcaption>Per year</figcaption>{}</figure>",
+            bar_chart(&bars)?
+        );
     }
     // Every month gets a label while the range stays within one year;
     // beyond that only January does, carrying the year.
-    let label_every_month = !days.months.keys().any(|(_, m)| *m == 1) || days.months.len() <= 1;
-    let bars: Vec<Bar> = days
+    let every_month = !days.months.keys().any(|(_, m)| *m == 1);
+    let bars: Vec<_> = days
         .months
         .iter()
-        .map(|((year, month), count)| {
-            let first = NaiveDate::from_ymd_opt(*year, *month, 1).expect("valid month");
-            let label = match (label_every_month, *month) {
-                (true, _) => Some(first.format("%b").to_string()),
-                (false, 1) => Some(year.to_string()),
-                (false, _) => None,
+        .map(|(&(year, month), c)| {
+            let label = match (every_month, month) {
+                (true, _) => NaiveDate::from_ymd_opt(year, month, 1)
+                    .expect("valid month")
+                    .format("%b")
+                    .to_string(),
+                (false, 1) => year.to_string(),
+                (false, _) => String::new(),
             };
-            Bar {
-                label,
-                name: first.format("%B %Y").to_string(),
-                count: *count,
-            }
+            (label, *c)
         })
         .collect();
-    out.push_str("<figure><figcaption>Per month</figcaption>");
-    out.push_str(&bar_chart(&bars));
-    out.push_str("</figure>");
+    let _ = write!(
+        out,
+        "<figure><figcaption>Per month</figcaption>{}</figure>",
+        bar_chart(&bars)?
+    );
     if days.months.values().any(|c| c.planned > 0) {
         out.push_str(
             "<p class=legend><span class=\"swatch past\"></span>Been\
@@ -577,122 +575,62 @@ fn days_away_panel(days: &DaysAway) -> String {
         );
     }
     out.push_str("</div>");
-    out
+    Ok(out)
 }
 
-struct Bar {
-    /// Text under the bar, if it gets one.
-    label: Option<String>,
-    /// What the bar covers, for its tooltip.
-    name: String,
-    count: DayCount,
-}
-
-/// An inline SVG bar chart, past days stacked under planned ones,
-/// with a native tooltip on each bar.
-fn bar_chart(bars: &[Bar]) -> String {
-    const WIDTH: f64 = 720.0;
-    const HEIGHT: f64 = 160.0;
-    const LEFT: f64 = 32.0;
-    const TOP: f64 = 8.0;
-    const BOTTOM: f64 = 20.0;
-    const GAP: f64 = 2.0;
-    const MAX_BAR: f64 = 40.0;
-    let plot_w = WIDTH - LEFT;
-    let plot_h = HEIGHT - TOP - BOTTOM;
-    let base = TOP + plot_h;
-    let max = bars.iter().map(|b| b.count.total()).max().unwrap_or(0);
-    let step = [1, 2, 5, 10, 20, 25, 50, 100]
-        .into_iter()
-        .find(|s| max.div_ceil(*s) <= 4)
-        .unwrap_or(100);
-    let top_value = max.div_ceil(step).max(1) * step;
-    let y = |v: u32| base - f64::from(v) / f64::from(top_value) * plot_h;
-
-    let mut out = format!(
-        "<svg class=bar-chart viewBox=\"0 0 {WIDTH} {HEIGHT}\" role=img \
-         aria-label=\"Days away\">"
-    );
-    for tick in (0..=top_value).step_by(step as usize) {
-        let ty = y(tick);
-        let _ = write!(
-            out,
-            "<line class=grid x1={LEFT} x2={WIDTH} y1={ty:.1} y2={ty:.1} />\
-             <text class=axis x={x:.1} y={ty:.1} text-anchor=end dominant-baseline=middle>{tick}</text>",
-            x = LEFT - 6.0,
-        );
+/// An SVG bar chart of labelled day counts, past days stacked under
+/// planned ones. The colours are placeholders; the stylesheet sets the
+/// real ones, so the chart follows the page into dark mode.
+fn bar_chart(bars: &[(String, DayCount)]) -> Result<String> {
+    use plotters::prelude::*;
+    use plotters::style::text_anchor::{HPos, Pos, VPos};
+    let n = bars.len() as u32;
+    let max = bars
+        .iter()
+        .map(|(_, c)| c.total())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    // Keep bars thin when there are only a few of them.
+    let margin = ((688 / n).saturating_sub(40) / 2).max(1);
+    let label = TextStyle::from(("sans-serif", 11)).pos(Pos::new(HPos::Center, VPos::Top));
+    let mut out = String::new();
+    {
+        let root = SVGBackend::with_string(&mut out, (720, 160)).into_drawing_area();
+        let mut chart = ChartBuilder::on(&root)
+            .margin_top(8)
+            .x_label_area_size(20)
+            .y_label_area_size(32)
+            .build_cartesian_2d(0..n, 0..max + max / 10)?;
+        chart
+            .configure_mesh()
+            .disable_mesh()
+            // TODO: Use x_labels(0) once it stops overflowing:
+            // https://github.com/plotters-rs/plotters/issues/24
+            .x_labels(1)
+            .x_label_formatter(&|_| String::new())
+            .y_labels(5)
+            .draw()?;
+        let rect = |i: u32, from: u32, to: u32, style: ShapeStyle| {
+            let mut r = Rectangle::new([(i, from), (i + 1, to)], style);
+            r.set_margin(0, 0, margin, margin);
+            r
+        };
+        chart.draw_series(bars.iter().zip(0..).flat_map(|((_, c), i)| {
+            [
+                rect(i, 0, c.past, BLACK.filled()),
+                rect(i, c.past, c.total(), BLACK.mix(0.4).filled()),
+            ]
+        }))?;
+        // Labels sit under the middle of each bar rather than on the
+        // axis ticks, which plotters puts on the bar edges.
+        let half = (688 / n / 2) as i32;
+        chart.draw_series(bars.iter().zip(0..).map(|((text, _), i)| {
+            EmptyElement::at((i, 0)) + Text::new(text.clone(), (half, 4), label.clone())
+        }))?;
+        root.present()?;
     }
-    let slot = plot_w / bars.len() as f64;
-    let bar_w = (slot - GAP).clamp(1.0, MAX_BAR);
-    for (i, bar) in bars.iter().enumerate() {
-        let x = LEFT + i as f64 * slot + (slot - bar_w) / 2.0;
-        let DayCount { past, planned } = bar.count;
-        let mut tooltip = format!(
-            "{}: {} day{}",
-            bar.name,
-            bar.count.total(),
-            if bar.count.total() == 1 { "" } else { "s" }
-        );
-        if planned > 0 {
-            let _ = write!(tooltip, " ({planned} planned)");
-        }
-        let _ = write!(
-            out,
-            "<g class=bar><title>{tooltip}</title>\
-             <rect class=hit x={hx:.1} y={TOP} width={slot:.1} height={plot_h} />",
-            tooltip = esc(&tooltip),
-            hx = LEFT + i as f64 * slot,
-        );
-        let past_top = y(past);
-        if past > 0 {
-            let _ = write!(
-                out,
-                "<path class=past d=\"{}\" />",
-                bar_path(x, past_top, bar_w, base - past_top, planned == 0)
-            );
-        }
-        if planned > 0 {
-            let bottom = if past > 0 { past_top - GAP } else { base };
-            let planned_top = y(past + planned);
-            if bottom > planned_top {
-                let _ = write!(
-                    out,
-                    "<path class=planned d=\"{}\" />",
-                    bar_path(x, planned_top, bar_w, bottom - planned_top, true)
-                );
-            }
-        }
-        out.push_str("</g>");
-        if let Some(label) = &bar.label {
-            let _ = write!(
-                out,
-                "<text class=axis x={lx:.1} y={ly} text-anchor=middle>{label}</text>",
-                lx = LEFT + (i as f64 + 0.5) * slot,
-                ly = HEIGHT - 4.0,
-                label = esc(label),
-            );
-        }
-    }
-    out.push_str("</svg>");
-    out
-}
-
-/// A bar from (`x`, `y`) down to the baseline, with its top corners
-/// rounded when it's the top of its stack.
-fn bar_path(x: f64, y: f64, w: f64, h: f64, rounded: bool) -> String {
-    let r = if rounded {
-        4f64.min(w / 2.0).min(h)
-    } else {
-        0.0
-    };
-    format!(
-        "M{x:.1},{b:.1}V{yr:.1}Q{x:.1},{y:.1} {xr:.1},{y:.1}H{xw_r:.1}Q{xw:.1},{y:.1} {xw:.1},{yr:.1}V{b:.1}Z",
-        b = y + h,
-        yr = y + r,
-        xr = x + r,
-        xw = x + w,
-        xw_r = x + w - r,
-    )
+    Ok(out)
 }
 
 /// The "Bookings" panel: one row per PNR, listing the segments filed

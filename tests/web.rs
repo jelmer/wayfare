@@ -507,7 +507,7 @@ async fn index_charts_days_away() {
     let (status, body) = get_text(tmp.path(), "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("<h2>Days away</h2>"), "{body}");
-    assert!(body.contains("<title>May 2026: 4 days</title>"), "{body}");
+    assert!(body.contains("Per month"), "{body}");
     assert!(!body.contains("Per year"), "{body}");
 }
 
