@@ -51,7 +51,7 @@ These apply to every reservation type.
 | ---------------------------- | ---------- | -------------------------------------------- |
 | `@type`                      | schema.org | Required. Drives the mapping above.          |
 | `reservationNumber`          | schema.org | Booking reference. Aliases: `reservationId`, `identifier`. |
-| `reservationStatus`          | schema.org | `ReservationCancelled` drops the record.     |
+| `reservationStatus`          | schema.org | Marks the booking cancelled; see below.      |
 | `underName`                  | schema.org | The traveler. May be a `Person`, a bare string, or an array for multi-passenger bookings. |
 | `provider`                   | schema.org | Airline, train operator, hotel chain, etc.   |
 | `broker`                     | schema.org | Where the booking was made, if different.    |
@@ -60,6 +60,23 @@ These apply to every reservation type.
 | `priceCurrency`              | schema.org | ISO 4217 code; on the `PriceSpecification` or alongside `totalPrice`. |
 | `description`                | schema.org | Free-text note - hotel arrival instructions, event details. |
 | `reservationFor`             | schema.org | The underlying `Thing`. Shape depends on `@type`; see below. |
+
+### Cancellations
+
+A cancellation is the same record with `reservationStatus` set,
+written over the archived file for that booking. tripmate treats
+`ReservationCancelled`, `Cancelled` and `Canceled` as cancelled,
+compared case-insensitively and with or without a
+`http://schema.org/` or `https://schema.org/` prefix. Any other
+value, including one tripmate doesn't know, or no status at all,
+means the booking stands.
+
+A cancelled booking keeps the rest of its fields, but it no longer
+shapes trips: it does not start or extend one, and it is left out of
+statistics, maps and the API's reservation listing. A booking already
+filed on a trip stays there, listed as cancelled, and is exported to
+the trip's iCal feed with `STATUS:CANCELLED`. One that isn't on a
+trip shows up among the unfiled reservations.
 
 ## Travel-specific fields
 

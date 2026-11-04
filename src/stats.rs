@@ -87,10 +87,11 @@ pub struct Totals {
 }
 
 impl Totals {
-    /// Aggregate over a sequence of trips.
+    /// Aggregate over a sequence of trips. A trip whose bookings have
+    /// all been cancelled didn't happen, so it isn't counted.
     pub fn of<'a>(trips: impl IntoIterator<Item = &'a Trip>) -> Self {
         let mut out = Self::default();
-        for trip in trips {
+        for trip in trips.into_iter().filter(|t| !t.is_cancelled()) {
             out.trips += 1;
             out.nights += trip.nights();
             for segment in &trip.segments {
@@ -158,7 +159,8 @@ impl DayCount {
 ///
 /// Both the departure and the return day count, so a day trip is one
 /// day and Friday to Sunday is three. A day covered by overlapping
-/// trips counts once.
+/// trips counts once. Trips whose bookings have all been cancelled
+/// are left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DaysAway {
     /// Every month from the first trip's to the last one's, keyed by
@@ -171,7 +173,7 @@ pub struct DaysAway {
 impl DaysAway {
     pub fn of<'a>(trips: impl IntoIterator<Item = &'a Trip>, today: NaiveDate) -> Self {
         let mut days = BTreeSet::new();
-        for trip in trips {
+        for trip in trips.into_iter().filter(|t| !t.is_cancelled()) {
             days.extend(
                 trip.start_date()
                     .iter_days()
@@ -247,6 +249,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            cancelled: false,
         }
     }
 
@@ -274,6 +277,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            cancelled: false,
         }
     }
 
@@ -515,6 +519,59 @@ mod tests {
             totals.countries,
             ["DE", "NL", "PT"].into_iter().map(String::from).collect()
         );
+    }
+
+    /// A stored trip whose only booking was cancelled, alongside a
+    /// trip that went ahead.
+    fn trips_with_a_cancelled_one() -> Vec<Trip> {
+        let mut cancelled = flight("AMS", "BER", "2026-06-10T08:00:00Z", "2026-06-10T10:00:00Z");
+        cancelled.source = "2026/ber.json".to_string();
+        cancelled.cancelled = true;
+        let scan = scan_of(vec![
+            flight("AMS", "LIS", "2026-05-14T07:00:00Z", "2026-05-14T09:00:00Z"),
+            cancelled,
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = crate::trips::Store::load(tmp.path()).unwrap();
+        store
+            .save(crate::trips::StoredTrip {
+                id: "2026-06-ber".to_string(),
+                name: None,
+                destinations: vec!["Berlin".to_string()],
+                start: date("2026-06-10"),
+                end: date("2026-06-12"),
+                reservations: vec!["2026/ber.json".to_string()],
+                pinned: Default::default(),
+            })
+            .unwrap();
+        let trips = crate::trip::group_with(&scan, &Grouper::default(), &store);
+        assert_eq!(trips.len(), 2);
+        trips
+    }
+
+    #[test]
+    fn a_cancelled_trip_is_not_counted() {
+        let trips = trips_with_a_cancelled_one();
+        let totals = Totals::of(trips.iter());
+        assert_eq!(totals.trips, 1);
+        assert_eq!(totals.flights.journeys, 1);
+        assert_eq!(totals.nights, 0);
+        assert_eq!(
+            totals.countries,
+            ["NL", "PT"].into_iter().map(String::from).collect()
+        );
+    }
+
+    #[test]
+    fn a_cancelled_trip_is_not_time_away() {
+        let trips = trips_with_a_cancelled_one();
+        let days = DaysAway::of(trips.iter(), date("2026-12-31"));
+        let past = |n| DayCount {
+            past: n,
+            planned: 0,
+        };
+        assert_eq!(days.months, [((2026, 5), past(1))].into());
+        assert_eq!(days.years, [(2026, past(1))].into());
     }
 
     fn date(s: &str) -> NaiveDate {

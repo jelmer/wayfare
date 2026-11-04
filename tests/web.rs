@@ -2135,3 +2135,114 @@ async fn every_edit_form_carries_a_token() {
         );
     }
 }
+
+const HOTEL_CANCELLED: &[u8] = br#"{"@type":"LodgingReservation","reservationNumber":"H-55120",
+    "reservationStatus":"https://schema.org/ReservationCancelled",
+    "checkinDate":"2026-05-14","checkoutDate":"2026-05-17",
+    "reservationFor":{"name":"Hotel Alegria",
+      "address":{"streetAddress":"Rua Garrett 12","addressLocality":"Lisbon"}}}"#;
+
+/// A booking cancelled after it was filed stays on its trip, marked.
+#[tokio::test]
+async fn a_cancelled_booking_stays_on_its_trip_struck_through() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, _) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+
+    write(
+        tmp.path(),
+        "reservations/2026/hotel-alegria-h-55120.json",
+        HOTEL_CANCELLED,
+    );
+    let (status, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(
+            "<li class=\"segment lodging cancelled\"><span class=time>all day - 17 May</span>\
+             <div class=detail><span class=summary>Stay at Hotel Alegria in Lisbon</span> \
+             <span class=\"status status-cancelled\">Cancelled</span>"
+        ),
+        "{body}"
+    );
+    assert_eq!(body.matches("status-cancelled\">Cancelled").count(), 1);
+
+    let (_, ical) = get_text(tmp.path(), "/trip/2026-05-lisbon/ical").await;
+    assert_eq!(ical.matches("BEGIN:VEVENT").count(), 3);
+    assert_eq!(ical.matches("STATUS:CANCELLED").count(), 1);
+}
+
+/// A trip whose every booking was cancelled is still listed, marked
+/// cancelled, but no longer counts as time away.
+#[tokio::test]
+async fn a_wholly_cancelled_trip_is_marked_on_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, _) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+
+    for rel in [
+        "reservations/2026/klm-xk9p2r-2026-05-14.json",
+        "reservations/2026/klm-xk9p2r-2026-05-17.json",
+    ] {
+        let path = tmp.path().join(rel);
+        let body = fs::read_to_string(&path).unwrap().replacen(
+            "{",
+            "{\"reservationStatus\":\"Cancelled\",",
+            1,
+        );
+        fs::write(path, body).unwrap();
+    }
+    write(
+        tmp.path(),
+        "reservations/2026/hotel-alegria-h-55120.json",
+        HOTEL_CANCELLED,
+    );
+
+    let (status, body) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(
+            "<li class=cancelled><a href=\"/trip/2026-05-lisbon\">\
+             <span class=when>14 - 17 May 2026</span>\
+             <span class=title>Trip to Lisbon \
+             <span class=\"status status-cancelled\">Cancelled</span></span>"
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("<h2>Days away</h2>"), "{body}");
+    assert!(!body.contains("not on any trip"), "{body}");
+}
+
+/// A booking that was cancelled before it was ever filed makes no
+/// trip, and is listed as cancelled among the unfiled ones.
+#[tokio::test]
+async fn an_unfiled_cancelled_booking_is_marked() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "reservations/2026/klm-zz-2026-09-01.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"ZZ",
+            "reservationStatus":"http://schema.org/ReservationCancelled",
+            "reservationFor":{"flightNumber":"1275",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"PRG"},
+              "departureTime":"2026-09-01T09:00:00+02:00",
+              "arrivalTime":"2026-09-01T10:30:00+02:00"}}"#,
+    );
+
+    let (_, index) = get_text(tmp.path(), "/").await;
+    assert!(index.contains("Nothing here yet."), "{index}");
+
+    let (status, body) = get_text(tmp.path(), "/unfiled").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(
+            "<li class=cancelled><a class=summary \
+             href=\"/reservation/2026/klm-zz-2026-09-01.json\">KL1275: AMS to PRG</a> \
+             <span class=\"status status-cancelled\">Cancelled</span></li>"
+        ),
+        "{body}"
+    );
+}

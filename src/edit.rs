@@ -42,7 +42,7 @@ pub fn to_stored(trip: &Trip) -> StoredTrip {
 /// The reservation ids a trip's segments came from, deduplicated.
 /// Several segments can share a file, so this isn't one per segment.
 pub fn sources_of(trip: &Trip) -> Vec<String> {
-    let mut out: Vec<String> = trip.segments.iter().map(|s| s.source.clone()).collect();
+    let mut out: Vec<String> = trip.all_segments().map(|s| s.source.clone()).collect();
     out.sort();
     out.dedup();
     out
@@ -330,24 +330,26 @@ pub fn split(
     }
 
     // Dates are recomputed from what each side keeps, so neither trip
-    // is left claiming days it no longer covers.
-    let moved: Vec<&Segment> = source
-        .segments
-        .iter()
-        .filter(|s| reservations.iter().any(|r| r == &s.source))
-        .collect();
-    let kept: Vec<&Segment> = source
-        .segments
-        .iter()
-        .filter(|s| !reservations.iter().any(|r| r == &s.source))
-        .collect();
+    // is left claiming days it no longer covers. Cancelled bookings
+    // don't count, except that a trip split off from nothing but
+    // cancelled bookings takes the dates they were booked for.
+    let moving = |s: &&Segment| reservations.iter().any(|r| r == &s.source);
+    let moved: Vec<&Segment> = source.segments.iter().filter(moving).collect();
+    let kept: Vec<&Segment> = source.segments.iter().filter(|s| !moving(s)).collect();
+    let moved = match moved.is_empty() {
+        true => source.cancelled.iter().filter(moving).collect(),
+        false => moved,
+    };
 
     let new_id = match id {
         Some(id) => id.to_string(),
         None => crate::trip::default_id(source, &moved, trips),
     };
 
-    let (new_start, new_end) = span(&moved);
+    let (new_start, new_end) = span(&moved).unwrap_or_else(|| {
+        let today = Utc::now().date_naive();
+        (today, today)
+    });
     let new = StoredTrip {
         id: new_id.clone(),
         name: name
@@ -362,9 +364,12 @@ pub fn split(
     };
 
     stored.reservations.retain(|r| !reservations.contains(r));
-    let (start, end) = span(&kept);
-    stored.start = start;
-    stored.end = end;
+    // With only cancelled bookings left, there is nothing to take
+    // dates from, so the trip keeps the ones it had.
+    if let Some((start, end)) = span(&kept) {
+        stored.start = start;
+        stored.end = end;
+    }
     // Destinations were recorded for the whole trip; what's left may
     // no longer go to all of them. Clearing lets them be inferred
     // afresh from what the trip still holds.
@@ -378,19 +383,14 @@ pub fn split(
     Ok(new_id)
 }
 
-/// First and last date covered by some segments.
-fn span(segments: &[&Segment]) -> (NaiveDate, NaiveDate) {
-    let start = segments
-        .iter()
-        .map(|s| s.start.date())
-        .min()
-        .unwrap_or_else(|| Utc::now().date_naive());
+/// First and last date covered by some segments, if there are any.
+fn span(segments: &[&Segment]) -> Option<(NaiveDate, NaiveDate)> {
+    let start = segments.iter().map(|s| s.start.date()).min()?;
     let end = segments
         .iter()
         .map(|s| s.end.unwrap_or(s.start).date())
-        .max()
-        .unwrap_or(start);
-    (start, end)
+        .max()?;
+    Some((start, end))
 }
 
 #[cfg(test)]
@@ -436,6 +436,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            cancelled: false,
         }
     }
 
@@ -784,6 +785,119 @@ mod tests {
         assert_eq!(
             err,
             format!("trip {id} does not hold reservation 2026/zz.json")
+        );
+    }
+
+    /// A stored Lisbon trip holding `2026/a.json` and `2026/b.json`,
+    /// plus `2026/x.json`, an onward flight that has been cancelled.
+    /// The Prague trip is inferred as usual.
+    fn trips_with_a_cancellation(store: &mut Store) -> Vec<Trip> {
+        let mut onward = flight(
+            "2026/x.json",
+            "LIS",
+            "OPO",
+            "2026-05-20T09:00:00Z",
+            "2026-05-20T10:00:00Z",
+        );
+        onward.cancelled = true;
+        let mut segments: Vec<Segment> = two_trips().into_iter().flat_map(|t| t.segments).collect();
+        segments.push(onward);
+        store
+            .save(StoredTrip {
+                id: LISBON.to_string(),
+                name: None,
+                destinations: vec!["Lisbon".to_string()],
+                start: NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
+                end: NaiveDate::from_ymd_opt(2026, 5, 20).unwrap(),
+                reservations: vec![
+                    "2026/a.json".to_string(),
+                    "2026/b.json".to_string(),
+                    "2026/x.json".to_string(),
+                ],
+                pinned: Default::default(),
+            })
+            .unwrap();
+        let scan = Scan {
+            reservations: vec![Reservation {
+                path: "test".into(),
+                segments,
+            }],
+            tickets: Vec::new(),
+            failures: Vec::new(),
+        };
+        crate::trip::group_with(&scan, &Grouper::default(), store)
+    }
+
+    #[test]
+    fn splitting_off_a_cancelled_booking_takes_its_booked_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = trips_with_a_cancellation(&mut store);
+
+        split(
+            &mut store,
+            &trips,
+            LISBON,
+            &["2026/x.json".to_string()],
+            Some("onward"),
+            None,
+        )
+        .unwrap();
+
+        let kept = store.get(LISBON).unwrap();
+        assert_eq!(kept.start, NaiveDate::from_ymd_opt(2026, 5, 14).unwrap());
+        assert_eq!(kept.end, NaiveDate::from_ymd_opt(2026, 5, 17).unwrap());
+        let new = store.get("onward").unwrap();
+        assert_eq!(new.reservations, vec!["2026/x.json".to_string()]);
+        assert_eq!(new.start, NaiveDate::from_ymd_opt(2026, 5, 20).unwrap());
+        assert_eq!(new.end, NaiveDate::from_ymd_opt(2026, 5, 20).unwrap());
+    }
+
+    #[test]
+    fn splitting_leaving_only_cancelled_bookings_keeps_the_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = trips_with_a_cancellation(&mut store);
+
+        split(
+            &mut store,
+            &trips,
+            LISBON,
+            &["2026/a.json".to_string(), "2026/b.json".to_string()],
+            Some("live"),
+            None,
+        )
+        .unwrap();
+
+        let kept = store.get(LISBON).unwrap();
+        assert_eq!(kept.reservations, vec!["2026/x.json".to_string()]);
+        assert_eq!(kept.start, NaiveDate::from_ymd_opt(2026, 5, 14).unwrap());
+        assert_eq!(kept.end, NaiveDate::from_ymd_opt(2026, 5, 20).unwrap());
+    }
+
+    #[test]
+    fn merging_carries_cancelled_bookings_along() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = store_in(tmp.path());
+        let trips = trips_with_a_cancellation(&mut store);
+
+        merge(
+            &mut store,
+            &trips,
+            &[PRAGUE.to_string(), LISBON.to_string()],
+            None,
+        )
+        .unwrap();
+
+        let merged = store.get(PRAGUE).unwrap();
+        assert_eq!(
+            merged.reservations,
+            vec![
+                "2026/a.json".to_string(),
+                "2026/b.json".to_string(),
+                "2026/c.json".to_string(),
+                "2026/x.json".to_string(),
+            ]
         );
     }
 }

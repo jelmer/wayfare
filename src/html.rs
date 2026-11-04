@@ -90,6 +90,8 @@ font-size:.7rem;font-weight:500;letter-spacing:.02em;vertical-align:.1rem;backgr
 .subtitle .you{color:var(--dim)}\
 .subtitle .others{color:var(--dim)}\
 .segment.for-others{opacity:.7;border-left-style:dashed}\
+.cancelled .summary,.trips .cancelled .title{text-decoration:line-through;color:var(--dim)}\
+.segment.cancelled{opacity:.75}\
 .others-toggle{margin:1rem 0;font-size:.9rem}\
 .tickets .for-others .for{color:var(--dim);font-style:italic}\
 .bookings{display:flex;flex-direction:column;gap:.5rem}\
