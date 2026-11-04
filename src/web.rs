@@ -2667,6 +2667,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            cancelled: false,
         };
         assert_eq!(duration_label(&seg).as_deref(), Some("4h 28m"));
         seg.kind = SegmentKind::Lodging;
@@ -2699,6 +2700,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            cancelled: false,
         };
         let extras = ReservationExtras {
             email: Some("traveller@example.com".to_string()),

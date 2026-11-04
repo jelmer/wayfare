@@ -80,6 +80,11 @@ pub struct Trip {
     /// destination so a URL survives a rescan.
     pub id: String,
     pub segments: Vec<Segment>,
+    /// Cancelled bookings filed on this trip. Kept apart from
+    /// `segments` so they are listed but play no part in the trip's
+    /// dates, destination or statistics. Only a stored trip has any:
+    /// the grouper never infers a trip from a cancelled booking.
+    pub cancelled: Vec<Segment>,
     pub tickets: Vec<Ticket>,
     /// Home locations, so the trip can avoid naming itself after the
     /// place you left from or came back to.
@@ -135,6 +140,17 @@ impl Trip {
             .max()
             .or_else(|| self.stored.as_ref().map(|t| t.end))
             .unwrap_or_else(|| self.start_date())
+    }
+
+    /// Every segment on the trip, cancelled ones included.
+    pub fn all_segments(&self) -> impl Iterator<Item = &Segment> {
+        self.segments.iter().chain(&self.cancelled)
+    }
+
+    /// Whether every booking on the trip has been cancelled. Such a
+    /// trip is still listed, but no longer counts as time away.
+    pub fn is_cancelled(&self) -> bool {
+        self.segments.is_empty() && !self.cancelled.is_empty()
     }
 
     /// Where the trip is to, as a single city name.
@@ -689,14 +705,17 @@ pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
             .cloned()
             .collect();
         // A stored trip whose reservations have all disappeared from
-        // the archive has nothing left to show. Keep it rather than
-        // dropping it silently - it is a record you made, and the
-        // dates and name in the file still say what it was.
+        // the archive, or have all been cancelled, has nothing left to
+        // show. Keep it rather than dropping it silently - it is a
+        // record you made, and the dates and name in the file still
+        // say what it was.
         segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
         let trip_tickets = collect_tickets(&segments, &mut tickets);
+        let (cancelled, segments) = segments.into_iter().partition(|s| s.cancelled);
         trips.push(Trip {
             id: stored.id.clone(),
             segments,
+            cancelled,
             tickets: trip_tickets,
             home: ctx.home.clone(),
             geocode: ctx.geocode.clone(),
@@ -753,6 +772,11 @@ pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip
     let regrouped = group_with(scan, ctx, store);
     for trip in &regrouped {
         let Some(stored) = &trip.stored else { continue };
+        // Nothing live to derive from: every booking on it has been
+        // cancelled or has left the archive. Keep what is on file.
+        if trip.segments.is_empty() {
+            continue;
+        }
         let mut updated = stored.clone();
         let mut changed = false;
 
@@ -859,7 +883,7 @@ fn absorbing_trip(store: &Store, trip: &Trip, scan: &Scan, ctx: &Grouper) -> Opt
 /// The reservation files a trip's segments came from, deduplicated:
 /// several segments can share one file.
 fn sources_of(trip: &Trip) -> Vec<String> {
-    let mut out: Vec<String> = trip.segments.iter().map(|s| s.source.clone()).collect();
+    let mut out: Vec<String> = trip.all_segments().map(|s| s.source.clone()).collect();
     out.sort();
     out.dedup();
     out
@@ -904,7 +928,7 @@ fn strays<'a>(
         .collect();
     let mut out = Vec::new();
     for segment in scan.segments() {
-        if claimed.contains(segment.source.as_str()) {
+        if segment.cancelled || claimed.contains(segment.source.as_str()) {
             continue;
         }
         let (start, end) = (
@@ -936,7 +960,7 @@ fn stored_is_closed(
 ) -> bool {
     let mut segments: Vec<&Segment> = scan
         .segments()
-        .filter(|s| stored.reservations.iter().any(|r| r == &s.source))
+        .filter(|s| !s.cancelled && stored.reservations.iter().any(|r| r == &s.source))
         .collect();
     segments.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
     segments
@@ -961,9 +985,11 @@ fn infer(
     claimed: &std::collections::BTreeSet<&str>,
     tickets: &mut HashMap<String, Vec<Ticket>>,
 ) -> Vec<Trip> {
+    // A cancelled booking neither starts nor extends a trip. Unless a
+    // stored trip already holds it, it is left for the unfiled list.
     let mut segments: Vec<Segment> = scan
         .segments()
-        .filter(|s| !claimed.contains(s.source.as_str()))
+        .filter(|s| !s.cancelled && !claimed.contains(s.source.as_str()))
         .cloned()
         .collect();
     // Sort by start, then by end: a multi-night stay beginning on the
@@ -986,6 +1012,7 @@ fn infer(
             Trip {
                 id: String::new(),
                 segments,
+                cancelled: Vec::new(),
                 tickets: trip_tickets,
                 home: ctx.home.clone(),
                 geocode: ctx.geocode.clone(),
@@ -1459,6 +1486,7 @@ pub fn default_id(source: &Trip, segments: &[&Segment], existing: &[Trip]) -> St
     let stand_in = Trip {
         id: String::new(),
         segments: segments.iter().map(|s| (*s).clone()).collect(),
+        cancelled: Vec::new(),
         tickets: Vec::new(),
         home: source.home.clone(),
         geocode: source.geocode.clone(),
@@ -1569,7 +1597,7 @@ impl Unfiled {
 pub fn unfiled(scan: &Scan, trips: &[Trip], store: &Store) -> Vec<Unfiled> {
     let filed: std::collections::BTreeSet<&str> = trips
         .iter()
-        .flat_map(|t| t.segments.iter())
+        .flat_map(Trip::all_segments)
         .map(|s| s.source.as_str())
         .collect();
     let dismissed = store.dismissed();
@@ -1618,6 +1646,7 @@ pub fn suggested_for(item: &Unfiled, home: &Home, existing: &[Trip]) -> Suggeste
     let stand_in = Trip {
         id: String::new(),
         segments: item.segments.clone(),
+        cancelled: Vec::new(),
         tickets: Vec::new(),
         home: home.clone(),
         geocode: crate::geocode::Snapshot::default(),
@@ -1725,6 +1754,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            cancelled: false,
         }
     }
 
@@ -1752,6 +1782,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            cancelled: false,
         }
     }
 
@@ -3082,6 +3113,7 @@ mod tests {
             Trip {
                 id: "2026-05-lis".to_string(),
                 segments: Vec::new(),
+                cancelled: Vec::new(),
                 tickets: Vec::new(),
                 home: Home::default(),
                 geocode: crate::geocode::Snapshot::default(),
@@ -3090,6 +3122,7 @@ mod tests {
             Trip {
                 id: "2026-05-lis-2".to_string(),
                 segments: Vec::new(),
+                cancelled: Vec::new(),
                 tickets: Vec::new(),
                 home: Home::default(),
                 geocode: crate::geocode::Snapshot::default(),
@@ -3292,6 +3325,7 @@ mod tests {
         let trip = Trip {
             id: "t".into(),
             segments: vec![out, onward],
+            cancelled: Vec::new(),
             tickets: Vec::new(),
             home: Home::default(),
             geocode: crate::geocode::Snapshot::default(),
@@ -3324,6 +3358,7 @@ mod tests {
         let trip = Trip {
             id: "t".into(),
             segments: vec![a, b],
+            cancelled: Vec::new(),
             tickets: Vec::new(),
             home: Home::default(),
             geocode: crate::geocode::Snapshot::default(),
@@ -3354,6 +3389,7 @@ mod tests {
         let trip = Trip {
             id: "t".into(),
             segments: vec![out, hotel, back],
+            cancelled: Vec::new(),
             tickets: Vec::new(),
             home: Home::default(),
             geocode: crate::geocode::Snapshot::default(),
@@ -3383,6 +3419,7 @@ mod tests {
         let trip = Trip {
             id: "t".into(),
             segments: vec![out, onward],
+            cancelled: Vec::new(),
             tickets: Vec::new(),
             home: Home::default(),
             geocode: crate::geocode::Snapshot::default(),
@@ -4111,5 +4148,191 @@ mod tests {
         );
         assert_eq!(out.reason, SplitReason::StaleHomeArrival);
         assert!(out.starts_new_group);
+    }
+
+    fn cancelled(mut segment: Segment) -> Segment {
+        segment.cancelled = true;
+        segment
+    }
+
+    #[test]
+    fn a_cancelled_booking_makes_no_trip() {
+        let flight = cancelled(travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        ));
+        let source = flight.source.clone();
+        let scan = scan_of(vec![flight], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        assert_eq!(trips.len(), 0);
+
+        let unfiled: Vec<String> = unfiled(&scan, &trips, &Store::default())
+            .into_iter()
+            .map(|u| u.source)
+            .collect();
+        assert_eq!(unfiled, vec![source]);
+    }
+
+    #[test]
+    fn a_cancelled_booking_does_not_bridge_two_trips() {
+        let out = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-01T07:00:00Z",
+            "2026-05-01T09:00:00Z",
+        );
+        let hotel = cancelled(stay(
+            "H",
+            "Hotel",
+            "2026-05-03T15:00:00",
+            "2026-05-12T11:00:00",
+        ));
+        let later = travel(
+            "B",
+            "AMS",
+            "BER",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let scan = scan_of(vec![out, hotel, later], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        let spans: Vec<(NaiveDate, NaiveDate)> = trips
+            .iter()
+            .map(|t| (t.start_date(), t.end_date()))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (
+                    NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
+                    NaiveDate::from_ymd_opt(2026, 5, 14).unwrap()
+                ),
+                (
+                    NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(),
+                    NaiveDate::from_ymd_opt(2026, 5, 1).unwrap()
+                ),
+            ]
+        );
+    }
+
+    /// A booking already filed on a trip stays on it when cancelled,
+    /// but the trip's dates and name follow only what is still booked.
+    #[test]
+    fn a_stored_trip_keeps_a_cancelled_booking_without_its_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let flight = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let hotel = stay("H", "Hotel", "2026-05-14T15:00:00", "2026-05-17T11:00:00");
+        let hotel_source = hotel.source.clone();
+        let scan = scan_of(vec![flight.clone(), hotel.clone()], Vec::new());
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 1);
+        let id = trips[0].id.clone();
+        assert_eq!(
+            store.get(&id).unwrap().end,
+            NaiveDate::from_ymd_opt(2026, 5, 17).unwrap()
+        );
+
+        let scan = scan_of(vec![flight, cancelled(hotel)], Vec::new());
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 1);
+        let trip = &trips[0];
+        assert_eq!(trip.id, id);
+        assert_eq!(trip.segments.len(), 1);
+        let cancelled_sources: Vec<&str> =
+            trip.cancelled.iter().map(|s| s.source.as_str()).collect();
+        assert_eq!(cancelled_sources, vec![hotel_source.as_str()]);
+        assert!(!trip.is_cancelled());
+        assert_eq!(
+            trip.end_date(),
+            NaiveDate::from_ymd_opt(2026, 5, 14).unwrap()
+        );
+        let stored = store.get(&id).unwrap();
+        assert_eq!(stored.end, NaiveDate::from_ymd_opt(2026, 5, 14).unwrap());
+        assert_eq!(stored.reservations.len(), 2);
+        assert_eq!(unfiled(&scan, &trips, &store).len(), 0);
+    }
+
+    /// A trip whose bookings have all been cancelled stays on file as
+    /// it was, marked cancelled.
+    #[test]
+    fn a_trip_with_only_cancelled_bookings_keeps_its_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let flight = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let scan = scan_of(vec![flight.clone()], Vec::new());
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        let id = trips[0].id.clone();
+        let before = store.get(&id).cloned().unwrap();
+
+        let scan = scan_of(vec![cancelled(flight)], Vec::new());
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 1);
+        assert!(trips[0].is_cancelled());
+        assert_eq!(trips[0].segments.len(), 0);
+        assert_eq!(trips[0].cancelled.len(), 1);
+        let after = store.get(&id).unwrap();
+        assert_eq!(after.start, before.start);
+        assert_eq!(after.end, before.end);
+        assert_eq!(after.destinations, before.destinations);
+        assert_eq!(after.reservations, before.reservations);
+    }
+
+    /// A cancelled booking that falls inside a stored trip's dates is
+    /// not swept onto it.
+    #[test]
+    fn a_cancelled_stray_is_not_absorbed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let out = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let back = travel(
+            "B",
+            "LIS",
+            "AMS",
+            "2026-05-17T07:00:00Z",
+            "2026-05-17T09:00:00Z",
+        );
+        let scan = scan_of(vec![out.clone(), back.clone()], Vec::new());
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        let id = trips[0].id.clone();
+
+        let hotel = cancelled(stay(
+            "H",
+            "Hotel",
+            "2026-05-14T15:00:00",
+            "2026-05-17T11:00:00",
+        ));
+        let hotel_source = hotel.source.clone();
+        let scan = scan_of(vec![out, back, hotel], Vec::new());
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 1);
+        assert_eq!(store.get(&id).unwrap().reservations.len(), 2);
+        let unfiled: Vec<String> = unfiled(&scan, &trips, &store)
+            .into_iter()
+            .map(|u| u.source)
+            .collect();
+        assert_eq!(unfiled, vec![hotel_source]);
     }
 }

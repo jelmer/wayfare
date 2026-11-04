@@ -124,6 +124,10 @@ pub struct Segment {
     /// links to Ticketmaster and a hotel confirmation links to the
     /// vendor's booking page.
     pub actions: Vec<Action>,
+    /// Whether `reservationStatus` marks the booking as cancelled. A
+    /// cancelled booking is kept so it can be listed, but must not
+    /// shape a trip.
+    pub cancelled: bool,
 }
 
 /// A named actionable link on a segment: `name` is what the vendor
@@ -1229,14 +1233,7 @@ pub fn parse(doc: &serde_json::Value) -> Vec<Segment> {
 fn segment_from(r: Record) -> Option<Segment> {
     let kind = kind_for(r.type_.as_deref()?)?;
 
-    // A cancelled booking is still a record but shouldn't shape a
-    // trip. schema.org spells the status as a URL, so compare the
-    // last path segment.
-    if let Some(status) = scalar(&r.reservation_status)
-        && status.rsplit('/').next() == Some("ReservationCancelled")
-    {
-        return None;
-    }
+    let cancelled = scalar(&r.reservation_status).is_some_and(|s| is_cancelled_status(&s));
 
     let f = r.reservation_for;
 
@@ -1398,7 +1395,29 @@ fn segment_from(r: Record) -> Option<Segment> {
         num_adults,
         num_rooms,
         actions: r.action.0.clone(),
+        cancelled,
     })
+}
+
+/// Whether a `reservationStatus` value means the booking is off.
+///
+/// schema.org spells the status as a URL; extractors also emit the
+/// bare name and plain-English spellings. The vocabulary is open, so
+/// anything unrecognised reads as not cancelled.
+fn is_cancelled_status(status: &str) -> bool {
+    let name = ["http://schema.org/", "https://schema.org/"]
+        .iter()
+        .find_map(|prefix| strip_prefix_ignore_case(status, prefix))
+        .unwrap_or(status);
+    ["ReservationCancelled", "Cancelled", "Canceled"]
+        .iter()
+        .any(|c| name.eq_ignore_ascii_case(c))
+}
+
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
 }
 
 /// Padding for [`first`]'s fixed-size candidate list, so callers with
@@ -1704,7 +1723,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_reservation_is_dropped() {
+    fn cancelled_reservation_is_kept_and_marked() {
         let v = json!({
             "@type": "FlightReservation",
             "reservationNumber": "ZZ0000",
@@ -1716,7 +1735,45 @@ mod tests {
                 "departureTime": "2026-05-15T10:00:00Z"
             }
         });
-        assert_eq!(parse(&v).len(), 0);
+        let s = one(v);
+        assert!(s.cancelled);
+        assert_eq!(s.reservation_number.as_deref(), Some("ZZ0000"));
+    }
+
+    #[test]
+    fn cancelled_status_spellings() {
+        let cases = [
+            ("ReservationCancelled", true),
+            ("https://schema.org/ReservationCancelled", true),
+            ("HTTP://SCHEMA.ORG/reservationcancelled", true),
+            ("Cancelled", true),
+            ("canceled", true),
+            ("http://schema.org/Canceled", true),
+            ("http://schema.org/ReservationConfirmed", false),
+            ("ReservationPending", false),
+            ("ReservationHold", false),
+            ("http://example.com/Cancelled", false),
+            ("SomethingNew", false),
+        ];
+        for (status, expected) in cases {
+            let v = json!({
+                "@type": "LodgingReservation",
+                "reservationStatus": status,
+                "checkinDate": "2026-05-15",
+                "reservationFor": {"name": "Hotel"}
+            });
+            assert_eq!(one(v).cancelled, expected, "{status}");
+        }
+    }
+
+    #[test]
+    fn missing_status_is_not_cancelled() {
+        let v = json!({
+            "@type": "LodgingReservation",
+            "checkinDate": "2026-05-15",
+            "reservationFor": {"name": "Hotel"}
+        });
+        assert!(!one(v).cancelled);
     }
 
     #[test]
@@ -1730,7 +1787,7 @@ mod tests {
                 "departureTime": "2026-05-15T10:00:00Z"
             }
         });
-        assert_eq!(parse(&v).len(), 1);
+        assert!(!one(v).cancelled);
     }
 
     #[test]
