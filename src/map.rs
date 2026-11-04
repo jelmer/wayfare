@@ -12,7 +12,8 @@
 //!    endpoints regardless of what the reservation said.
 //! 3. The [`crate::geocode`] cache, which the background warm-up fills
 //!    from Nominatim for anything left over. A place the cache hasn't
-//!    reached yet, or that Nominatim returned no hit for, is skipped.
+//!    reached yet, or that Nominatim returned no hit for, is skipped;
+//!    [`unlocated`] lists those so the pages can say what is missing.
 //!
 //! Travel legs contribute an origin point and a destination point;
 //! stationary segments (a hotel, a restaurant, an event) contribute a
@@ -130,7 +131,7 @@ pub async fn visited(trips: &[&Trip], geocode: &Cache) -> Vec<Visit> {
 /// The places a segment contributes to the map, in the order they are
 /// visited. Travel segments give origin then destination; stationary
 /// ones give the single place they happen at.
-fn segment_places(segment: &Segment) -> Vec<&Place> {
+pub(crate) fn segment_places(segment: &Segment) -> Vec<&Place> {
     let mut out: Vec<&Place> = Vec::new();
     if let Some(origin) = segment.origin.as_ref() {
         out.push(origin);
@@ -171,15 +172,85 @@ async fn resolve(
 /// Used by the map and by the grouper's merge pass. Sync so callers
 /// don't have to make the whole grouper async.
 pub fn coord_of(place: &Place, geocode: &crate::geocode::Snapshot) -> Option<Coord> {
+    locate(place, geocode).ok()
+}
+
+/// Why a place has no coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Unlocated {
+    /// Every geocoder query for it came back empty, or there was
+    /// nothing to ask (an IATA code the airport data doesn't know).
+    NotFound,
+    /// Some query hasn't been answered: the background warm-up hasn't
+    /// reached it, the lookup failed, or geocoding is turned off.
+    NotLookedUp,
+}
+
+impl Unlocated {
+    /// Short badge text.
+    pub fn label(self) -> &'static str {
+        match self {
+            Unlocated::NotFound => "Not located",
+            Unlocated::NotLookedUp => "Not looked up",
+        }
+    }
+
+    /// The reason, as a phrase to follow a place's name.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Unlocated::NotFound => "no match found",
+            Unlocated::NotLookedUp => "not looked up",
+        }
+    }
+}
+
+/// Like [`coord_of`], but says why a place has no coordinate.
+pub fn locate(place: &Place, geocode: &crate::geocode::Snapshot) -> Result<Coord, Unlocated> {
     if let Some(c) = place.coord {
-        return Some(c);
+        return Ok(c);
     }
     if let Some(c) = airport_coord(place.iata()) {
-        return Some(c);
+        return Ok(c);
     }
-    // `Some(None)` means Nominatim was asked and had no hit; treat
-    // it as unresolved.
-    geocode.get(place).flatten()
+    match geocode.get(place) {
+        Some(Some(c)) => Ok(c),
+        Some(None) => Err(Unlocated::NotFound),
+        None => Err(Unlocated::NotLookedUp),
+    }
+}
+
+/// A place left off the map, and the first trip it turned up on.
+#[derive(Debug, Clone)]
+pub struct Miss<'a> {
+    pub place: &'a Place,
+    pub why: Unlocated,
+    pub trip: &'a Trip,
+}
+
+/// The places of `segments` that [`stops`] and [`visited`] leave out
+/// for want of a coordinate, each listed once with the trip it first
+/// turned up on. Cancelled bookings aren't on the map, so they are
+/// skipped.
+pub fn unlocated<'a>(segments: impl IntoIterator<Item = (&'a Trip, &'a Segment)>) -> Vec<Miss<'a>> {
+    let mut out: Vec<Miss<'a>> = Vec::new();
+    for (trip, segment) in segments.into_iter().filter(|(_, s)| !s.cancelled) {
+        for place in segment_places(segment) {
+            let Err(why) = trip.locate(place) else {
+                continue;
+            };
+            if out.iter().any(|m| same_spot(m.place, place)) {
+                continue;
+            }
+            out.push(Miss { place, why, trip });
+        }
+    }
+    out
+}
+
+/// Whether two places would be looked up the same way. Unlike
+/// [`Place::same_as`] this keeps two hotels in one town apart.
+fn same_spot(a: &Place, b: &Place) -> bool {
+    a.label() == b.label() && a.address == b.address && a.locality == b.locality
 }
 
 /// Async companion to [`coord_of`] that takes the cache directly
@@ -581,5 +652,82 @@ mod tests {
         let stops = plot(&trip, &Home::default());
         let labels: Vec<&str> = stops.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(labels, ["LHR", "AMS", "LHR"]);
+    }
+
+    fn unplaced_hotel(name: &str, start: &str, end: &str) -> Segment {
+        let mut segment = hotel(name, Coord { lat: 0.0, lon: 0.0 }, start, end);
+        segment.origin.as_mut().unwrap().coord = None;
+        segment
+    }
+
+    fn keys(place: &Place) -> Vec<String> {
+        crate::geocode::queries_for(place)
+            .iter()
+            .map(crate::geocode::Query::key)
+            .collect()
+    }
+
+    #[test]
+    fn locate_tells_unasked_from_missed() {
+        let place = unplaced_hotel(
+            "Gasthof Zum Eber",
+            "2026-06-01T15:00:00",
+            "2026-06-02T11:00:00",
+        )
+        .origin
+        .unwrap();
+        let empty = crate::geocode::Snapshot::default();
+        assert_eq!(locate(&place, &empty), Err(Unlocated::NotLookedUp));
+
+        let mut entries: Vec<(String, Option<Coord>)> =
+            keys(&place).into_iter().map(|k| (k, None)).collect();
+        let last = entries.pop().unwrap();
+        let partial = crate::geocode::Snapshot::from_entries(entries.clone());
+        assert_eq!(locate(&place, &partial), Err(Unlocated::NotLookedUp));
+
+        entries.push(last);
+        let missed = crate::geocode::Snapshot::from_entries(entries);
+        assert_eq!(locate(&place, &missed), Err(Unlocated::NotFound));
+    }
+
+    #[test]
+    fn an_unknown_airport_is_not_found() {
+        let segment = flight("ZZX", "AMS", "2026-06-01T08:00:00Z", "2026-06-01T10:00:00Z");
+        let place = segment.origin.unwrap();
+        assert_eq!(
+            locate(&place, &crate::geocode::Snapshot::default()),
+            Err(Unlocated::NotFound)
+        );
+    }
+
+    /// Each place is listed once however often it comes up, cancelled
+    /// bookings aren't listed, and places that resolve aren't either.
+    #[test]
+    fn unlocated_lists_each_missing_place_once() {
+        let mut cancelled = unplaced_hotel(
+            "Pension Abgesagt",
+            "2026-06-03T15:00:00",
+            "2026-06-04T11:00:00",
+        );
+        cancelled.cancelled = true;
+        let trip = one_trip(vec![
+            flight("AMS", "VIE", "2026-06-01T08:00:00Z", "2026-06-01T10:00:00Z"),
+            unplaced_hotel(
+                "Gasthof Zum Eber",
+                "2026-06-01T15:00:00",
+                "2026-06-02T11:00:00",
+            ),
+            unplaced_hotel(
+                "Gasthof Zum Eber",
+                "2026-06-02T15:00:00",
+                "2026-06-03T11:00:00",
+            ),
+            cancelled,
+            flight("VIE", "AMS", "2026-06-04T08:00:00Z", "2026-06-04T10:00:00Z"),
+        ]);
+        let misses = unlocated(trip.segments.iter().map(|s| (&trip, s)));
+        let found: Vec<(&str, Unlocated)> =
+            misses.iter().map(|m| (m.place.label(), m.why)).collect();
+        assert_eq!(found, [("Gasthof Zum Eber", Unlocated::NotLookedUp)]);
     }
 }

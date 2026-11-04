@@ -49,13 +49,28 @@ pub struct Travelled {
 }
 
 impl Travelled {
-    /// "3700 km", or "3700 km (lower bound)" while some journeys are
-    /// unmeasured.
+    /// "3700 km", or "3700 km (lower bound: 2 journeys without a known
+    /// route)" while some journeys are unmeasured.
     pub fn distance_label(&self) -> String {
-        if self.unknown_route > 0 {
-            format!("{} km (lower bound)", self.distance_km)
-        } else {
-            format!("{} km", self.distance_km)
+        match self.unknown_route {
+            0 => format!("{} km", self.distance_km),
+            1 => format!(
+                "{} km (lower bound: 1 journey without a known route)",
+                self.distance_km
+            ),
+            n => format!(
+                "{} km (lower bound: {n} journeys without a known route)",
+                self.distance_km
+            ),
+        }
+    }
+
+    /// "3700 km", or "3700 km (lower bound)" while some journeys are
+    /// unmeasured, for when the count of those is already shown.
+    pub fn short_distance_label(&self) -> String {
+        match self.unknown_route {
+            0 => format!("{} km", self.distance_km),
+            _ => format!("{} km (lower bound)", self.distance_km),
         }
     }
 
@@ -479,6 +494,29 @@ mod tests {
         assert_eq!(totals.trains, expected);
         assert_eq!(totals.travel, expected);
         assert_eq!(totals.flights, Travelled::default());
+        assert_eq!(
+            totals.travel.distance_label(),
+            "0 km (lower bound: 1 journey without a known route)"
+        );
+        assert_eq!(totals.travel.short_distance_label(), "0 km (lower bound)");
+    }
+
+    #[test]
+    fn distance_label_counts_the_unmeasured_journeys() {
+        let travelled = Travelled {
+            journeys: 5,
+            unknown_route: 2,
+            distance_km: 3700,
+        };
+        assert_eq!(
+            travelled.distance_label(),
+            "3700 km (lower bound: 2 journeys without a known route)"
+        );
+        let measured = Travelled {
+            unknown_route: 0,
+            ..travelled
+        };
+        assert_eq!(measured.distance_label(), "3700 km");
     }
 
     /// Buses and ferries only show up in the overall total.
