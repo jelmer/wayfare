@@ -181,6 +181,8 @@ button:hover{border-color:var(--accent)}\
 .world-map{height:24rem}\
 .world-map .world-map-dot{background:var(--accent);border:2px solid var(--card);border-radius:99px;opacity:.85;transform:translate(-50%,-50%)}\
 .unfiled-note{margin:0 0 1rem;font-size:.9rem;color:var(--dim)}\
+h3.year{margin:1.5rem 0 .25rem;font-variant-numeric:tabular-nums}\
+.year-summary{margin:0 0 .75rem;font-size:.9rem;color:var(--dim)}\
 .unfiled{display:flex;flex-direction:column;gap:.6rem}\
 .unfiled-item{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.7rem 1rem}\
 .unfiled-item .meta{display:flex;justify-content:space-between;gap:1rem;font-size:.85rem;color:var(--dim);margin-bottom:.35rem}\
