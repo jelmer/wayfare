@@ -319,6 +319,13 @@ impl Trip {
         {
             return name.to_string();
         }
+        // Nothing live to name it by - every booking has been cancelled
+        // or has left the archive - so go by what was recorded.
+        if self.segments.is_empty()
+            && let Some(stored) = self.stored.as_ref().filter(|t| !t.destinations.is_empty())
+        {
+            return format!("Trip to {}", join_and(&stored.destinations));
+        }
         let places = self.destination_places();
         if places.is_empty() {
             // No destination in view; the whole trip may be stationary
@@ -387,9 +394,10 @@ impl Trip {
     }
 
     /// How far off the trip is, relative to `today`. `None` for a trip
-    /// that has already ended, so callers can skip it silently.
+    /// that has already ended or been cancelled, so callers can skip
+    /// it silently.
     pub fn countdown(&self, today: NaiveDate) -> Option<String> {
-        if self.end_date() < today {
+        if self.end_date() < today || self.is_cancelled() {
             return None;
         }
         let days = (self.start_date() - today).num_days();
@@ -484,13 +492,17 @@ impl Trip {
     /// segment is returned unchanged: with no configured user there
     /// is nothing to filter *by*.
     pub fn visible_segments(&self, user: &crate::config::User, show_others: bool) -> Vec<&Segment> {
-        if show_others || user.is_empty() {
-            return self.segments.iter().collect();
-        }
-        self.segments
-            .iter()
-            .filter(|s| !is_others_only(s, user))
-            .collect()
+        visible(&self.segments, user, show_others)
+    }
+
+    /// The cancelled bookings to list, filtered the same way as
+    /// [`visible_segments`](Self::visible_segments).
+    pub fn visible_cancelled(
+        &self,
+        user: &crate::config::User,
+        show_others: bool,
+    ) -> Vec<&Segment> {
+        visible(&self.cancelled, user, show_others)
     }
 
     /// The distinct booking references on this trip, each with the
@@ -570,6 +582,17 @@ impl Trip {
             duration: gap,
         })
     }
+}
+
+fn visible<'a>(
+    segments: &'a [Segment],
+    user: &crate::config::User,
+    show_others: bool,
+) -> Vec<&'a Segment> {
+    segments
+        .iter()
+        .filter(|s| show_others || user.is_empty() || !is_others_only(s, user))
+        .collect()
 }
 
 /// Whether a segment is booked entirely for someone other than
@@ -4285,6 +4308,10 @@ mod tests {
         let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
         assert_eq!(trips.len(), 1);
         assert!(trips[0].is_cancelled());
+        assert_eq!(
+            trips[0].countdown(NaiveDate::from_ymd_opt(2026, 5, 1).unwrap()),
+            None
+        );
         assert_eq!(trips[0].segments.len(), 0);
         assert_eq!(trips[0].cancelled.len(), 1);
         let after = store.get(&id).unwrap();
@@ -4292,6 +4319,7 @@ mod tests {
         assert_eq!(after.end, before.end);
         assert_eq!(after.destinations, before.destinations);
         assert_eq!(after.reservations, before.reservations);
+        assert_eq!(trips[0].title(), "Trip to LIS");
     }
 
     /// A cancelled booking that falls inside a stored trip's dates is

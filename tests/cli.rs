@@ -244,3 +244,32 @@ fn an_unparseable_date_is_rejected_by_the_parser() {
 
     assert_eq!(out.status, Some(2), "clap exits 2 on a bad argument");
 }
+
+#[test]
+fn list_marks_a_cancelled_booking() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let out = run(tmp.path(), &["list"]);
+    assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
+
+    write(
+        tmp.path(),
+        "reservations/2026/hotel-alegria-h-55120.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"H-55120",
+            "reservationStatus":"Canceled",
+            "checkinDate":"2026-05-14","checkoutDate":"2026-05-17",
+            "reservationFor":{"name":"Hotel Alegria",
+              "address":{"streetAddress":"Rua Garrett 12","addressLocality":"Lisbon"}}}"#,
+    );
+    let out = run(tmp.path(), &["list"]);
+    assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
+    let lines: Vec<&str> = out
+        .stdout
+        .lines()
+        .filter(|l| l.contains("Hotel Alegria"))
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["      all day        Stay       Stay at Hotel Alegria in Lisbon  [cancelled]"]
+    );
+}

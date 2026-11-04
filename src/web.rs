@@ -454,10 +454,14 @@ fn trip_list(trips: &[Trip], state: &AppState) -> String {
         } else {
             format!("<span class=others>with {}</span>", esc(&others.join(", ")))
         };
+        let (class, badge) = match trip.is_cancelled() {
+            true => (" class=cancelled", CANCELLED_BADGE),
+            false => ("", ""),
+        };
         let _ = write!(
             out,
-            "<li><a href=\"{href}\"><span class=when>{dates}{countdown}</span>\
-             <span class=title>{title}</span>\
+            "<li{class}><a href=\"{href}\"><span class=when>{dates}{countdown}</span>\
+             <span class=title>{title}{badge}</span>\
              <span class=meta>{nights}{others_line}</span>\
              <span class=kinds>{kinds}</span></a></li>",
             href = esc(&state.url(&format!("/trip/{}", trip.id))),
@@ -732,7 +736,8 @@ async fn show_trip(
         .ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
 
     let visible = trip.visible_segments(&state.user, params.others);
-    let hidden = trip.segments.len() - visible.len();
+    let cancelled = trip.visible_cancelled(&state.user, params.others);
+    let hidden = trip.all_segments().count() - visible.len() - cancelled.len();
 
     let statuses = fetch_statuses(&visible, &state).await;
 
@@ -761,10 +766,15 @@ async fn show_trip(
     let _ = write!(
         body,
         "<p class=back><a href=\"{home}\">&larr; All trips</a></p>\
-         <h1>{title}</h1><p class=subtitle>{dates}{countdown} &middot; \
+         <h1>{title}{badge}</h1><p class=subtitle>{dates}{countdown} &middot; \
          <a href=\"{ical}\" class=ical>Export iCal</a>{party_line}{actions}</p>",
         home = esc(&state.url("/")),
         title = esc(&trip.title()),
+        badge = if trip.is_cancelled() {
+            CANCELLED_BADGE
+        } else {
+            ""
+        },
         dates = esc(&date_range(trip.start_date(), trip.end_date())),
         ical = esc(&state.url(&format!("/trip/{}/ical", trip.id))),
     );
@@ -774,8 +784,12 @@ async fn show_trip(
         body.push_str(&map_panel(&stops, &state));
     }
 
+    // Cancelled bookings are listed on the days they were booked for,
+    // alongside the ones that still stand.
+    let mut timeline: Vec<&Segment> = visible.iter().chain(&cancelled).copied().collect();
+    timeline.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
     body.push_str("<ol class=timeline>");
-    for (date, segments) in by_day(&visible) {
+    for (date, segments) in by_day(&timeline) {
         let _ = write!(
             body,
             "<li class=day><h2>{}</h2><ul class=segments>",
@@ -784,13 +798,13 @@ async fn show_trip(
         for segment in segments {
             // Layover-before is answered against the full segment list
             // so a hidden layover doesn't reappear when its neighbour
-            // filters out.
-            let index = trip
+            // filters out. A cancelled booking has no layovers.
+            if let Some(layover) = trip
                 .segments
                 .iter()
                 .position(|s| std::ptr::eq(s, segment))
-                .unwrap_or(0);
-            if let Some(layover) = trip.layover_before(index) {
+                .and_then(|index| trip.layover_before(index))
+            {
                 body.push_str(&layover_entry(&layover));
             }
             let status = statuses.get(&segment.source);
@@ -838,7 +852,7 @@ async fn show_trip(
         .tickets
         .iter()
         .filter(|t| {
-            !trip.segments.iter().any(|s| {
+            !trip.all_segments().any(|s| {
                 s.reservation_number.is_some() && s.reservation_number == t.reservation_number
             })
         })
@@ -1152,14 +1166,21 @@ fn segment_entry(
     status: Option<&crate::flight_status::Status>,
 ) -> String {
     let others_only = trip::is_others_only(segment, &state.user);
-    let extra_class = if others_only { " for-others" } else { "" };
+    let mut extra_class = String::new();
+    if others_only {
+        extra_class.push_str(" for-others");
+    }
+    if segment.cancelled {
+        extra_class.push_str(" cancelled");
+    }
     let mut out = format!(
         "<li class=\"segment {kind}{extra_class}\"><span class=time>{time}</span>\
-         <div class=detail><span class=summary>{summary}{pill}</span>",
+         <div class=detail><span class=summary>{summary}{pill}</span>{badge}",
         kind = segment.kind.as_str(),
         time = esc(&time_range(segment)),
         summary = esc(&segment.summary()),
         pill = status.map(status_pill).unwrap_or_default(),
+        badge = cancelled_badge(segment),
     );
 
     let mut notes: Vec<String> = Vec::new();
@@ -1297,7 +1318,7 @@ fn segment_actions(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Tr
     let others = neighbours(trip, trips);
     let editable = state.editable();
     let can_move = editable && !others.is_empty();
-    let can_split = editable && trip.segments.len() > 1;
+    let can_split = editable && trip.all_segments().count() > 1;
     let can_remove = editable && trip.is_stored();
 
     let mut out = String::from("<div class=actions>");
@@ -1441,9 +1462,9 @@ fn dismissed_section(scan: &store::Scan, store: &Store, state: &AppState) -> Str
         count = dismissed.len(),
     );
     for source in dismissed {
-        let summaries: Vec<String> = by_source
+        let segments = by_source
             .get(source.as_str())
-            .map(|segments| segments.iter().map(|s| s.summary()).collect())
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let _ = write!(
             out,
@@ -1451,15 +1472,11 @@ fn dismissed_section(scan: &store::Scan, store: &Store, state: &AppState) -> Str
              <span class=source>{source}</span></div><ul class=segments-plain>",
             source = esc(source),
         );
-        for summary in &summaries {
-            let _ = write!(
-                out,
-                "<li><a class=summary href=\"{href}\">{summary}</a></li>",
-                href = esc(&state.url(&format!("/reservation/{source}"))),
-                summary = esc(summary),
-            );
+        let href = esc(&state.url(&format!("/reservation/{source}")));
+        for segment in segments {
+            out.push_str(&plain_segment(segment, &href));
         }
-        if summaries.is_empty() {
+        if segments.is_empty() {
             out.push_str("<li><span class=summary>No longer in the archive</span></li>");
         }
         out.push_str("</ul>");
@@ -1480,6 +1497,31 @@ fn dismissed_section(scan: &store::Scan, store: &Store, state: &AppState) -> Str
     out
 }
 
+/// Marks a cancelled booking or trip, styled like a flight status pill.
+const CANCELLED_BADGE: &str = " <span class=\"status status-cancelled\">Cancelled</span>";
+
+fn cancelled_badge(segment: &Segment) -> &'static str {
+    match segment.cancelled {
+        true => CANCELLED_BADGE,
+        false => "",
+    }
+}
+
+/// One segment in a plain list, its summary linking to `href`
+/// (already escaped).
+fn plain_segment(segment: &Segment, href: &str) -> String {
+    format!(
+        "<li{class}><a class=summary href=\"{href}\">{summary}</a>{badge}</li>",
+        class = if segment.cancelled {
+            " class=cancelled"
+        } else {
+            ""
+        },
+        summary = esc(&segment.summary()),
+        badge = cancelled_badge(segment),
+    )
+}
+
 /// One row on the unfiled page: the date and summary of each segment
 /// the reservation carries, plus (if editing is enabled) the forms to
 /// attach or split it off into a new trip.
@@ -1498,11 +1540,7 @@ fn unfiled_entry(item: &trip::Unfiled, trips: &[Trip], state: &AppState) -> Stri
     // row reads the way it does on a trip page - where the same
     // reservation page sits behind an icon.
     for segment in &item.segments {
-        let _ = write!(
-            out,
-            "<li><a class=summary href=\"{details}\">{}</a></li>",
-            esc(&segment.summary())
-        );
+        out.push_str(&plain_segment(segment, &details));
     }
     out.push_str("</ul>");
     if state.editable() {
@@ -1723,7 +1761,7 @@ async fn reservation_view(
     let (_, _, all_trips) = state.view_full().await?;
     let containing = all_trips
         .iter()
-        .find(|t| t.segments.iter().any(|s| s.source == source));
+        .find(|t| t.all_segments().any(|s| s.source == source));
 
     let body = reservation_page_body(&source, &value, containing, &state);
     Ok(Html(page("Reservation", &body)).into_response())
@@ -1776,7 +1814,7 @@ fn reservation_page_body(
         None => crate::model::parse(value),
     };
     let segment = containing
-        .and_then(|t| t.segments.iter().find(|s| s.source == source))
+        .and_then(|t| t.all_segments().find(|s| s.source == source))
         .or_else(|| fallback_segments.first());
     let extras = ReservationExtras::from_json(value);
 
@@ -2062,9 +2100,10 @@ fn render_hero(
     let _ = write!(
         out,
         "<div class=\"hero {kind}\"><span class=kind-label>{kind_label}</span>\
-         <h1>{title}</h1><p class=hero-date>{date}</p></div>",
+         <h1>{title}{badge}</h1><p class=hero-date>{date}</p></div>",
         kind = seg.kind.as_str(),
         title = esc(&title),
+        badge = cancelled_badge(seg),
         date = date_line,
     );
 }
@@ -2075,7 +2114,9 @@ fn hero_date_line(seg: &Segment, today: NaiveDate) -> String {
     let start = seg.start.date();
     let end = seg.end.map(|t| t.date()).unwrap_or(start);
     let mut parts: Vec<String> = vec![esc(&date_range_long(start, end))];
-    if let Some(countdown) = countdown_label(seg, today) {
+    if !seg.cancelled
+        && let Some(countdown) = countdown_label(seg, today)
+    {
         parts.push(esc(&countdown));
     }
     parts.join(" &middot; ")
@@ -2928,7 +2969,7 @@ async fn move_reservation(
                 .or_else(|| {
                     trips
                         .iter()
-                        .find(|t| t.segments.iter().any(|s| s.source == form.reservation))
+                        .find(|t| t.all_segments().any(|s| s.source == form.reservation))
                         .map(|t| t.id.clone())
                 })
                 .ok_or_else(|| {

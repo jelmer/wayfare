@@ -49,7 +49,12 @@ A group with no travel in it - a restaurant booking, a concert at home -
 isn't a trip, and is left out unless `--include-stationary` says
 otherwise. The exception is a hotel away from home: once `[home]` is
 set, a night in a hotel that says where it is, and isn't at home,
-makes a trip even when the flight there never reached the archive. Cancelled reservations are ignored.
+makes a trip even when the flight there never reached the archive.
+
+Cancelled reservations never make or extend a trip and don't count
+towards the statistics. One that was already on a trip stays there,
+marked as cancelled; a trip whose bookings have all been cancelled is
+still listed, marked, but keeps the dates it had.
 
 Tickets are attached through the booking reference in the `.meta.json`
 sidecar mailsift writes beside each blob. Both legs of a return booking

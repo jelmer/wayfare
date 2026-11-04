@@ -462,9 +462,14 @@ fn print_trip(trip: &Trip, user: &tripmate::config::User, show_others: bool) {
         n => format!("{n} {}", plural(n as usize, "night", "nights")),
     };
     println!(
-        "\n  {}  {}  ({nights})",
+        "\n  {}  {}  ({nights}){}",
         date_range(trip.start_date(), trip.end_date()),
         trip.title(),
+        if trip.is_cancelled() {
+            "  [cancelled]"
+        } else {
+            ""
+        },
     );
     if let Some(countdown) = trip.countdown(Utc::now().date_naive()) {
         println!("  {countdown}");
@@ -483,16 +488,19 @@ fn print_trip(trip: &Trip, user: &tripmate::config::User, show_others: bool) {
     }
 
     let visible = trip.visible_segments(user, show_others);
-    let hidden = trip.segments.len() - visible.len();
-    for (date, segments) in group_by_day(&visible) {
+    let cancelled = trip.visible_cancelled(user, show_others);
+    let hidden = trip.all_segments().count() - visible.len() - cancelled.len();
+    let mut timeline: Vec<&Segment> = visible.iter().chain(&cancelled).copied().collect();
+    timeline.sort_by_key(|s| (s.start.instant(), s.end.map(|e| e.instant())));
+    for (date, segments) in group_by_day(&timeline) {
         println!("    {}", date.format("%a %-d %b %Y"));
         for segment in segments {
-            let index = trip
+            if let Some(layover) = trip
                 .segments
                 .iter()
                 .position(|s| std::ptr::eq(s, segment))
-                .unwrap_or(0);
-            if let Some(layover) = trip.layover_before(index) {
+                .and_then(|index| trip.layover_before(index))
+            {
                 println!(
                     "      {:<14} {:<10} ({} in {})",
                     "",
@@ -528,10 +536,15 @@ fn group_by_day<'a>(segments: &[&'a Segment]) -> Vec<(NaiveDate, Vec<&'a Segment
 
 fn print_segment(trip: &Trip, segment: &Segment) {
     println!(
-        "      {:<14} {:<10} {}",
+        "      {:<14} {:<10} {}{}",
         time_of(segment),
         segment.kind.label(),
         segment.summary(),
+        if segment.cancelled {
+            "  [cancelled]"
+        } else {
+            ""
+        },
     );
 
     // The identifying details a booking is looked up by, on their own

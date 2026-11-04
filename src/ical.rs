@@ -1,7 +1,9 @@
 //! Render a trip as an iCalendar (RFC 5545) feed.
 //!
 //! One VEVENT per segment, wrapped in a VCALENDAR named after the
-//! trip. The bytes are a pure function of the trip and its segments,
+//! trip. A cancelled booking stays in the feed with `STATUS:CANCELLED`,
+//! so a subscribed calendar marks the event it already has rather than
+//! silently losing it. The bytes are a pure function of the trip and its segments,
 //! so the server tracks no per-feed state: subscribing is just
 //! polling the same URL.
 //!
@@ -23,7 +25,7 @@
 //! - `Date` becomes a `DATE` value.
 
 use chrono::Duration;
-use icalendar::{Calendar, CalendarDateTime, Component, Event, EventLike, Property};
+use icalendar::{Calendar, CalendarDateTime, Component, Event, EventLike, EventStatus, Property};
 
 use crate::model::{Place, Segment, SegmentKind, Timestamp};
 use crate::trip::Trip;
@@ -40,7 +42,7 @@ pub fn trip_to_ics(trip: &Trip) -> String {
         .append_property(Property::new("CALSCALE", "GREGORIAN"))
         .append_property(Property::new("METHOD", "PUBLISH"))
         .name(&trip.title());
-    for segment in &trip.segments {
+    for segment in trip.all_segments() {
         calendar.push(event_for(trip, segment));
     }
     calendar.to_string()
@@ -64,6 +66,9 @@ fn event_for(trip: &Trip, segment: &Segment) -> Event {
         event.url(url);
     }
     event.add_property("CATEGORIES", segment.kind.label());
+    if segment.cancelled {
+        event.status(EventStatus::Cancelled);
+    }
     event.done()
 }
 
@@ -407,5 +412,29 @@ mod tests {
     fn calendar_name_is_the_trip_title() {
         let text = body(&trip_of(vec![flight()]));
         assert!(text.contains("X-WR-CALNAME:"), "{text}");
+    }
+
+    fn status_lines(text: &str) -> Vec<&str> {
+        text.lines().filter(|l| l.starts_with("STATUS:")).collect()
+    }
+
+    #[test]
+    fn a_cancelled_booking_is_exported_as_cancelled() {
+        let mut trip = trip_of(vec![flight()]);
+        let mut gone = flight();
+        gone.source = "2026/gone.json".to_string();
+        gone.start = ts("2026-05-15T07:25:00+02:00");
+        gone.end = Some(ts("2026-05-15T09:50:00+01:00"));
+        gone.cancelled = true;
+        trip.cancelled.push(gone);
+        let text = body(&trip);
+        assert_eq!(text.matches("BEGIN:VEVENT").count(), 2);
+        assert_eq!(status_lines(&text), vec!["STATUS:CANCELLED"]);
+    }
+
+    #[test]
+    fn a_confirmed_booking_has_no_status() {
+        let text = body(&trip_of(vec![flight()]));
+        assert_eq!(status_lines(&text), Vec::<&str>::new());
     }
 }
