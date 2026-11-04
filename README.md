@@ -52,9 +52,10 @@ set, a night in a hotel that says where it is, and isn't at home,
 makes a trip even when the flight there never reached the archive.
 
 Cancelled reservations never make or extend a trip and don't count
-towards the statistics. One that was already on a trip stays there,
-marked as cancelled; a trip whose bookings have all been cancelled is
-still listed, marked, but keeps the dates it had.
+towards the statistics. They still join the trip whose days they fall
+in, marked as cancelled, and one that was already on a trip stays
+there; a trip whose bookings have all been cancelled is still listed,
+marked, but keeps the dates it had.
 
 Tickets are attached through the booking reference in the `.meta.json`
 sidecar mailsift writes beside each blob. Both legs of a return booking

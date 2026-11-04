@@ -769,25 +769,7 @@ pub fn group_with(scan: &Scan, ctx: &Grouper, store: &Store) -> Vec<Trip> {
 /// Writes only happen when something actually changed, so the ordinary
 /// case of nothing new touches no files.
 pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip>> {
-    // A booking that falls inside an existing trip joins it, even
-    // when it wouldn't make a trip by itself - a hotel arriving days
-    // after the flight it belongs with. Orphans count as handled:
-    // a reservation the user has taken off a trip must not be
-    // absorbed back into it, or the removal wouldn't stick.
-    let mut hidden: BTreeSet<&str> = store.claimed();
-    hidden.extend(store.orphans().iter().map(String::as_str));
-    let mut additions: HashMap<String, Vec<String>> = HashMap::new();
-    for (segment, id) in strays(scan, store, ctx, &hidden) {
-        additions
-            .entry(id)
-            .or_default()
-            .push(segment.source.clone());
-    }
-    for (id, sources) in additions {
-        let mut stored = store.get(&id).cloned().expect("id came from the store");
-        stored.reservations.extend(sources);
-        store.save(stored)?;
-    }
+    file_strays(scan, ctx, store)?;
 
     // Adding bookings can change what a trip is: a flight home
     // extends it, a hotel names it better. Re-derive from the trip as
@@ -863,9 +845,39 @@ pub fn persist(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<Vec<Trip
         }
     }
 
+    // A cancelled booking makes no trip of its own, so one whose trip
+    // was only just filed above is picked up now rather than on the
+    // next call.
+    file_strays(scan, ctx, store)?;
+
     // Re-read so callers see one coherent view rather than a mix of
     // filed and not-yet-filed trips.
     Ok(group_with(scan, ctx, store))
+}
+
+/// Add each booking that falls inside a stored trip's dates to it.
+///
+/// A booking that falls inside an existing trip joins it, even when it
+/// wouldn't make a trip by itself: a hotel arriving days after the
+/// flight it belongs with, or a booking that was cancelled. Orphans
+/// count as handled: a reservation the user has taken off a trip must
+/// not be absorbed back into it, or the removal wouldn't stick.
+fn file_strays(scan: &Scan, ctx: &Grouper, store: &mut Store) -> Result<()> {
+    let mut hidden: BTreeSet<&str> = store.claimed();
+    hidden.extend(store.orphans().iter().map(String::as_str));
+    let mut additions: HashMap<String, Vec<String>> = HashMap::new();
+    for (segment, id) in strays(scan, store, ctx, &hidden) {
+        additions
+            .entry(id)
+            .or_default()
+            .push(segment.source.clone());
+    }
+    for (id, sources) in additions {
+        let mut stored = store.get(&id).cloned().expect("id came from the store");
+        stored.reservations.extend(sources);
+        store.save(stored)?;
+    }
+    Ok(())
 }
 
 /// The stored trip a newly grouped one belongs to, if any.
@@ -951,7 +963,7 @@ fn strays<'a>(
         .collect();
     let mut out = Vec::new();
     for segment in scan.segments() {
-        if segment.cancelled || claimed.contains(segment.source.as_str()) {
+        if claimed.contains(segment.source.as_str()) {
             continue;
         }
         let (start, end) = (
@@ -963,7 +975,10 @@ fn strays<'a>(
             .iter()
             .find(|t| t.start - slack <= start && end <= t.end + slack);
         if let Some(stored) = candidate {
-            if segment.kind.is_travel() && closed.contains(stored.id.as_str()) {
+            // A closed trip takes no new journey, but a cancelled
+            // booking is not one: it never moves the trip's dates.
+            if segment.kind.is_travel() && !segment.cancelled && closed.contains(stored.id.as_str())
+            {
                 continue;
             }
             out.push((segment, stored.id.clone()));
@@ -1008,8 +1023,9 @@ fn infer(
     claimed: &std::collections::BTreeSet<&str>,
     tickets: &mut HashMap<String, Vec<Ticket>>,
 ) -> Vec<Trip> {
-    // A cancelled booking neither starts nor extends a trip. Unless a
-    // stored trip already holds it, it is left for the unfiled list.
+    // A cancelled booking neither starts nor extends a trip; it joins
+    // the stored trip whose days it falls in (see `file_strays`), or
+    // is left for the unfiled list.
     let mut segments: Vec<Segment> = scan
         .segments()
         .filter(|s| !s.cancelled && !claimed.contains(s.source.as_str()))
@@ -4244,6 +4260,53 @@ mod tests {
 
     /// A booking already filed on a trip stays on it when cancelled,
     /// but the trip's dates and name follow only what is still booked.
+    /// A booking cancelled before its trip was ever filed still
+    /// belongs to the trip whose days it falls in, without changing
+    /// them.
+    #[test]
+    fn a_cancelled_booking_joins_the_trip_it_falls_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::load(tmp.path()).unwrap();
+        let out = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        let back = travel(
+            "B",
+            "LIS",
+            "AMS",
+            "2026-05-20T18:00:00Z",
+            "2026-05-20T20:00:00Z",
+        );
+        let hotel = cancelled(stay(
+            "H",
+            "Hotel",
+            "2026-05-15T15:00:00",
+            "2026-05-17T11:00:00",
+        ));
+        let hotel_source = hotel.source.clone();
+        let scan = scan_of(vec![out, back, hotel], Vec::new());
+
+        let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
+        assert_eq!(trips.len(), 1);
+        let trip = &trips[0];
+        assert_eq!(trip.segments.len(), 2);
+        let cancelled_sources: Vec<&str> =
+            trip.cancelled.iter().map(|s| s.source.as_str()).collect();
+        assert_eq!(cancelled_sources, vec![hotel_source.as_str()]);
+        assert_eq!(
+            (trip.start_date(), trip.end_date()),
+            (
+                NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 5, 20).unwrap()
+            )
+        );
+        assert_eq!(unfiled(&scan, &trips, &store).len(), 0);
+    }
+
     #[test]
     fn a_stored_trip_keeps_a_cancelled_booking_without_its_dates() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4322,10 +4385,10 @@ mod tests {
         assert_eq!(trips[0].title(), "Trip to LIS");
     }
 
-    /// A cancelled booking that falls inside a stored trip's dates is
-    /// not swept onto it.
+    /// A cancelled booking that falls inside a stored trip's dates
+    /// joins it, without moving them.
     #[test]
-    fn a_cancelled_stray_is_not_absorbed() {
+    fn a_cancelled_stray_joins_the_trip_without_moving_it() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = Store::load(tmp.path()).unwrap();
         let out = travel(
@@ -4356,11 +4419,16 @@ mod tests {
         let scan = scan_of(vec![out, back, hotel], Vec::new());
         let trips = persist(&scan, &Grouper::default(), &mut store).unwrap();
         assert_eq!(trips.len(), 1);
-        assert_eq!(store.get(&id).unwrap().reservations.len(), 2);
-        let unfiled: Vec<String> = unfiled(&scan, &trips, &store)
-            .into_iter()
-            .map(|u| u.source)
-            .collect();
-        assert_eq!(unfiled, vec![hotel_source]);
+        let stored = store.get(&id).unwrap();
+        assert_eq!(stored.reservations.len(), 3);
+        assert!(stored.reservations.contains(&hotel_source));
+        assert_eq!(
+            (stored.start, stored.end),
+            (
+                NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 5, 17).unwrap()
+            )
+        );
+        assert_eq!(unfiled(&scan, &trips, &store).len(), 0);
     }
 }
