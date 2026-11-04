@@ -465,22 +465,15 @@ impl Trip {
     /// With an empty `user` every name is an "other": there's no way
     /// to tell what "you" is, so the safest reading is not to guess.
     pub fn party_split(&self, user: &crate::config::User) -> (Vec<String>, Vec<String>) {
-        let mut yours: Vec<String> = Vec::new();
-        let mut others: Vec<String> = Vec::new();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        for segment in &self.segments {
-            for name in &segment.under_name {
-                if !seen.insert(name.to_lowercase()) {
-                    continue;
-                }
-                if user.matches(name) {
-                    yours.push(name.clone());
-                } else {
-                    others.push(name.clone());
-                }
-            }
-        }
-        (yours, others)
+        let (yours, others): (Vec<&str>, Vec<&str>) = self
+            .segments
+            .iter()
+            .flat_map(|s| s.under_name.iter().map(String::as_str))
+            .partition(|name| user.matches(name));
+        (
+            crate::person::distinct(yours),
+            crate::person::distinct(others),
+        )
     }
 
     /// Segments the user is on, plus segments with no `under_name` at
@@ -3577,6 +3570,43 @@ mod tests {
         let (yours, others) = trips[0].party_split(&user);
         assert_eq!(yours, vec!["Ann Smith".to_string()]);
         assert_eq!(others, vec!["Bob".to_string(), "Cara".to_string()]);
+    }
+
+    /// Your address counts as you, and one traveller written several
+    /// ways by different vendors is listed once.
+    #[test]
+    fn party_split_merges_spellings_of_one_traveller() {
+        let user = crate::config::User {
+            names: vec!["Sam Traveller".to_string()],
+            emails: vec!["traveller@example.com".to_string()],
+        };
+        let mut outbound = travel(
+            "A",
+            "AMS",
+            "LIS",
+            "2026-05-14T07:00:00Z",
+            "2026-05-14T09:00:00Z",
+        );
+        outbound.under_name = vec![
+            "TRAVELLER@EXAMPLE.COM".to_string(),
+            "EXAMPLE/ADA MS".to_string(),
+        ];
+        let mut hotel = stay("H", "Hotel", "2026-05-14T15:00:00", "2026-05-16T11:00:00");
+        hotel.under_name = vec!["ms Ada Example".to_string(), "Sam Traveller".to_string()];
+        let mut dinner = stay("D", "Dinner", "2026-05-15T19:00:00", "2026-05-15T21:00:00");
+        dinner.under_name = vec!["Ada Example".to_string()];
+
+        let scan = scan_of(vec![outbound, hotel, dinner], Vec::new());
+        let trips = group(&scan, &Grouper::default());
+        let (yours, others) = trips[0].party_split(&user);
+        assert_eq!(
+            yours,
+            vec![
+                "TRAVELLER@EXAMPLE.COM".to_string(),
+                "Sam Traveller".to_string()
+            ]
+        );
+        assert_eq!(others, vec!["Ada Example".to_string()]);
     }
 
     /// Untagged segments (no `under_name` at all) stay visible: most

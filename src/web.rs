@@ -699,15 +699,12 @@ fn bar_chart(bars: &[(String, DayCount)]) -> Result<String> {
 fn bookings_panel(bookings: &[Booking<'_>]) -> String {
     let mut out = String::from("<ul class=bookings>");
     for booking in bookings {
-        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut travellers: Vec<String> = Vec::new();
-        for segment in &booking.segments {
-            for name in &segment.under_name {
-                if seen.insert(name.to_lowercase()) {
-                    travellers.push(name.clone());
-                }
-            }
-        }
+        let travellers = crate::person::distinct(
+            booking
+                .segments
+                .iter()
+                .flat_map(|s| s.under_name.iter().map(String::as_str)),
+        );
         let _ = write!(
             out,
             "<li><div class=ref>Ref <code>{}</code></div>",
@@ -1268,7 +1265,8 @@ fn segment_entry(
         // else on the trip, so it doesn't read as though the user is
         // travelling under that name.
         let label = if others_only { "For: " } else { "" };
-        notes.push(format!("{label}{}", esc(&segment.under_name.join(", "))));
+        let people = crate::person::distinct(segment.under_name.iter().map(String::as_str));
+        notes.push(format!("{label}{}", esc(&people.join(", "))));
     }
     if !notes.is_empty() {
         let _ = write!(out, "<span class=notes>{}</span>", notes.join(" &middot; "));
@@ -2392,7 +2390,8 @@ fn render_who_fact(out: &mut String, segment: Option<&Segment>, extras: &Reserva
     };
     let mut lines: Vec<String> = Vec::new();
     if !seg.under_name.is_empty() {
-        lines.push(esc(&seg.under_name.join(", ")));
+        let people = crate::person::distinct(seg.under_name.iter().map(String::as_str));
+        lines.push(esc(&people.join(", ")));
     }
     // Extractors often put the booker's address in `underName` as
     // well, so skip any already shown.
