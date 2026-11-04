@@ -497,6 +497,33 @@ async fn index_shows_totals_across_the_trips() {
     assert!(body.contains("PT"), "countries: {body}");
 }
 
+/// Past trips are listed under their year, each year opening with a
+/// summary of the trips in it.
+#[tokio::test]
+async fn past_trips_are_grouped_by_year_with_a_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let past = body.split("<h2>Past</h2>").nth(1).expect("a past section");
+    let year = past
+        .find("<h3 class=year>2026</h3>")
+        .expect("a year heading");
+    let summary = past[year..]
+        .split("<p class=year-summary>")
+        .nth(1)
+        .and_then(|rest| rest.split("</p>").next())
+        .expect("a year summary");
+    // The fixture: one return AMS-LIS trip, 14 to 17 May.
+    assert!(
+        summary.starts_with("1 trip · 4 days away · 3 nights · 2 flights · 3"),
+        "{summary}"
+    );
+    assert!(summary.ends_with(" km · 2 countries"), "{summary}");
+    assert!(past[year..].contains("Trip to Lisbon"), "{body}");
+}
+
 /// The fixture's trip is four calendar days in May 2026, all in one
 /// year, so only the monthly chart appears.
 #[tokio::test]
