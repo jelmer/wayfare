@@ -20,6 +20,7 @@ pub mod ical;
 pub mod listen;
 pub mod map;
 pub mod model;
+pub mod person;
 pub mod stats;
 pub mod store;
 pub mod trip;
