@@ -1,6 +1,6 @@
 [package]
 name = "wayfare"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 description = "Groups reservations and tickets extracted by mailsift into trips, with a web timeline."
 license = "GPL-3.0-or-later"
