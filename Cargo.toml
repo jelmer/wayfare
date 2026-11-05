@@ -1,5 +1,5 @@
 [package]
-name = "tripmate"
+name = "wayfare"
 version = "0.0.1"
 edition = "2024"
 description = "Groups reservations and tickets extracted by mailsift into trips, with a web timeline."

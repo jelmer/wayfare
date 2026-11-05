@@ -82,7 +82,7 @@ impl Scan {
     }
 }
 
-/// The reservations directory, as a place tripmate writes to.
+/// The reservations directory, as a place wayfare writes to.
 ///
 /// [`scan`] is the reader; this is the writer. Both agree on the same
 /// `<year>/<name>.json` layout mailsift uses, so a reservation

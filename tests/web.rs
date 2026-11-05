@@ -7,8 +7,8 @@ use std::path::Path;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt;
-use tripmate::trip::Grouper;
-use tripmate::web::{AppState, router};
+use wayfare::trip::Grouper;
+use wayfare::web::{AppState, router};
 
 fn write(root: &Path, rel: &str, body: &[u8]) {
     let path = root.join(rel);
@@ -195,7 +195,7 @@ async fn trip_page_shows_the_party_and_the_bookings() {
         reservations_dir: Some(tmp.path().join("reservations")),
         tickets_dir: Some(tmp.path().join("tickets")),
         grouping: Grouper::default(),
-        user: tripmate::config::User {
+        user: wayfare::config::User {
             names: vec!["Jelmer".to_string()],
             emails: Vec::new(),
         },
@@ -262,7 +262,7 @@ async fn other_travellers_bookings_hide_and_reveal() {
             reservations_dir: Some(tmp.path().join("reservations")),
             tickets_dir: Some(tmp.path().join("tickets")),
             grouping: Grouper::default(),
-            user: tripmate::config::User {
+            user: wayfare::config::User {
                 names: vec!["Jelmer".to_string()],
                 emails: Vec::new(),
             },
@@ -332,7 +332,7 @@ async fn a_ticket_for_someone_else_is_labelled() {
         reservations_dir: Some(tmp.path().join("reservations")),
         tickets_dir: Some(tmp.path().join("tickets")),
         grouping: Grouper::default(),
-        user: tripmate::config::User {
+        user: wayfare::config::User {
             names: vec!["Jelmer".to_string()],
             emails: Vec::new(),
         },
@@ -611,7 +611,7 @@ async fn a_date_only_stay_shows_no_invented_time() {
     assert!(!body.contains("00:00"), "{body}");
 }
 
-/// Behind `location /tripmate/`, nginx strips the prefix before
+/// Behind `location /wayfare/`, nginx strips the prefix before
 /// forwarding, so every generated link has to re-add it or the
 /// browser navigates out of the mount point.
 #[tokio::test]
@@ -619,21 +619,21 @@ async fn links_carry_the_base_path() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
 
-    let (status, body, _) = get_with(app_based(tmp.path(), "/tripmate"), "/").await;
+    let (status, body, _) = get_with(app_based(tmp.path(), "/wayfare"), "/").await;
     assert_eq!(status, StatusCode::OK);
     let body = String::from_utf8(body).unwrap();
     assert!(
-        body.contains(r#"href="/tripmate/trip/2026-05-lisbon""#),
+        body.contains(r#"href="/wayfare/trip/2026-05-lisbon""#),
         "{body}"
     );
 
     let (status, body, _) =
-        get_with(app_based(tmp.path(), "/tripmate"), "/trip/2026-05-lisbon").await;
+        get_with(app_based(tmp.path(), "/wayfare"), "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
     let body = String::from_utf8(body).unwrap();
-    assert!(body.contains(r#"href="/tripmate/""#), "{body}");
+    assert!(body.contains(r#"href="/wayfare/""#), "{body}");
     assert!(
-        body.contains(r#"href="/tripmate/ticket/klm-kl1023-2026-05-14""#),
+        body.contains(r#"href="/wayfare/ticket/klm-kl1023-2026-05-14""#),
         "{body}"
     );
 }
@@ -1364,7 +1364,7 @@ async fn an_empty_query_returns_every_trip() {
 async fn trip_page_shows_a_flight_status_pill() {
     use chrono::Utc;
     use std::sync::Arc;
-    use tripmate::flight_status::{Provider, Service, State, Status};
+    use wayfare::flight_status::{Provider, Service, State, Status};
 
     let tmp = tempfile::tempdir().unwrap();
     // A flight scheduled about two hours from now, so it always
@@ -1458,7 +1458,7 @@ async fn trip_page_shows_a_flight_status_pill() {
 async fn distant_flights_get_no_pill() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use tripmate::flight_status::{Provider, Service, Status};
+    use wayfare::flight_status::{Provider, Service, Status};
 
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
@@ -1570,7 +1570,7 @@ async fn an_empty_index_has_no_world_map() {
 }
 
 /// The trip page renders an embedded map with the stops encoded as
-/// JSON, and pulls in Leaflet from the tripmate binary rather than a
+/// JSON, and pulls in Leaflet from the wayfare binary rather than a
 /// third-party CDN.
 #[tokio::test]
 async fn the_trip_page_shows_a_map() {
@@ -1623,7 +1623,7 @@ async fn home_endpoints_drop_from_the_map() {
             tickets_dir: Some(tmp.path().join("tickets")),
             grouping: Grouper {
                 grouping: Default::default(),
-                home: tripmate::config::Home {
+                home: wayfare::config::Home {
                     locations: vec![],
                     codes: vec!["AMS".to_string()],
                     coords: Vec::new(),
@@ -1661,7 +1661,7 @@ async fn home_endpoints_drop_from_the_map() {
 }
 
 /// The bundled Leaflet assets are served with a stable content-type
-/// and a long cache header, from the tripmate process itself.
+/// and a long cache header, from the wayfare process itself.
 #[tokio::test]
 async fn the_bundled_leaflet_assets_are_served() {
     let tmp = tempfile::tempdir().unwrap();

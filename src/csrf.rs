@@ -61,7 +61,7 @@ impl Secret {
     /// The token to embed in a form.
     pub fn token(&self) -> String {
         let mut mac = HmacSha256::new_from_slice(&self.0).expect("HMAC accepts any key length");
-        mac.update(b"tripmate-csrf-v1");
+        mac.update(b"wayfare-csrf-v1");
         hex(&mac.finalize().into_bytes())
     }
 

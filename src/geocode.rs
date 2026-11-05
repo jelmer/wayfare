@@ -21,7 +21,7 @@
 //! so a hotel's own name tends to sink an otherwise good address; see
 //! [`queries_for`] for the order.
 //!
-//! The cache is stored under `$XDG_CACHE_HOME/tripmate/geocode.json`
+//! The cache is stored under `$XDG_CACHE_HOME/wayfare/geocode.json`
 //! as a flat map from [`Query::key`] to result (or `null` for a miss,
 //! so a query with no hit isn't asked again on the next start-up). It
 //! is safe to delete: everything in it will be re-fetched.
@@ -59,7 +59,7 @@ struct Inner {
 }
 
 impl Cache {
-    /// Load the cache from `$XDG_CACHE_HOME/tripmate/geocode.json`.
+    /// Load the cache from `$XDG_CACHE_HOME/wayfare/geocode.json`.
     /// A missing file is treated as an empty cache; a malformed file
     /// warns and is treated the same, so a corrupt cache never stops
     /// the app from starting.
@@ -164,7 +164,7 @@ impl Snapshot {
 }
 
 fn cache_path() -> Option<PathBuf> {
-    xdg::BaseDirectories::with_prefix("tripmate")
+    xdg::BaseDirectories::with_prefix("wayfare")
         .get_cache_home()
         .map(|d| d.join("geocode.json"))
 }
@@ -462,9 +462,9 @@ impl Client {
 /// user directly rather than the project maintainer.
 fn user_agent(contact: Option<&str>) -> String {
     let base = concat!(
-        "tripmate/",
+        "wayfare/",
         env!("CARGO_PKG_VERSION"),
-        " (+https://github.com/jelmer/tripmate)",
+        " (+https://github.com/jelmer/wayfare)",
     );
     match contact.map(str::trim).filter(|s| !s.is_empty()) {
         Some(c) => format!("{base} ({c})"),
@@ -834,8 +834,8 @@ mod tests {
     #[test]
     fn user_agent_carries_a_contact() {
         let default = user_agent(None);
-        assert!(default.starts_with("tripmate/"));
-        assert!(default.contains("github.com/jelmer/tripmate"));
+        assert!(default.starts_with("wayfare/"));
+        assert!(default.contains("github.com/jelmer/wayfare"));
 
         let with_email = user_agent(Some("me@example.com"));
         assert!(with_email.contains("me@example.com"));

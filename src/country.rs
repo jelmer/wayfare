@@ -1,6 +1,6 @@
 //! Country name inference.
 //!
-//! What tripmate has to go on varies with the extractor: an airport
+//! What wayfare has to go on varies with the extractor: an airport
 //! reservation carries an IATA code (or often just a city name), a
 //! structured `PostalAddress` carries an `addressCountry` that may be
 //! a name or an ISO code, and a booking.com-style address string has
@@ -39,7 +39,7 @@ pub fn country_of(place: &Place) -> Option<Country> {
     None
 }
 
-/// A country in the form tripmate wants to render. Comparisons are
+/// A country in the form wayfare wants to render. Comparisons are
 /// by ISO alpha-2 code so different spellings of the same country
 /// (`United States of America` vs `USA`) count as one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -147,7 +147,7 @@ pub(crate) fn country_from_text(text: &str) -> Option<Country> {
 
 /// Short names and article rules for countries whose ISO 3166-1
 /// name reads poorly in a trip title. `aliases` are the spellings
-/// tripmate accepts on input (address tails, config text, etc.);
+/// wayfare accepts on input (address tails, config text, etc.);
 /// `display` is what a trip title uses.
 type FriendlyEntry = (&'static str, &'static [&'static str], &'static str, bool);
 

@@ -1,4 +1,4 @@
-# tripmate
+# wayfare
 
 Reads the reservations and tickets [mailsift](https://github.com/jelmer/mailsift)
 extracts from email, works out which ones belong to the same trip, and
@@ -7,7 +7,7 @@ serves them as a TripIt-style timeline.
 mailsift files every booking on its own, keyed by its booking
 reference. Nothing on disk says that a flight, a hotel and a dinner
 reservation are the same weekend away - that has to be inferred, and
-inferring it is what tripmate does.
+inferring it is what wayfare does.
 
 ## How trips are inferred
 
@@ -81,10 +81,10 @@ reservations:
   - 2026/eurostar-m2grpc-return.json
 ```
 
-One file per trip, under `$XDG_DATA_HOME/tripmate/trips` (typically
-`~/.local/share/tripmate/trips`). That isn't configurable: the XDG
+One file per trip, under `$XDG_DATA_HOME/wayfare/trips` (typically
+`~/.local/share/wayfare/trips`). That isn't configurable: the XDG
 spec exists so state lands somewhere predictable, and it is the only
-directory tripmate writes to - mailsift's stay read-only. They merge
+directory wayfare writes to - mailsift's stay read-only. They merge
 and diff cleanly, a
 corrupt file costs one trip rather than all of them, and editing one
 by hand is obvious. A reservation is named by its path below
@@ -92,18 +92,18 @@ by hand is obvious. A reservation is named by its path below
 unique within a year but not across them.
 
 ```sh
-tripmate create 2026-04-rotterdam --name RustWeek   # freeze an inferred trip
-tripmate create --id 2027-01-japan --start 2027-01-10 --end 2027-01-24
-tripmate merge 2026-04-rotterdam 2026-05-lisbon     # first absorbs the rest
-tripmate split 2026-04-rotterdam --reservation 2026/x.json --id 2026-05-side
-tripmate move 2026/x.json --to 2026-04-rotterdam
-tripmate delete 2026-04-rotterdam
+wayfare create 2026-04-rotterdam --name RustWeek   # freeze an inferred trip
+wayfare create --id 2027-01-japan --start 2027-01-10 --end 2027-01-24
+wayfare merge 2026-04-rotterdam 2026-05-lisbon     # first absorbs the rest
+wayfare split 2026-04-rotterdam --reservation 2026/x.json --id 2026-05-side
+wayfare move 2026/x.json --to 2026-04-rotterdam
+wayfare delete 2026-04-rotterdam
 ```
 
 The automation only ever **adds**. A booking that arrives later joins
 the trip it falls within - the hotel confirmed weeks after the flight -
 but a reservation already filed is never moved between trips by
-tripmate. Only you move those, and that decision then stands.
+wayfare. Only you move those, and that decision then stands.
 
 When bookings join a trip, its name, dates and destinations are
 re-derived: a flight home extends the trip, a hotel names it better.
@@ -136,7 +136,7 @@ worth it to avoid needing a session store for a single-user tool.
 
 ## Setup
 
-tripmate reads two of mailsift's output directories:
+wayfare reads two of mailsift's output directories:
 
 ```toml
 reservations_dir = "/home/jelmer/Documents/reservations"
@@ -144,23 +144,23 @@ tickets_dir      = "/home/jelmer/Documents/tickets"
 ```
 
 The keys match mailsift's own, so `~/.config/mailsift/config.toml`
-works as-is and there's one place to change a path. tripmate looks for
-`~/.config/tripmate/config.toml` first, then mailsift's.
+works as-is and there's one place to change a path. wayfare looks for
+`~/.config/wayfare/config.toml` first, then mailsift's.
 
 `reservations_dir` needs a reasonably recent mailsift: earlier versions
 converted reservations to calendar events and kept no JSON, and the
 booking reference, passenger name and price only survive on this path.
 
-The schema tripmate reads from each file is documented in
+The schema wayfare reads from each file is documented in
 [`README.schema.md`](README.schema.md): schema.org's `Reservation`
 subtypes, with pending.schema.org extensions where the base vocabulary
-falls short and a `tripmate:` namespace for the handful of concepts
+falls short and a `wayfare:` namespace for the handful of concepts
 neither covers.
 
 ## Other travellers
 
 A trip can carry bookings for people you're travelling with - a
-partner's flight, a friend's dinner. tripmate tells them apart from
+partner's flight, a friend's dinner. wayfare tells them apart from
 your own by matching the `underName` on each booking against your
 configured names:
 
@@ -172,7 +172,7 @@ emails = ["jelmer@jelmer.uk"]
 
 Names are matched as case-insensitive tokens, so one entry catches
 `VERNOOIJ/JELMER` (airlines), `Vernooij, Jelmer` (hotels) and
-`J Vernooij` (rail). If `[user] names` is unset, tripmate falls back
+`J Vernooij` (rail). If `[user] names` is unset, wayfare falls back
 to the current OS user's GECOS "real name" - the one set at account
 creation - so single-user installs need no configuration at all.
 
@@ -185,7 +185,7 @@ names, addresses are compared whole and case-insensitively -
 
 Segments booked entirely for someone else are hidden from the
 timeline by default and can be revealed with a link on the trip page,
-or `tripmate list --show-others`. The trip page also lists other
+or `wayfare list --show-others`. The trip page also lists other
 travellers on the trip separately ("Also travelling: ..."), and
 tickets whose holder isn't you are labelled with their name.
 
@@ -208,7 +208,7 @@ listing (a free tier is available), then copy the key from your
 RapidAPI app dashboard. Only flights whose scheduled departure is
 within `lookahead_hours` of now are looked up, so an archive of past
 trips isn't churned through the API. Results are cached under
-`$XDG_CACHE_HOME/tripmate/flight-status` (one JSON file per flight
+`$XDG_CACHE_HOME/wayfare/flight-status` (one JSON file per flight
 and date), so repeated page loads don't burn the free-tier quota.
 
 Without a key, no calls are made and the timeline renders as it did
@@ -220,17 +220,17 @@ config covering every section.
 ## Run
 
 ```sh
-tripmate web                      # http://127.0.0.1:3000
-tripmate web --listen 0.0.0.0:8080
-tripmate web --listen unix:/run/tripmate.sock
-tripmate list                     # same grouping, on stdout
+wayfare web                      # http://127.0.0.1:3000
+wayfare web --listen 0.0.0.0:8080
+wayfare web --listen unix:/run/wayfare.sock
+wayfare list                     # same grouping, on stdout
 ```
 
 `--listen` can be repeated to serve several sockets at once - a unix
 socket for a reverse proxy alongside a TCP port for direct access:
 
 ```sh
-tripmate web --listen unix:/run/tripmate.sock --listen 127.0.0.1:3000
+wayfare web --listen unix:/run/wayfare.sock --listen 127.0.0.1:3000
 ```
 
 Every address is bound before any request is served, so a typo or an
@@ -242,4 +242,4 @@ Both read the directories fresh on each request, so trips appear as
 mail arrives without a restart.
 
 Nothing is ever written back: mailsift owns those directories and
-tripmate only reads them.
+wayfare only reads them.

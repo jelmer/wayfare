@@ -1,7 +1,7 @@
 //! Where to find mailsift's artifact directories.
 //!
 //! The keys deliberately match mailsift's own `config.toml`
-//! (`reservations_dir`, `tickets_dir`), so pointing tripmate at
+//! (`reservations_dir`, `tickets_dir`), so pointing wayfare at
 //! mailsift's config file works and there is one place to change a
 //! path.
 
@@ -43,7 +43,7 @@ pub struct Config {
 
 /// Configuration for the live flight-status feature.
 ///
-/// The feature is entirely opt-in: with no `api_key`, tripmate makes no
+/// The feature is entirely opt-in: with no `api_key`, wayfare makes no
 /// outbound calls and the timeline renders as before. When a key is
 /// set, the trip page fetches status for flights whose scheduled
 /// departure falls within `lookahead_hours` of now, and shows a small
@@ -99,9 +99,9 @@ impl FlightStatus {
 
 /// Where cached flight-status lookups live: one JSON file per
 /// (flight number, date) pair under
-/// `$XDG_CACHE_HOME/tripmate/flight-status`.
+/// `$XDG_CACHE_HOME/wayfare/flight-status`.
 pub fn flight_status_cache_dir() -> Option<PathBuf> {
-    xdg::BaseDirectories::with_prefix("tripmate")
+    xdg::BaseDirectories::with_prefix("wayfare")
         .get_cache_home()
         .map(|d| d.join("flight-status"))
 }
@@ -134,19 +134,19 @@ fn default_true() -> bool {
 }
 
 /// Where the stored trips live: one YAML file each, under
-/// `$XDG_DATA_HOME/tripmate/trips` (typically
-/// `~/.local/share/tripmate/trips`).
+/// `$XDG_DATA_HOME/wayfare/trips` (typically
+/// `~/.local/share/wayfare/trips`).
 ///
 /// Not configurable. The XDG spec exists so that state lands
 /// somewhere predictable, and a setting would only invite it to end
-/// up somewhere else. This is the one directory tripmate writes to;
+/// up somewhere else. This is the one directory wayfare writes to;
 /// mailsift's stay read-only.
 ///
 /// `None` only when no home directory can be determined at all - the
 /// `xdg` crate falls back to the OS user database when `HOME` is
 /// unset, so this is rare.
 pub fn trips_dir() -> Option<PathBuf> {
-    xdg::BaseDirectories::with_prefix("tripmate")
+    xdg::BaseDirectories::with_prefix("wayfare")
         .get_data_home()
         .map(|d| d.join("trips"))
 }
@@ -423,7 +423,7 @@ impl Config {
     }
 
     /// Look for a config in the usual place, returning defaults when
-    /// there isn't one. Checks tripmate's own config first, then
+    /// there isn't one. Checks wayfare's own config first, then
     /// mailsift's, so an existing mailsift setup needs no new file.
     pub fn discover() -> Result<Self> {
         for candidate in default_paths() {
@@ -451,7 +451,7 @@ impl Config {
     }
 }
 
-/// Config files to try, in order: tripmate's own, then mailsift's.
+/// Config files to try, in order: wayfare's own, then mailsift's.
 /// Falling back to mailsift's means an existing setup needs no new
 /// file, since the artifact-directory keys are the same.
 fn default_paths() -> Vec<PathBuf> {
@@ -459,7 +459,7 @@ fn default_paths() -> Vec<PathBuf> {
         return Vec::new();
     };
     vec![
-        home.join("tripmate/config.toml"),
+        home.join("wayfare/config.toml"),
         home.join("mailsift/config.toml"),
     ]
 }

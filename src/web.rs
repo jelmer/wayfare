@@ -228,7 +228,7 @@ async fn leaflet_css() -> Response {
 }
 
 /// Common response shape for the bundled assets: fixed content-type
-/// and a long cache header, since the bytes only change on a tripmate
+/// and a long cache header, since the bytes only change on a wayfare
 /// upgrade.
 fn asset(body: &'static str, content_type: &'static str) -> Response {
     (
@@ -355,7 +355,7 @@ async fn index(
     if upcoming.is_empty() && past.is_empty() {
         if trimmed.is_empty() {
             body.push_str(
-                "<p class=empty>Nothing here yet. Point tripmate at mailsift's \
+                "<p class=empty>Nothing here yet. Point wayfare at mailsift's \
                  <code>reservations_dir</code> and the trips will appear as mail arrives.</p>",
             );
         } else {
@@ -2613,9 +2613,9 @@ mod tests {
         assert_eq!(normalise_base_path(""), "");
         assert_eq!(normalise_base_path("/"), "");
         assert_eq!(normalise_base_path("   "), "");
-        assert_eq!(normalise_base_path("tripmate"), "/tripmate");
-        assert_eq!(normalise_base_path("/tripmate"), "/tripmate");
-        assert_eq!(normalise_base_path("/tripmate/"), "/tripmate");
+        assert_eq!(normalise_base_path("wayfare"), "/wayfare");
+        assert_eq!(normalise_base_path("/wayfare"), "/wayfare");
+        assert_eq!(normalise_base_path("/wayfare/"), "/wayfare");
     }
 
     #[test]

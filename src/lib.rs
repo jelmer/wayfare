@@ -3,7 +3,7 @@
 //!
 //! mailsift files each booking independently, keyed by its own booking
 //! reference. Nothing on disk says that a flight, a hotel and a
-//! restaurant booking are the same weekend away. tripmate reads those
+//! restaurant booking are the same weekend away. wayfare reads those
 //! artifacts ([`store`]), gives them a typed shape ([`model`]), infers
 //! the trips ([`trip`]), and renders them ([`web`]).
 

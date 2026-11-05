@@ -29,7 +29,7 @@ pub(crate) fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width, initial-scale=1\">\
-         <title>{title} - tripmate</title><style>{STYLE}</style></head>\
+         <title>{title} - wayfare</title><style>{STYLE}</style></head>\
          <body><main>{body}</main><script>{SCRIPT}</script></body></html>",
         title = esc(title),
     )
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn the_page_shell_escapes_its_title() {
         let html = page("<b>Trip</b>", "<p>body</p>");
-        assert!(html.contains("<title>&lt;b&gt;Trip&lt;/b&gt; - tripmate</title>"));
+        assert!(html.contains("<title>&lt;b&gt;Trip&lt;/b&gt; - wayfare</title>"));
         // The body is already-rendered HTML, so it goes in as-is.
         assert!(html.contains("<main><p>body</p></main>"));
     }

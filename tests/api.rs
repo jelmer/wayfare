@@ -6,8 +6,8 @@ use std::path::Path;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt;
-use tripmate::trip::Grouper;
-use tripmate::web::{AppState, router};
+use wayfare::trip::Grouper;
+use wayfare::web::{AppState, router};
 
 fn write(root: &Path, rel: &str, body: &[u8]) {
     let path = root.join(rel);
