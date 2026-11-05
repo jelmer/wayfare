@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Everything except `id` and `reservations` is denormalised from the
 /// reservations it holds. That's deliberate: the file should be
-/// readable and correctable on its own, without tripmate to interpret
+/// readable and correctable on its own, without wayfare to interpret
 /// it, and a name you chose must survive a rescan that would infer a
 /// different one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

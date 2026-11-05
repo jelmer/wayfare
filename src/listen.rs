@@ -232,8 +232,8 @@ mod tests {
     #[test]
     fn listen_spec_picks_transport() {
         assert_eq!(
-            Listen::parse("unix:/run/tripmate.sock").unwrap(),
-            Listen::Unix(PathBuf::from("/run/tripmate.sock"))
+            Listen::parse("unix:/run/wayfare.sock").unwrap(),
+            Listen::Unix(PathBuf::from("/run/wayfare.sock"))
         );
         assert_eq!(
             Listen::parse("127.0.0.1:3000").unwrap(),
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn listen_spec_round_trips_through_display() {
-        for spec in ["127.0.0.1:3000", "unix:/run/tripmate.sock"] {
+        for spec in ["127.0.0.1:3000", "unix:/run/wayfare.sock"] {
             assert_eq!(Listen::parse(spec).unwrap().to_string(), spec);
         }
     }

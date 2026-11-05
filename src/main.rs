@@ -7,20 +7,20 @@ use chrono::{Datelike, Duration, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use tripmate::config::Config;
-use tripmate::edit;
-use tripmate::listen::{Listen, serve};
-use tripmate::model::Segment;
-use tripmate::stats::{Totals, Travelled};
-use tripmate::store;
-use tripmate::trip::{self, Grouper, Grouping, Trip, format_duration};
-use tripmate::trips::Store;
-use tripmate::web::{AppState, normalise_base_path};
+use wayfare::config::Config;
+use wayfare::edit;
+use wayfare::listen::{Listen, serve};
+use wayfare::model::Segment;
+use wayfare::stats::{Totals, Travelled};
+use wayfare::store;
+use wayfare::trip::{self, Grouper, Grouping, Trip, format_duration};
+use wayfare::trips::Store;
+use wayfare::web::{AppState, normalise_base_path};
 
 #[derive(Parser)]
 #[command(version, about = "Group mailsift reservations and tickets into trips")]
 struct Cli {
-    /// Config file to read. Defaults to tripmate's own config, then
+    /// Config file to read. Defaults to wayfare's own config, then
     /// mailsift's, in $XDG_CONFIG_HOME.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -63,7 +63,7 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:3000")]
         listen: Vec<String>,
         /// URL prefix the app is mounted under, when a reverse proxy
-        /// serves it from a sub-path (e.g. `/tripmate`). Generated
+        /// serves it from a sub-path (e.g. `/wayfare`). Generated
         /// links re-add this so they point back through the proxy.
         #[arg(long, default_value = "")]
         base_path: String,
@@ -186,7 +186,7 @@ fn main() -> Result<()> {
         home,
         // The CLI path doesn't build the geocode cache; the merge
         // pass consults an empty snapshot and skips coordinate
-        // reasoning. `tripmate web` fills it in.
+        // reasoning. `wayfare web` fills it in.
         geocode: Default::default(),
     };
 
@@ -241,11 +241,11 @@ fn main() -> Result<()> {
             socket_mode,
         } => {
             let flight_status =
-                tripmate::flight_status::Service::from_config(&config.flight_status)?
+                wayfare::flight_status::Service::from_config(&config.flight_status)?
                     .map(std::sync::Arc::new);
-            let geocode_client = tripmate::geocode::Client::new(&config.geocode)?;
+            let geocode_client = wayfare::geocode::Client::new(&config.geocode)?;
             let state = AppState {
-                trips_dir: tripmate::config::trips_dir(),
+                trips_dir: wayfare::config::trips_dir(),
                 reservations_dir: config.reservations_dir.clone(),
                 tickets_dir: config.tickets_dir.clone(),
                 grouping,
@@ -253,7 +253,7 @@ fn main() -> Result<()> {
                 base_path: normalise_base_path(&base_path),
                 csrf: Default::default(),
                 flight_status,
-                geocode: tripmate::geocode::Cache::load()?,
+                geocode: wayfare::geocode::Cache::load()?,
             };
             let listen = listen
                 .iter()
@@ -282,12 +282,12 @@ fn main() -> Result<()> {
 /// serving with whatever the cache already has, and the next start-up
 /// gets another try.
 async fn warm_geocode_cache(
-    client: tripmate::geocode::Client,
-    cache: tripmate::geocode::Cache,
+    client: wayfare::geocode::Client,
+    cache: wayfare::geocode::Cache,
     reservations_dir: Option<PathBuf>,
     tickets_dir: Option<PathBuf>,
 ) {
-    let scan = match tripmate::store::scan(reservations_dir.as_deref(), tickets_dir.as_deref()) {
+    let scan = match wayfare::store::scan(reservations_dir.as_deref(), tickets_dir.as_deref()) {
         Ok(scan) => scan,
         Err(err) => {
             tracing::warn!("geocode warm-up skipped, scan failed: {err:#}");
@@ -304,9 +304,9 @@ async fn warm_geocode_cache(
             if place.coord.is_some() {
                 continue;
             }
-            let keys: Vec<String> = tripmate::geocode::queries_for(place)
+            let keys: Vec<String> = wayfare::geocode::queries_for(place)
                 .iter()
-                .map(tripmate::geocode::Query::key)
+                .map(wayfare::geocode::Query::key)
                 .collect();
             if keys.is_empty() || !seen.insert(keys) {
                 continue;
@@ -315,7 +315,7 @@ async fn warm_geocode_cache(
         }
     }
     tracing::info!("geocoding {} place(s) in the background", places.len());
-    tripmate::geocode::warm(&cache, &client, places).await;
+    wayfare::geocode::warm(&cache, &client, places).await;
 }
 
 /// Print every trip found on disk, with the bookings and tickets that
@@ -446,7 +446,7 @@ fn print_totals(totals: &Totals) {
     }
 }
 
-fn print_section(heading: &str, trips: &[Trip], user: &tripmate::config::User, show_others: bool) {
+fn print_section(heading: &str, trips: &[Trip], user: &wayfare::config::User, show_others: bool) {
     if trips.is_empty() {
         return;
     }
@@ -456,7 +456,7 @@ fn print_section(heading: &str, trips: &[Trip], user: &tripmate::config::User, s
     }
 }
 
-fn print_trip(trip: &Trip, user: &tripmate::config::User, show_others: bool) {
+fn print_trip(trip: &Trip, user: &wayfare::config::User, show_others: bool) {
     let nights = match trip.nights() {
         0 => "day trip".to_string(),
         n => format!("{n} {}", plural(n as usize, "night", "nights")),
@@ -618,7 +618,7 @@ fn parse_octal(s: &str) -> Result<u32, String> {
 
 /// Open the trip store the config points at.
 fn open_store() -> Result<Store> {
-    let dir = tripmate::config::trips_dir()
+    let dir = wayfare::config::trips_dir()
         .context("neither XDG_DATA_HOME nor HOME is set, so there is nowhere to store trips")?;
     let store = Store::load(&dir)?;
     for (path, reason) in &store.failures {

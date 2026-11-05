@@ -59,7 +59,7 @@ struct Output {
 /// Run the binary against `root`, with its trip store inside `root`
 /// so nothing leaks into the developer's own data directory.
 fn run(root: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_tripmate"))
+    let out = Command::new(env!("CARGO_BIN_EXE_wayfare"))
         .args(args)
         .arg("--reservations-dir")
         .arg(root.join("reservations"))
@@ -132,7 +132,7 @@ fn stats_sums_the_archive() {
 fn create_then_delete_round_trips_through_the_store() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());
-    let trips = tmp.path().join("data/tripmate/trips");
+    let trips = tmp.path().join("data/wayfare/trips");
 
     let out = run(
         tmp.path(),
@@ -188,7 +188,7 @@ fn create_rejects_a_trip_that_ends_before_it_starts() {
     );
     assert!(
         !tmp.path()
-            .join("data/tripmate/trips/backwards.yaml")
+            .join("data/wayfare/trips/backwards.yaml")
             .exists(),
         "nothing should be written"
     );

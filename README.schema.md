@@ -1,15 +1,15 @@
-# tripmate reservation schema
+# wayfare reservation schema
 
-tripmate reads the JSON files [mailsift](https://github.com/jelmer/mailsift)
+wayfare reads the JSON files [mailsift](https://github.com/jelmer/mailsift)
 writes for each booking. The base vocabulary is
 [schema.org](https://schema.org/) - specifically the
 [`Reservation`](https://schema.org/Reservation) subtypes. This document
-lists the fields tripmate actually consumes, so extractor authors know
-what to emit and future tripmate work has one place to look.
+lists the fields wayfare actually consumes, so extractor authors know
+what to emit and future wayfare work has one place to look.
 
 A file is a JSON-LD document. The `@context` should be
 `https://schema.org` (or a JSON-LD object that maps the same terms).
-Any property tripmate doesn't recognise is ignored, so an extractor can
+Any property wayfare doesn't recognise is ignored, so an extractor can
 carry extra fields for other consumers without breaking the scan.
 
 ## Namespaces
@@ -18,9 +18,9 @@ carry extra fields for other consumers without breaking the scan.
 - **`pending:`** - proposed terms hosted at
   [pending.schema.org](https://pending.schema.org/). These are on the
   vocabulary's trial track and may move to the base namespace later.
-- **`tripmate:`** - tripmate-specific extensions where neither of the
+- **`wayfare:`** - wayfare-specific extensions where neither of the
   above covers the concept. Namespace URI:
-  `https://jelmer.github.io/tripmate/ns#`. Reserved for cases where
+  `https://jelmer.github.io/wayfare/ns#`. Reserved for cases where
   schema.org genuinely has no term - prefer a standard property when
   one exists, even if it fits imperfectly.
 
@@ -29,7 +29,7 @@ carry vendor-specific data should use its own namespace.
 
 ## Reservation types
 
-tripmate maps each JSON file's `@type` to a segment kind:
+wayfare maps each JSON file's `@type` to a segment kind:
 
 | `@type`                       | Segment kind |
 | ----------------------------- | ------------ |
@@ -64,11 +64,11 @@ These apply to every reservation type.
 ### Cancellations
 
 A cancellation is the same record with `reservationStatus` set,
-written over the archived file for that booking. tripmate treats
+written over the archived file for that booking. wayfare treats
 `ReservationCancelled`, `Cancelled` and `Canceled` as cancelled,
 compared case-insensitively and with or without a
 `http://schema.org/` or `https://schema.org/` prefix. Any other
-value, including one tripmate doesn't know, or no status at all,
+value, including one wayfare doesn't know, or no status at all,
 means the booking stands.
 
 A cancelled booking keeps the rest of its fields, but it no longer
@@ -102,7 +102,7 @@ The nested object describing the service booked. For travel, its
 | --------------------------- | ------------------- | ----------------------------------------- |
 | `flightNumber` / `trainNumber` / `busNumber` / `vehicleName` | schema.org | Service identifier. |
 | `airline` / `provider`      | schema.org          | Operator; a nested `Organization`.        |
-| `departureAirport` / `departureStation` / `departureBusStop` / `departureBoatTerminal` | schema.org | Origin. tripmate reads all four aliases into one field. |
+| `departureAirport` / `departureStation` / `departureBusStop` / `departureBoatTerminal` | schema.org | Origin. wayfare reads all four aliases into one field. |
 | `arrivalAirport` / `arrivalStation` / `arrivalBusStop` / `arrivalBoatTerminal` | schema.org | Destination. Same aliasing. |
 | `departureTime`, `arrivalTime` | schema.org       | ISO-8601 timestamps.                      |
 | `aircraft`                  | schema.org          | Model or `Vehicle` node.                  |
@@ -112,11 +112,11 @@ The nested object describing the service booked. For travel, its
 
 | Property                     | Source              | Notes                                    |
 | ---------------------------- | ------------------- | ---------------------------------------- |
-| `checkinTime` / `checkinDate`| schema.org          | tripmate accepts both spellings.          |
+| `checkinTime` / `checkinDate`| schema.org          | wayfare accepts both spellings.          |
 | `checkoutTime` / `checkoutDate` | schema.org       |                                          |
 | `pending:numAdults`          | pending.schema.org  | Adult guests.                            |
 | `pending:numChildren`        | pending.schema.org  | Child guests.                            |
-| `tripmate:numRooms`          | tripmate            | Rooms booked. No schema.org term exists. |
+| `wayfare:numRooms`          | wayfare            | Rooms booked. No schema.org term exists. |
 
 ### `reservationFor` (a `LodgingBusiness`)
 
@@ -148,7 +148,7 @@ For `EventReservation` and `FoodEstablishmentReservation`.
 
 - **Prefer a canonical term.** If schema.org already covers it, use
   that name - even when it fits imperfectly. `totalPrice` on a
-  restaurant booking is fine; a `tripmate:cost` alongside it is
+  restaurant booking is fine; a `wayfare:cost` alongside it is
   duplication that will drift.
 - **Use `pending:` for pending.schema.org terms.** They may be
   promoted; keeping them in that namespace makes the migration a
@@ -161,7 +161,7 @@ For `EventReservation` and `FoodEstablishmentReservation`.
   `"Rotterdam"` and a `location: {"@type": "Place", "name":
   "Rotterdam"}` both parse. Extractors should emit the structured form
   when they have the data.
-- **Do not use `tripmate:` for vendor-specific data.** That is what
+- **Do not use `wayfare:` for vendor-specific data.** That is what
   extractor-specific namespaces are for.
 
 ## Example
@@ -210,14 +210,14 @@ A hotel with a note and room count:
   "@context": {
     "@vocab": "https://schema.org/",
     "pending": "https://pending.schema.org/",
-    "tripmate": "https://jelmer.github.io/tripmate/ns#"
+    "wayfare": "https://jelmer.github.io/wayfare/ns#"
   },
   "@type": "LodgingReservation",
   "reservationNumber": "4501379555",
   "checkinDate": "2025-06-12",
   "checkoutDate": "2025-06-13",
   "pending:numAdults": 2,
-  "tripmate:numRooms": 1,
+  "wayfare:numRooms": 1,
   "totalPrice": {"price": 1900, "priceCurrency": "NOK"},
   "description": "Getting into the property: Someone will meet you on location. Gi oss beskjed om ca tidspunkt for ankomst, gjerne 1 time før.",
   "reservationFor": {

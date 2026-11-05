@@ -1,11 +1,11 @@
-# Example tripmate config.
+# Example wayfare config.
 #
-# Save as ~/.config/tripmate/config.toml (or point --config at it).
+# Save as ~/.config/wayfare/config.toml (or point --config at it).
 # Every section is optional; the keys shown are the defaults or, for
 # secrets and paths, a placeholder to fill in.
 
 # Where mailsift files its output. The keys deliberately match
-# mailsift's own config.toml, so pointing tripmate at that file works
+# mailsift's own config.toml, so pointing wayfare at that file works
 # too and there is one place to change a path.
 reservations_dir = "/home/you/Documents/reservations"
 tickets_dir      = "/home/you/Documents/tickets"
@@ -33,7 +33,7 @@ codes     = ["LGW", "LHR"]
 # case-insensitively, so JELMER@JELMER.UK is a hit for the entry
 # below.
 #
-# If unset, tripmate falls back to the current OS user's GECOS
+# If unset, wayfare falls back to the current OS user's GECOS
 # "real name" - so a single-user install usually needs nothing here.
 [user]
 names = ["Jelmer Vernooij"]
@@ -44,7 +44,7 @@ emails = ["jelmer@jelmer.uk"]
 # AeroDataBox listing (a free tier is available), then copy the key
 # from your RapidAPI app dashboard.
 #
-# Results are cached under $XDG_CACHE_HOME/tripmate/flight-status,
+# Results are cached under $XDG_CACHE_HOME/wayfare/flight-status,
 # and only flights whose scheduled departure is within
 # `lookahead_hours` of now are looked up - past trips don't burn the
 # quota.

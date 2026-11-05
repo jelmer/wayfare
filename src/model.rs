@@ -109,13 +109,13 @@ pub struct Segment {
     /// the raw string ("Business", "World Business Class", "Euro
     /// Traveller") so airline-specific naming shows through.
     pub cabin: Option<String>,
-    /// Total price recorded on the booking. tripmate reads schema.org
+    /// Total price recorded on the booking. wayfare reads schema.org
     /// `totalPrice` (either a `PriceSpecification` or a bare number
     /// paired with `priceCurrency`).
     pub price: Option<Money>,
     /// Adult guests for a lodging booking (`pending:numAdults`).
     pub num_adults: Option<u32>,
-    /// Rooms held on a lodging booking (`tripmate:numRooms`).
+    /// Rooms held on a lodging booking (`wayfare:numRooms`).
     pub num_rooms: Option<u32>,
     /// Actionable links the extractor carried: schema.org's `action`
     /// or `potentialAction` (`ViewAction` mostly), which vendors use
@@ -627,7 +627,7 @@ struct Record {
     price_currency: Option<Scalar>,
     #[serde(default, rename = "pending:numAdults")]
     num_adults: Option<Scalar>,
-    #[serde(default, rename = "tripmate:numRooms")]
+    #[serde(default, rename = "wayfare:numRooms")]
     num_rooms: Option<Scalar>,
 }
 
@@ -2113,7 +2113,7 @@ mod tests {
     }
 
     /// The new fields extractors emit under schema.org, pending, and
-    /// tripmate namespaces all reach the Segment.
+    /// wayfare namespaces all reach the Segment.
     #[test]
     fn enriched_train_reservation_is_parsed() {
         let s = one(json!({
@@ -2195,7 +2195,7 @@ mod tests {
     }
 
     /// `pending:cabinClass` on the Flight, and `pending:numAdults` +
-    /// `tripmate:numRooms` on a LodgingReservation, are read through
+    /// `wayfare:numRooms` on a LodgingReservation, are read through
     /// their prefixed keys.
     #[test]
     fn cabin_and_room_counts_are_parsed() {
@@ -2217,7 +2217,7 @@ mod tests {
         let hotel = one(json!({
             "@type": "LodgingReservation",
             "pending:numAdults": 2,
-            "tripmate:numRooms": 1,
+            "wayfare:numRooms": 1,
             "checkinDate": "2025-06-12",
             "checkoutDate": "2025-06-13",
             "reservationFor": {"@type": "LodgingBusiness", "name": "H"},

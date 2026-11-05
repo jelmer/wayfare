@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::FlightStatus as Config;
 
-/// Normalised flight status, as tripmate renders it.
+/// Normalised flight status, as wayfare renders it.
 ///
 /// This is deliberately independent of any provider's schema so a
 /// cache entry written by one backend can be read after switching to
@@ -362,7 +362,7 @@ fn classify(
 /// On-disk cache of fetched statuses.
 ///
 /// One JSON file per (flight number, date), under a directory the
-/// caller provides (typically `$XDG_CACHE_HOME/tripmate/flight-status`).
+/// caller provides (typically `$XDG_CACHE_HOME/wayfare/flight-status`).
 /// The file layout is `<date>/<flight>.json` so a browse of the cache
 /// groups by day, mirroring the reservations directory.
 pub struct Cache {

@@ -5,9 +5,9 @@
 use std::path::Path;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tripmate::listen::{Listen, serve};
-use tripmate::trip::Grouper;
-use tripmate::web::AppState;
+use wayfare::listen::{Listen, serve};
+use wayfare::trip::Grouper;
+use wayfare::web::AppState;
 
 fn state(root: &Path) -> AppState {
     AppState {
@@ -60,7 +60,7 @@ where
 #[tokio::test]
 async fn serves_tcp_and_unix_at_once() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("tripmate.sock");
+    let socket = tmp.path().join("wayfare.sock");
 
     // Port 0 so the test doesn't collide with anything already bound;
     // the OS-assigned port is read back off the listener.
@@ -90,7 +90,7 @@ async fn serves_tcp_and_unix_at_once() {
 #[tokio::test]
 async fn a_taken_address_fails_before_anything_is_served() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("tripmate.sock");
+    let socket = tmp.path().join("wayfare.sock");
 
     // Hold the port so the second bind has to fail.
     let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

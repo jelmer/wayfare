@@ -33,12 +33,12 @@ use crate::trip::Trip;
 /// Render one trip as a complete VCALENDAR document.
 pub fn trip_to_ics(trip: &Trip) -> String {
     // `Calendar::empty` skips the crate's own baked-in PRODID and
-    // VERSION so the feed identifies as tripmate rather than
+    // VERSION so the feed identifies as wayfare rather than
     // ICALENDAR-RS.
     let mut calendar = Calendar::empty();
     calendar
         .append_property(Property::new("VERSION", "2.0"))
-        .append_property(Property::new("PRODID", "-//tripmate//EN"))
+        .append_property(Property::new("PRODID", "-//wayfare//EN"))
         .append_property(Property::new("CALSCALE", "GREGORIAN"))
         .append_property(Property::new("METHOD", "PUBLISH"))
         .name(&trip.title());
@@ -80,7 +80,7 @@ fn event_for(trip: &Trip, segment: &Segment) -> Event {
 /// same reservation (during an edit) from colliding.
 fn uid(trip: &Trip, segment: &Segment) -> String {
     let instant = segment.start.instant().format("%Y%m%dT%H%M%SZ");
-    format!("{}-{}-{}@tripmate", trip.id, segment.source, instant)
+    format!("{}-{}-{}@wayfare", trip.id, segment.source, instant)
 }
 
 fn apply_start(event: &mut Event, ts: Timestamp) {
@@ -284,7 +284,7 @@ mod tests {
         assert!(text.starts_with("BEGIN:VCALENDAR"));
         assert!(text.trim_end().ends_with("END:VCALENDAR"));
         assert!(text.contains("VERSION:2.0"));
-        assert!(text.contains("PRODID:-//tripmate//EN"));
+        assert!(text.contains("PRODID:-//wayfare//EN"));
         assert!(text.contains("BEGIN:VEVENT"));
         assert!(text.contains("END:VEVENT"));
     }
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn only_our_prodid_appears() {
         // The `icalendar` crate defaults to its own PRODID; we
-        // override it so the feed identifies as tripmate. Regression
+        // override it so the feed identifies as wayfare. Regression
         // guard against the two coexisting.
         let text = body(&trip_of(vec![flight()]));
         assert_eq!(
@@ -390,7 +390,7 @@ mod tests {
             .collect();
         assert_eq!(uids.len(), 2);
         assert_ne!(uids[0], uids[1], "return-leg UIDs collided: {text}");
-        assert!(uids[0].ends_with("@tripmate"));
+        assert!(uids[0].ends_with("@wayfare"));
     }
 
     #[test]
