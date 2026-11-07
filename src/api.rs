@@ -25,9 +25,12 @@ use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::get;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, OpenApi, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::edit::{self, Fields};
 use crate::model::{Action, Money, Place, Seat, Segment};
@@ -36,32 +39,43 @@ use crate::store::Reservations;
 use crate::trips::{Store, StoredTrip};
 use crate::web::AppState;
 
+/// Carries the title and description for the generated OpenAPI
+/// document. Paths and schemas are picked up by [`OpenApiRouter`] from
+/// the `#[utoipa::path]` attributes on the handlers below, so this
+/// derive doesn't repeat them.
+#[derive(OpenApi)]
+#[openapi(info(
+    title = "wayfare API",
+    description = "JSON REST API over the same edits the web forms drive.",
+))]
+struct ApiDoc;
+
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route(
-            "/api/v1/reservations",
-            get(list_reservations).post(upload_reservation),
-        )
-        .route("/api/v1/reservations/*path", delete(delete_reservation))
-        .route("/api/v1/trips", get(list_trips).post(create_trip))
-        .route(
-            "/api/v1/trips/:id",
-            get(get_trip).put(put_trip).delete(delete_trip),
-        )
-        .route("/api/v1/trips/:id/ical", get(trip_ical))
-        .route(
-            "/api/v1/trips/:id/reservations",
-            post(add_reservation_to_trip),
-        )
-        .route(
-            "/api/v1/trips/:id/reservations/*reservation",
-            delete(remove_reservation_from_trip),
-        )
-        .route("/api/v1/stats", get(stats))
+    let (router, api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(list_reservations, upload_reservation))
+        .routes(routes!(delete_reservation))
+        .routes(routes!(list_trips, create_trip))
+        .routes(routes!(get_trip, put_trip, delete_trip))
+        .routes(routes!(trip_ical))
+        .routes(routes!(add_reservation_to_trip))
+        .routes(routes!(remove_reservation_from_trip))
+        .routes(routes!(stats))
+        .split_for_parts();
+    router.route(
+        "/api/v1/openapi.json",
+        get(move || async move { Json(api.clone()) }),
+    )
 }
 
 /// A request or server failure rendered as JSON.
 struct ApiError(StatusCode, String);
+
+/// Schema of the JSON body `ApiError` renders. Only used by the
+/// OpenAPI document; the runtime path assembles the body inline.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiErrorBody {
+    error: String,
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -119,7 +133,8 @@ fn require_trips(state: &AppState) -> Result<(), ApiError> {
 /// An inclusive date range to filter a listing by, from `?from=` and
 /// `?to=`. Both bounds are optional: `?from=` alone is everything from
 /// that date on, neither is everything.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct Range {
     #[serde(default)]
     from: Option<NaiveDate>,
@@ -149,15 +164,32 @@ impl Range {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 struct UploadReservation {
     /// Path relative to the reservations directory, e.g.
     /// `2026/klm-xk9p2r-2026-05-14.json`.
     path: String,
     /// The reservation JSON itself.
+    #[schema(value_type = Object)]
     content: serde_json::Value,
 }
 
+#[derive(Serialize, ToSchema)]
+struct UploadReservationResponse {
+    path: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/reservations",
+    request_body = UploadReservation,
+    responses(
+        (status = 201, description = "Reservation saved", body = UploadReservationResponse),
+        (status = 400, description = "Bad request", body = ApiErrorBody),
+        (status = 403, description = "No reservations directory configured", body = ApiErrorBody),
+    ),
+    tag = "reservations",
+)]
 async fn upload_reservation(
     State(state): State<Arc<AppState>>,
     Json(body): Json<UploadReservation>,
@@ -170,6 +202,20 @@ async fn upload_reservation(
         .into_response())
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/reservations/{*path}",
+    params(
+        ("path" = String, Path, description = "Path of the reservation to delete, relative to the reservations directory"),
+    ),
+    responses(
+        (status = 204, description = "Reservation deleted"),
+        (status = 400, description = "Bad reservation path", body = ApiErrorBody),
+        (status = 403, description = "No reservations directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such reservation", body = ApiErrorBody),
+    ),
+    tag = "reservations",
+)]
 async fn delete_reservation(
     State(state): State<Arc<AppState>>,
     AxumPath(path): AxumPath<String>,
@@ -180,7 +226,7 @@ async fn delete_reservation(
 
 /// A trip as sent and received over the API. Mirrors [`StoredTrip`]
 /// with owned strings; the pinned-fields set stays internal.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 struct ApiTrip {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +259,17 @@ fn store_of(state: &AppState) -> Result<Store, ApiError> {
 
 /// Every stored trip, optionally narrowed to those overlapping a date
 /// range.
+#[utoipa::path(
+    get,
+    path = "/api/v1/trips",
+    params(Range),
+    responses(
+        (status = 200, description = "Matching trips", body = [ApiTrip]),
+        (status = 400, description = "Invalid range", body = ApiErrorBody),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
 async fn list_trips(
     State(state): State<Arc<AppState>>,
     Query(range): Query<Range>,
@@ -228,6 +285,19 @@ async fn list_trips(
     Ok(Json(out))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/trips/{id}",
+    params(
+        ("id" = String, Path, description = "Trip id"),
+    ),
+    responses(
+        (status = 200, description = "The trip", body = ApiTrip),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such trip", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
 async fn get_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -241,7 +311,7 @@ async fn get_trip(
 
 /// A trip create request. Either name a trip the grouper already
 /// inferred (to pin it), or supply the fields for a wholly new one.
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 struct CreateTripBody {
     /// If set, an inferred trip to store under these fields.
     #[serde(default)]
@@ -257,6 +327,17 @@ struct CreateTripBody {
     end: Option<NaiveDate>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/trips",
+    request_body = CreateTripBody,
+    responses(
+        (status = 201, description = "Trip created", body = ApiTrip),
+        (status = 400, description = "Bad request", body = ApiErrorBody),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
 async fn create_trip(
     State(state): State<Arc<AppState>>,
     Json(body): Json<CreateTripBody>,
@@ -280,6 +361,20 @@ async fn create_trip(
 /// Upload a trip verbatim. The id in the URL wins over one in the
 /// body, so a caller can't quietly write to a different trip than the
 /// one it thinks it is addressing.
+#[utoipa::path(
+    put,
+    path = "/api/v1/trips/{id}",
+    params(
+        ("id" = String, Path, description = "Trip id"),
+    ),
+    request_body = ApiTrip,
+    responses(
+        (status = 200, description = "Trip saved", body = ApiTrip),
+        (status = 400, description = "Bad request", body = ApiErrorBody),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
 async fn put_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -302,6 +397,19 @@ async fn put_trip(
     Ok(Json(ApiTrip::from(saved)))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/trips/{id}",
+    params(
+        ("id" = String, Path, description = "Trip id"),
+    ),
+    responses(
+        (status = 204, description = "Trip deleted"),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such trip", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
 async fn delete_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -316,6 +424,18 @@ async fn delete_trip(
 /// The web module has the same handler for the browser-facing URL;
 /// this one exposes it under `/api/v1/` so a scripted consumer has
 /// a symmetric address to hit alongside the JSON endpoints.
+#[utoipa::path(
+    get,
+    path = "/api/v1/trips/{id}/ical",
+    params(
+        ("id" = String, Path, description = "Trip id"),
+    ),
+    responses(
+        (status = 200, description = "iCalendar feed for the trip", content_type = "text/calendar"),
+        (status = 404, description = "No such trip", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
 async fn trip_ical(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -336,11 +456,26 @@ async fn trip_ical(
         .into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 struct AddReservationBody {
     reservation: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/trips/{id}/reservations",
+    params(
+        ("id" = String, Path, description = "Trip id"),
+    ),
+    request_body = AddReservationBody,
+    responses(
+        (status = 204, description = "Reservation attached to the trip"),
+        (status = 400, description = "Bad request", body = ApiErrorBody),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such trip or reservation", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
 async fn add_reservation_to_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -357,6 +492,20 @@ async fn add_reservation_to_trip(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/trips/{id}/reservations/{*reservation}",
+    params(
+        ("id" = String, Path, description = "Trip id"),
+        ("reservation" = String, Path, description = "Reservation source path to detach from the trip"),
+    ),
+    responses(
+        (status = 204, description = "Reservation detached from the trip"),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such trip or reservation", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
 async fn remove_reservation_from_trip(
     State(state): State<Arc<AppState>>,
     AxumPath((id, reservation)): AxumPath<(String, String)>,
@@ -368,7 +517,7 @@ async fn remove_reservation_from_trip(
 
 /// Aggregate totals across every trip, as the CLI's `stats` prints
 /// and the index page shows.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ApiStats {
     trips: usize,
     nights: i64,
@@ -398,6 +547,14 @@ impl From<Totals> for ApiStats {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/stats",
+    responses(
+        (status = 200, description = "Aggregate stats over every trip", body = ApiStats),
+    ),
+    tag = "stats",
+)]
 async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiStats>, ApiError> {
     let (_, trips) = state.view().await?;
     Ok(Json(ApiStats::from(Totals::of(trips.iter()))))
@@ -407,7 +564,7 @@ async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiStats>, Api
 /// on. `label` is what the timeline prints; the parts are kept
 /// alongside it so a consumer can group by locality without parsing
 /// the label back apart.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ApiPlace {
     label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -431,7 +588,7 @@ struct ApiPlace {
 
 /// A latitude/longitude pair. Mirrors [`Coord`], which is not
 /// `Serialize` because it compares by bit pattern.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ApiCoord {
     lat: f64,
     lon: f64,
@@ -455,7 +612,7 @@ impl From<&Place> for ApiPlace {
 
 /// A seat on a ticket. Mirrors [`Seat`]; every field is optional
 /// because carriers differ in how much of one they record.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ApiSeat {
     #[serde(skip_serializing_if = "Option::is_none")]
     number: Option<String>,
@@ -480,7 +637,7 @@ impl From<&Seat> for ApiSeat {
 
 /// An amount and its ISO 4217 currency, kept as a pair rather than a
 /// formatted string so a caller can do arithmetic on it.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ApiMoney {
     amount: f64,
     currency: String,
@@ -496,7 +653,7 @@ impl From<&Money> for ApiMoney {
 }
 
 /// A named link the vendor attached to the booking.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ApiAction {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
@@ -518,9 +675,10 @@ impl From<&Action> for ApiAction {
 /// legs under one reference, and it is the leg that has the dates a
 /// range query asks about. `source` names the file, so several entries
 /// can share one.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 struct ApiReservation {
     source: String,
+    #[schema(value_type = String)]
     kind: &'static str,
     /// The trip this segment was grouped into, so a caller can follow
     /// it to `/api/v1/trips/:id`.
@@ -613,6 +771,16 @@ impl ApiReservation {
 /// Read through the grouper rather than the trip store so a booking
 /// that has only just arrived is listed, and so each entry can say
 /// which trip it landed on.
+#[utoipa::path(
+    get,
+    path = "/api/v1/reservations",
+    params(Range),
+    responses(
+        (status = 200, description = "Matching reservations", body = [ApiReservation]),
+        (status = 400, description = "Invalid range", body = ApiErrorBody),
+    ),
+    tag = "reservations",
+)]
 async fn list_reservations(
     State(state): State<Arc<AppState>>,
     Query(range): Query<Range>,
