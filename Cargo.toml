@@ -14,7 +14,7 @@ airport-data = "1"
 # returns. Used to name trips whose destinations share a country
 # ("Trip to the US") rather than list every city individually.
 isocountry = "0.3"
-axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query", "form", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "http1", "tokio"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
@@ -46,6 +46,8 @@ async-trait = "0.1"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+utoipa = { version = "6", features = ["axum_extras", "chrono"] }
+utoipa-axum = "0.3"
 xdg = "3.0.0"
 # Safe wrapper around getpwuid, used to default [user] names to the
 # current OS user's GECOS "real name" field.

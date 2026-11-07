@@ -29,13 +29,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use crate::country::country_of;
 use crate::model::{Coord, Place, Segment, SegmentKind};
 use crate::trip::Trip;
 
 /// Journeys of one kind of travel, and how far they went.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, ToSchema)]
 pub struct Travelled {
     pub journeys: usize,
     /// Journeys whose origin or destination we could not place. While

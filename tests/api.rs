@@ -595,7 +595,7 @@ async fn an_unparseable_range_is_a_client_error() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         String::from_utf8_lossy(&body),
-        "Failed to deserialize query string: input contains invalid characters"
+        "Failed to deserialize query string: from: input contains invalid characters"
     );
 }
 
