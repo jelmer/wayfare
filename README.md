@@ -230,16 +230,18 @@ says what it is; until then that is a 404 and a client fetches `url`
 directly. The trip page does the same, showing wayfare's copy when
 there is one and the vendor's otherwise.
 
-Vendors send no `ETag` or `Last-Modified`, so to notice a ticket
-changing behind the same link, wayfare fetches a cached copy again and
-replaces it if it differs, and retries a failed fetch, at an interval
-that follows how far off the journey is: a tenth of the time until it
-leaves, between a minimum and a maximum. With the defaults a trip three
-months off is checked weekly, one three weeks off every two days or so,
-and from ten hours before it leaves until it is over, hourly. The
-minimum is also how often wayfare looks for linked tickets in new mail.
-Once a journey has been made (give or take a day) nothing more is
-fetched for it; a copy already cached is kept.
+A ticket can change behind the same link, so wayfare checks a cached
+copy again. A vendor that sends `ETag` or `Last-Modified` is asked
+whether it changed, and a 304 keeps the copy; one that sends neither,
+like Eurostar's barcode server, is fetched again and the copy replaced
+if it differs. Checks, and retries of a failed fetch, come at an
+interval that follows how far off the journey is: a tenth of the time
+until it leaves, between a minimum and a maximum. With the defaults a
+trip three months off is checked weekly, one three weeks off every two
+days or so, and from ten hours before it leaves until it is over,
+hourly. The minimum is also how often wayfare looks for linked tickets
+in new mail. Once a journey has been made (give or take a day) nothing
+more is fetched for it; a copy already cached is kept.
 
 ```toml
 [ticket_image_cache]

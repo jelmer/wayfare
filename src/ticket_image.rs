@@ -3,23 +3,23 @@
 //! Some vendors put the ticket itself behind a URL: Eurostar's ticket
 //! mails show each passenger's barcode as an image on their server,
 //! which mailsift records as the ticket's `ticketToken`. A link needs a
-//! connection at the gate, so a background task fetches each one once,
-//! for journeys still to be made, and keeps it under
-//! `$XDG_CACHE_HOME/wayfare/ticket-images`. A
-//! cached image is then listed and served like a ticket mailsift
-//! filed; one not fetched yet is shown as a link.
+//! connection at the gate, so for journeys still to be made a
+//! background task fetches each one and keeps it under
+//! `$XDG_CACHE_HOME/wayfare/ticket-images`. The API and the trip page
+//! then offer that copy, and until there is one, the link.
 //!
-//! Vendors send no validators (Eurostar's barcodes come without
-//! `ETag` or `Last-Modified`), so to notice a ticket changing behind
-//! the same link, a cached copy is fetched again until its journey is
-//! over, and replaced when the bytes differ. How often follows how far
-//! off the journey is: see [`Refresh`].
+//! A ticket can change behind the same link, so a cached copy is
+//! checked again until its journey is over, more often as it nears:
+//! see [`Refresh`]. A vendor that sends `ETag` or `Last-Modified` is
+//! asked whether it changed, and a 304 keeps the copy; one that sends
+//! neither (Eurostar's barcode server) is fetched again and the copy
+//! replaced if the bytes differ.
 //!
 //! Each entry is the body under its slug, with a `<slug>.json` naming
-//! the URL, content type and when it was fetched. A failed fetch leaves
-//! a `<slug>.failed`, so a dead link waits as long as a refresh would
-//! rather than being tried on every pass; a copy fetched earlier is
-//! kept meanwhile.
+//! the URL, content type, validators and when it was last checked. A
+//! failed fetch leaves a `<slug>.failed`, so a dead link waits as long
+//! as a refresh would rather than being tried on every pass; a copy
+//! fetched earlier is kept meanwhile.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -112,6 +112,37 @@ struct Meta {
     url: String,
     content_type: String,
     fetched_at: DateTime<Utc>,
+    #[serde(default)]
+    validators: Validators,
+}
+
+/// What a vendor said identifies this version of a ticket, to send
+/// back when asking whether it changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Validators {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+}
+
+impl Validators {
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        let get = |name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        Validators {
+            etag: get(reqwest::header::ETAG),
+            last_modified: get(reqwest::header::LAST_MODIFIED),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.etag.is_none() && self.last_modified.is_none()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -194,7 +225,7 @@ impl Cache {
 
     /// Keep `body` as the ticket at `url`, fetched now.
     pub fn store(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Cached> {
-        self.store_at(url, content_type, body, Utc::now())
+        self.store_at(url, content_type, body, &Validators::default(), Utc::now())
     }
 
     fn store_at(
@@ -202,6 +233,7 @@ impl Cache {
         url: &str,
         content_type: &str,
         body: &[u8],
+        validators: &Validators,
         fetched_at: DateTime<Utc>,
     ) -> Result<Cached> {
         let dir = self.dir.as_ref().context("no ticket image cache")?;
@@ -209,24 +241,53 @@ impl Cache {
         let slug = slug(url);
         let path = dir.join(&slug);
         write_atomic(&path, body)?;
-        let meta = serde_json::to_vec(&Meta {
+        self.write_meta(&Meta {
             url: url.to_string(),
             content_type: content_type.to_string(),
             fetched_at,
+            validators: validators.clone(),
         })?;
-        write_atomic(&dir.join(format!("{slug}.json")), &meta)?;
-        let failed = dir.join(format!("{slug}.failed"));
-        match std::fs::remove_file(&failed) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("removing {}", failed.display())),
-        }
         Ok(Cached {
             slug,
             content_type: content_type.to_string(),
             path,
             fetched_at,
         })
+    }
+
+    /// Note that the copy kept for `url` was found unchanged at `at`.
+    fn checked(&self, url: &str, at: DateTime<Utc>) -> Result<()> {
+        let mut meta = self
+            .meta(&slug(url))
+            .filter(|m| m.url == url)
+            .context("not cached")?;
+        meta.fetched_at = at;
+        self.write_meta(&meta)
+    }
+
+    /// The validators the copy kept for `url` came with.
+    fn validators(&self, url: &str) -> Validators {
+        self.meta(&slug(url))
+            .filter(|m| m.url == url)
+            .map(|m| m.validators)
+            .unwrap_or_default()
+    }
+
+    /// Write an entry's metadata, which also clears any failure noted
+    /// for it.
+    fn write_meta(&self, meta: &Meta) -> Result<()> {
+        let dir = self.dir.as_ref().context("no ticket image cache")?;
+        let slug = slug(&meta.url);
+        write_atomic(
+            &dir.join(format!("{slug}.json")),
+            &serde_json::to_vec(meta)?,
+        )?;
+        let failed = dir.join(format!("{slug}.failed"));
+        match std::fs::remove_file(&failed) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("removing {}", failed.display())),
+        }
     }
 
     /// Whether a fresh fetch differs from the copy kept for `url`.
@@ -273,14 +334,38 @@ pub fn client() -> Result<reqwest::Client> {
         .context("building the ticket image client")
 }
 
-/// Fetch a ticket. Errors leave the URL out: a ticket link usually
-/// carries a token that shouldn't end up in the logs.
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>)> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
+/// What asking for a ticket got.
+#[derive(Debug, PartialEq, Eq)]
+enum Fetched {
+    /// The validators sent still hold.
+    NotModified,
+    Body {
+        content_type: String,
+        body: Vec<u8>,
+        validators: Validators,
+    },
+}
+
+/// Fetch a ticket, asking only for a newer version when `known` holds
+/// validators. Errors leave the URL out: a ticket link usually carries
+/// a token that shouldn't end up in the logs.
+async fn fetch(client: &reqwest::Client, url: &str, known: &Validators) -> Result<Fetched> {
+    let mut request = client.get(url);
+    if let Some(etag) = &known.etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    if let Some(last_modified) = &known.last_modified {
+        request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
+    }
+    let response = request.send().await.map_err(reqwest::Error::without_url)?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if known.is_empty() {
+            bail!("not modified, though nothing was asked");
+        }
+        return Ok(Fetched::NotModified);
+    }
+    let response = response
+        .error_for_status()
         .map_err(reqwest::Error::without_url)?;
     let content_type = response
         .headers()
@@ -303,6 +388,7 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>)>
     {
         bail!("too large for a ticket");
     }
+    let validators = Validators::from_headers(response.headers());
     let body = response
         .bytes()
         .await
@@ -310,7 +396,11 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>)>
     if body.len() > MAX_BYTES {
         bail!("too large for a ticket");
     }
-    Ok((content_type, body.to_vec()))
+    Ok(Fetched::Body {
+        content_type,
+        body: body.to_vec(),
+        validators,
+    })
 }
 
 /// The linked tickets worth fetching: those of journeys that haven't
@@ -372,35 +462,76 @@ pub async fn warm(
     refresh: &Refresh,
     wanted: impl IntoIterator<Item = Linked>,
 ) {
-    let (mut fetched, mut changed, mut failed) = (0usize, 0usize, 0usize);
+    let mut tally = Tally::default();
     for linked in wanted {
-        let url = linked.url.as_str();
-        let due = due(cache, &linked, refresh, Utc::now());
-        if due == Due::Wait {
-            continue;
-        }
-        match fetch(client, url).await {
-            Ok((content_type, body)) => {
-                if due == Due::Refresh && cache.differs(url, &content_type, &body) {
-                    changed += 1;
-                    tracing::info!(slug = slug(url), "linked ticket changed");
-                }
-                match cache.store(url, &content_type, &body) {
-                    Ok(_) => fetched += 1,
-                    Err(err) => tracing::warn!("caching ticket image: {err:#}"),
-                }
-            }
-            Err(err) => {
-                failed += 1;
-                tracing::warn!(slug = slug(url), "fetching ticket image: {err:#}");
-                if let Err(err) = cache.record_failure(url, &format!("{err:#}"), Utc::now()) {
-                    tracing::warn!("recording ticket image failure: {err:#}");
-                }
-            }
-        }
+        update(cache, client, refresh, &linked, Utc::now(), &mut tally).await;
     }
-    if fetched + failed > 0 {
-        tracing::info!(fetched, changed, failed, "ticket images warmed");
+    if tally.fetched + tally.failed > 0 {
+        tracing::info!(
+            fetched = tally.fetched,
+            unchanged = tally.unchanged,
+            changed = tally.changed,
+            failed = tally.failed,
+            "ticket images warmed"
+        );
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Tally {
+    fetched: usize,
+    unchanged: usize,
+    changed: usize,
+    failed: usize,
+}
+
+/// Fetch or refresh one ticket if it is due at `now`.
+async fn update(
+    cache: &Cache,
+    client: &reqwest::Client,
+    refresh: &Refresh,
+    linked: &Linked,
+    now: DateTime<Utc>,
+    tally: &mut Tally,
+) {
+    let url = linked.url.as_str();
+    let due = due(cache, linked, refresh, now);
+    let known = match due {
+        Due::Wait => return,
+        Due::Fetch => Validators::default(),
+        Due::Refresh => cache.validators(url),
+    };
+    let result = match fetch(client, url, &known).await {
+        Ok(Fetched::NotModified) => {
+            tally.unchanged += 1;
+            cache.checked(url, now)
+        }
+        Ok(Fetched::Body {
+            content_type,
+            body,
+            validators,
+        }) => {
+            tally.fetched += 1;
+            if due == Due::Refresh {
+                if cache.differs(url, &content_type, &body) {
+                    tally.changed += 1;
+                    tracing::info!(slug = slug(url), "linked ticket changed");
+                } else {
+                    tally.unchanged += 1;
+                }
+            }
+            cache
+                .store_at(url, &content_type, &body, &validators, now)
+                .map(|_| ())
+        }
+        Err(err) => {
+            tally.failed += 1;
+            tracing::warn!(slug = slug(url), "fetching ticket image: {err:#}");
+            cache.record_failure(url, &format!("{err:#}"), now)
+        }
+    };
+    if let Err(err) = result {
+        tracing::warn!(slug = slug(url), "updating the ticket image cache: {err:#}");
     }
 }
 
@@ -559,7 +690,9 @@ mod tests {
         let now = at("2027-01-01T12:00:00Z");
         assert_eq!(due(&cache, &linked, &refresh, now), Due::Fetch);
 
-        cache.store_at(url, "image/png", b"one", now).unwrap();
+        cache
+            .store_at(url, "image/png", b"one", &Validators::default(), now)
+            .unwrap();
         let soon = now + chrono::TimeDelta::hours(40);
         assert_eq!(due(&cache, &linked, &refresh, soon), Due::Wait);
         let later = now + chrono::TimeDelta::hours(49);
@@ -579,5 +712,150 @@ mod tests {
             Due::Wait
         );
         assert_eq!(std::fs::read(cache.get(url).unwrap().path).unwrap(), b"one");
+    }
+
+    /// A vendor serving `/etag` with validators, answering 304 when
+    /// they are sent back, and `/plain` with none and a body that
+    /// changes after the first request. Records the conditional
+    /// headers each request carried.
+    async fn vendor() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>, Option<String>)>>>,
+    ) {
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::IntoResponse;
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+        let seen: Seen = Default::default();
+        let record = |seen: &Seen, path: &str, headers: &HeaderMap| {
+            let get = |name: header::HeaderName| {
+                headers.get(name).map(|v| v.to_str().unwrap().to_string())
+            };
+            let mut seen = seen.lock().unwrap();
+            seen.push((
+                path.to_string(),
+                get(header::IF_NONE_MATCH),
+                get(header::IF_MODIFIED_SINCE),
+            ));
+            seen.len()
+        };
+        let etag_seen = seen.clone();
+        let plain_seen = seen.clone();
+        let app = axum::Router::new()
+            .route(
+                "/etag",
+                axum::routing::get(move |headers: HeaderMap| async move {
+                    record(&etag_seen, "/etag", &headers);
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .is_some_and(|v| v == "\"v1\"")
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    (
+                        [
+                            (header::CONTENT_TYPE, "image/png"),
+                            (header::ETAG, "\"v1\""),
+                            (header::LAST_MODIFIED, "Sun, 04 Oct 2026 22:09:53 GMT"),
+                        ],
+                        "PNG v1",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/plain",
+                axum::routing::get(move |headers: HeaderMap| async move {
+                    let n = record(&plain_seen, "/plain", &headers);
+                    let body = if n == 1 { "PNG one" } else { "PNG two" };
+                    ([(header::CONTENT_TYPE, "image/png")], body).into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_vendor_with_validators_is_asked_whether_the_ticket_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::in_dir(tmp.path().to_path_buf());
+        let client = client().unwrap();
+        let refresh = Refresh::default();
+        let (server, seen) = vendor().await;
+        let linked = Linked {
+            url: format!("{server}/etag"),
+            departs: at("2027-02-01T08:00:00Z"),
+        };
+        let first = at("2027-01-01T08:00:00Z");
+        let mut tally = Tally::default();
+
+        update(&cache, &client, &refresh, &linked, first, &mut tally).await;
+        // A week on, past the refresh interval: asked with the validators,
+        // and the 304 keeps the copy but counts as checked.
+        let later = first + chrono::TimeDelta::days(7);
+        update(&cache, &client, &refresh, &linked, later, &mut tally).await;
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("/etag".to_string(), None, None),
+                (
+                    "/etag".to_string(),
+                    Some("\"v1\"".to_string()),
+                    Some("Sun, 04 Oct 2026 22:09:53 GMT".to_string())
+                ),
+            ]
+        );
+        assert_eq!(
+            tally,
+            Tally {
+                fetched: 1,
+                unchanged: 1,
+                changed: 0,
+                failed: 0
+            }
+        );
+        let cached = cache.get(&linked.url).unwrap();
+        assert_eq!(cached.fetched_at, later);
+        assert_eq!(std::fs::read(cached.path).unwrap(), b"PNG v1");
+    }
+
+    #[tokio::test]
+    async fn a_vendor_without_validators_is_fetched_again_and_compared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::in_dir(tmp.path().to_path_buf());
+        let client = client().unwrap();
+        let refresh = Refresh::default();
+        let (server, seen) = vendor().await;
+        let linked = Linked {
+            url: format!("{server}/plain"),
+            departs: at("2027-02-01T08:00:00Z"),
+        };
+        let first = at("2027-01-01T08:00:00Z");
+        let mut tally = Tally::default();
+
+        update(&cache, &client, &refresh, &linked, first, &mut tally).await;
+        let later = first + chrono::TimeDelta::days(7);
+        update(&cache, &client, &refresh, &linked, later, &mut tally).await;
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("/plain".to_string(), None, None),
+                ("/plain".to_string(), None, None)
+            ]
+        );
+        assert_eq!(
+            tally,
+            Tally {
+                fetched: 2,
+                unchanged: 0,
+                changed: 1,
+                failed: 0
+            }
+        );
+        let cached = cache.get(&linked.url).unwrap();
+        assert_eq!(std::fs::read(cached.path).unwrap(), b"PNG two");
     }
 }
