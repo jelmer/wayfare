@@ -300,6 +300,90 @@ async fn a_map_for_a_missing_trip_is_not_found() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// A boarding pass for the outbound KLM flight in [`fixture`].
+fn boarding_pass(root: &Path) {
+    write(
+        root,
+        "tickets/2026/klm-kl1023-2026-05-14.meta.json",
+        br#"{"slug":"klm-kl1023-2026-05-14","file":"klm-kl1023-2026-05-14.pdf",
+            "contentType":"application/pdf","reservationNumber":"XK9P2R",
+            "underName":"Jelmer Vernooij","provider":"KLM"}"#,
+    );
+    write(
+        root,
+        "tickets/2026/klm-kl1023-2026-05-14.pdf",
+        b"%PDF-1.4 boarding pass",
+    );
+}
+
+#[tokio::test]
+async fn reservations_list_the_tickets_of_their_leg() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    boarding_pass(tmp.path());
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let tickets: Vec<(&str, &serde_json::Value)> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["source"].as_str().unwrap(), &r["tickets"]))
+        .collect();
+    // The slug names the outbound flight, so the return leg of the
+    // same booking doesn't get it.
+    assert_eq!(
+        tickets,
+        vec![
+            ("2026/hotel-alegria-h-55120.json", &serde_json::Value::Null),
+            (
+                "2026/klm-xk9p2r-2026-05-14.json",
+                &serde_json::json!([{
+                    "slug": "klm-kl1023-2026-05-14",
+                    "content_type": "application/pdf",
+                    "under_name": "Jelmer Vernooij",
+                    "provider": "KLM",
+                }])
+            ),
+            ("2026/klm-xk9p2r-2026-05-17.json", &serde_json::Value::Null),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_ticket_is_served_in_its_own_type() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    boarding_pass(tmp.path());
+
+    let response = app(tmp.path())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/tickets/klm-kl1023-2026-05-14")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/pdf");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"%PDF-1.4 boarding pass");
+}
+
+#[tokio::test]
+async fn a_missing_ticket_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    boarding_pass(tmp.path());
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/tickets/nope").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(value["error"], "no such ticket: nope");
+}
+
 #[tokio::test]
 async fn merging_folds_trips_into_the_first() {
     let tmp = tempfile::tempdir().unwrap();
