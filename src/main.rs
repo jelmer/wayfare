@@ -274,10 +274,11 @@ fn main() -> Result<()> {
             }
             if config.ticket_images.enabled {
                 let client = wayfare::ticket_image::client()?;
+                let refresh = config.ticket_images.refresh()?;
                 let cache = state.ticket_images.clone();
                 let reservations_dir = config.reservations_dir.clone();
                 runtime.spawn(async move {
-                    warm_ticket_images(client, cache, reservations_dir).await;
+                    warm_ticket_images(client, cache, refresh, reservations_dir).await;
                 });
             }
             runtime.block_on(serve(state, &listen, socket_mode))
@@ -330,23 +331,30 @@ async fn warm_geocode_cache(
     wayfare::geocode::warm(&cache, &client, places).await;
 }
 
-/// Fetch the tickets bookings link to, now and then hourly so ones
-/// from new mail follow. Like the geocode warm-up, problems are logged
-/// and the server carries on without them.
+/// Fetch the tickets bookings link to, now and then as often as the
+/// shortest refresh interval, so ones from new mail follow and the
+/// ones due a refresh get it. Like the geocode warm-up, problems are
+/// logged and the server carries on without them.
 async fn warm_ticket_images(
     client: reqwest::Client,
     cache: wayfare::ticket_image::Cache,
+    refresh: wayfare::ticket_image::Refresh,
     reservations_dir: Option<PathBuf>,
 ) {
+    let period = refresh
+        .min
+        .to_std()
+        .expect("Refresh::new keeps the minimum positive");
     loop {
         match wayfare::store::scan(reservations_dir.as_deref(), None) {
             Ok(scan) => {
-                let urls = wayfare::ticket_image::still_needed(scan.segments(), chrono::Utc::now());
-                wayfare::ticket_image::warm(&cache, &client, urls).await;
+                let wanted =
+                    wayfare::ticket_image::still_needed(scan.segments(), chrono::Utc::now());
+                wayfare::ticket_image::warm(&cache, &client, &refresh, wanted).await;
             }
             Err(err) => tracing::warn!("ticket image warm-up skipped, scan failed: {err:#}"),
         }
-        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        tokio::time::sleep(period).await;
     }
 }
 

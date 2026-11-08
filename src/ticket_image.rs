@@ -11,13 +11,15 @@
 //!
 //! Vendors send no validators (Eurostar's barcodes come without
 //! `ETag` or `Last-Modified`), so to notice a ticket changing behind
-//! the same link, a cached copy is fetched again once a day until its
-//! journey is over, and replaced when the bytes differ.
+//! the same link, a cached copy is fetched again until its journey is
+//! over, and replaced when the bytes differ. How often follows how far
+//! off the journey is: see [`Refresh`].
 //!
 //! Each entry is the body under its slug, with a `<slug>.json` naming
 //! the URL, content type and when it was fetched. A failed fetch leaves
-//! a `<slug>.failed`, so a dead link is retried daily rather than on
-//! every pass; a copy fetched earlier is kept meanwhile.
+//! a `<slug>.failed`, so a dead link waits as long as a refresh would
+//! rather than being tried on every pass; a copy fetched earlier is
+//! kept meanwhile.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -43,11 +45,49 @@ const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// delayed train, a ticket check on arrival.
 const GRACE: chrono::TimeDelta = chrono::TimeDelta::days(1);
 
-/// How long a cached copy is trusted before it is fetched again.
-const REFRESH_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(1);
+/// How long a cached copy is trusted before it is fetched again: a
+/// tenth of the time until the journey, between `min` and `max`. With
+/// the defaults a trip three months off is checked weekly, one three
+/// weeks off every two days or so, and the last ten hours hourly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refresh {
+    pub min: chrono::TimeDelta,
+    pub max: chrono::TimeDelta,
+}
 
-/// How long a failed fetch is left before trying again.
-const RETRY_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(1);
+impl Default for Refresh {
+    fn default() -> Self {
+        Refresh {
+            min: chrono::TimeDelta::hours(1),
+            max: chrono::TimeDelta::days(7),
+        }
+    }
+}
+
+impl Refresh {
+    pub fn new(min: chrono::TimeDelta, max: chrono::TimeDelta) -> Result<Self> {
+        if min <= chrono::TimeDelta::zero() {
+            bail!("the minimum refresh interval must be positive");
+        }
+        if min > max {
+            bail!("the minimum refresh interval is longer than the maximum");
+        }
+        Ok(Refresh { min, max })
+    }
+
+    /// How long to wait between fetches of a ticket for a journey that
+    /// leaves at `departs`. Once it has left, the minimum.
+    pub fn interval(&self, departs: DateTime<Utc>, now: DateTime<Utc>) -> chrono::TimeDelta {
+        ((departs - now) / 10).clamp(self.min, self.max)
+    }
+}
+
+/// A linked ticket worth having, and when its journey leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Linked {
+    pub url: String,
+    pub departs: DateTime<Utc>,
+}
 
 /// The slug a linked ticket is served under. Derived from the URL, so
 /// it is stable across restarts and can't collide with the slugs of
@@ -140,14 +180,14 @@ impl Cache {
         }
     }
 
-    fn failed_recently(&self, url: &str, now: DateTime<Utc>) -> bool {
+    fn failed_recently(&self, url: &str, now: DateTime<Utc>, wait: chrono::TimeDelta) -> bool {
         let Some(dir) = &self.dir else { return false };
         let path = dir.join(format!("{}.failed", slug(url)));
         let Ok(body) = std::fs::read_to_string(&path) else {
             return false;
         };
         match serde_json::from_str::<Failure>(&body) {
-            Ok(f) => f.url == url && now - f.at < RETRY_AFTER,
+            Ok(f) => f.url == url && now - f.at < wait,
             Err(_) => false,
         }
     }
@@ -280,20 +320,26 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>)>
 pub fn still_needed<'a>(
     segments: impl IntoIterator<Item = &'a crate::model::Segment>,
     now: DateTime<Utc>,
-) -> Vec<String> {
-    let mut urls: Vec<String> = Vec::new();
+) -> Vec<Linked> {
+    let mut wanted: Vec<Linked> = Vec::new();
     for segment in segments {
         let ends = segment.end.unwrap_or(segment.start).instant();
         if segment.cancelled || ends + GRACE < now {
             continue;
         }
+        let departs = segment.start.instant();
         for url in &segment.ticket_urls {
-            if !urls.contains(url) {
-                urls.push(url.clone());
+            // A ticket on several legs is wanted by the first of them.
+            match wanted.iter_mut().find(|l| &l.url == url) {
+                Some(l) => l.departs = l.departs.min(departs),
+                None => wanted.push(Linked {
+                    url: url.clone(),
+                    departs,
+                }),
             }
         }
     }
-    urls
+    wanted
 }
 
 /// What to do about a URL on this pass.
@@ -304,42 +350,50 @@ enum Due {
     Wait,
 }
 
-fn due(cache: &Cache, url: &str, now: DateTime<Utc>) -> Due {
-    if cache.failed_recently(url, now) {
+fn due(cache: &Cache, linked: &Linked, refresh: &Refresh, now: DateTime<Utc>) -> Due {
+    let wait = refresh.interval(linked.departs, now);
+    if cache.failed_recently(&linked.url, now, wait) {
         return Due::Wait;
     }
-    match cache.get(url) {
+    match cache.get(&linked.url) {
         None => Due::Fetch,
-        Some(cached) if now - cached.fetched_at >= REFRESH_AFTER => Due::Refresh,
+        Some(cached) if now - cached.fetched_at >= wait => Due::Refresh,
         Some(_) => Due::Wait,
     }
 }
 
-/// Fetch every URL not cached yet, and fetch again those cached more
-/// than a day ago, one at a time. A failure is logged and recorded, and
-/// doesn't stop the walk or drop the copy already there.
-pub async fn warm(cache: &Cache, client: &reqwest::Client, urls: impl IntoIterator<Item = String>) {
+/// Fetch every ticket not cached yet, and fetch again those whose
+/// [`Refresh`] interval has passed, one at a time. A failure is logged
+/// and recorded, and doesn't stop the walk or drop the copy already
+/// there.
+pub async fn warm(
+    cache: &Cache,
+    client: &reqwest::Client,
+    refresh: &Refresh,
+    wanted: impl IntoIterator<Item = Linked>,
+) {
     let (mut fetched, mut changed, mut failed) = (0usize, 0usize, 0usize);
-    for url in urls {
-        let due = due(cache, &url, Utc::now());
+    for linked in wanted {
+        let url = linked.url.as_str();
+        let due = due(cache, &linked, refresh, Utc::now());
         if due == Due::Wait {
             continue;
         }
-        match fetch(client, &url).await {
+        match fetch(client, url).await {
             Ok((content_type, body)) => {
-                if due == Due::Refresh && cache.differs(&url, &content_type, &body) {
+                if due == Due::Refresh && cache.differs(url, &content_type, &body) {
                     changed += 1;
-                    tracing::info!(slug = slug(&url), "linked ticket changed");
+                    tracing::info!(slug = slug(url), "linked ticket changed");
                 }
-                match cache.store(&url, &content_type, &body) {
+                match cache.store(url, &content_type, &body) {
                     Ok(_) => fetched += 1,
                     Err(err) => tracing::warn!("caching ticket image: {err:#}"),
                 }
             }
             Err(err) => {
                 failed += 1;
-                tracing::warn!(slug = slug(&url), "fetching ticket image: {err:#}");
-                if let Err(err) = cache.record_failure(&url, &format!("{err:#}"), Utc::now()) {
+                tracing::warn!(slug = slug(url), "fetching ticket image: {err:#}");
+                if let Err(err) = cache.record_failure(url, &format!("{err:#}"), Utc::now()) {
                     tracing::warn!("recording ticket image failure: {err:#}");
                 }
             }
@@ -387,18 +441,19 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_is_retried_after_a_day() {
+    fn a_failure_waits_before_another_try() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::in_dir(tmp.path().to_path_buf());
         let url = "https://ticket.example/barcode/gone";
         let at = Utc::now();
+        let day = chrono::TimeDelta::days(1);
         cache.record_failure(url, "404", at).unwrap();
 
-        assert!(cache.failed_recently(url, at + chrono::TimeDelta::hours(23)));
-        assert!(!cache.failed_recently(url, at + chrono::TimeDelta::hours(25)));
+        assert!(cache.failed_recently(url, at + chrono::TimeDelta::hours(23), day));
+        assert!(!cache.failed_recently(url, at + chrono::TimeDelta::hours(25), day));
         // A later success clears it.
         cache.store(url, "image/png", b"PNG").unwrap();
-        assert!(!cache.failed_recently(url, at));
+        assert!(!cache.failed_recently(url, at, day));
     }
 
     #[test]
@@ -445,37 +500,82 @@ mod tests {
             leg("2026-11-20T18:04:00+01:00", None, "https://t.example/soon"),
         ];
 
+        let urls: Vec<String> = still_needed(&legs, now)
+            .iter()
+            .map(|l| l.url.clone())
+            .collect();
+        assert_eq!(urls, ["https://t.example/today", "https://t.example/soon"]);
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn refreshes_come_closer_together_as_the_journey_nears() {
+        let refresh = Refresh::default();
+        let departs = at("2027-02-01T08:00:00Z");
+        let interval = |now: &str| refresh.interval(departs, at(now));
+        // Months off: the weekly maximum.
+        assert_eq!(interval("2026-11-01T08:00:00Z"), chrono::TimeDelta::days(7));
+        // Twenty days off: every two days.
+        assert_eq!(interval("2027-01-12T08:00:00Z"), chrono::TimeDelta::days(2));
+        // Two days off: every 4.8 hours.
         assert_eq!(
-            still_needed(&legs, now),
-            vec![
-                "https://t.example/today".to_string(),
-                "https://t.example/soon".to_string()
-            ]
+            interval("2027-01-30T08:00:00Z"),
+            chrono::TimeDelta::minutes(288)
+        );
+        // The last hours, and once it has left: the hourly minimum.
+        assert_eq!(
+            interval("2027-02-01T05:00:00Z"),
+            chrono::TimeDelta::hours(1)
+        );
+        assert_eq!(
+            interval("2027-02-01T10:00:00Z"),
+            chrono::TimeDelta::hours(1)
         );
     }
 
     #[test]
-    fn a_cached_copy_is_refreshed_daily_and_kept_through_failures() {
+    fn the_bounds_must_make_sense() {
+        let hour = chrono::TimeDelta::hours(1);
+        assert!(Refresh::new(hour, hour).is_ok());
+        assert!(Refresh::new(hour * 2, hour).is_err());
+        assert!(Refresh::new(chrono::TimeDelta::zero(), hour).is_err());
+    }
+
+    #[test]
+    fn a_cached_copy_is_refreshed_and_kept_through_failures() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::in_dir(tmp.path().to_path_buf());
-        let url = "https://ticket.example/barcode/A";
-        let at = "2026-11-08T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        assert_eq!(due(&cache, url, at), Due::Fetch);
+        let refresh = Refresh::default();
+        // Twenty days off, so a refresh every two days at first, and a
+        // little more often as the days pass.
+        let linked = Linked {
+            url: "https://ticket.example/barcode/A".to_string(),
+            departs: at("2027-01-21T12:00:00Z"),
+        };
+        let url = linked.url.as_str();
+        let now = at("2027-01-01T12:00:00Z");
+        assert_eq!(due(&cache, &linked, &refresh, now), Due::Fetch);
 
-        cache.store_at(url, "image/png", b"one", at).unwrap();
-        assert_eq!(
-            due(&cache, url, at + chrono::TimeDelta::hours(23)),
-            Due::Wait
-        );
-        let next_day = at + chrono::TimeDelta::hours(25);
-        assert_eq!(due(&cache, url, next_day), Due::Refresh);
+        cache.store_at(url, "image/png", b"one", now).unwrap();
+        let soon = now + chrono::TimeDelta::hours(40);
+        assert_eq!(due(&cache, &linked, &refresh, soon), Due::Wait);
+        let later = now + chrono::TimeDelta::hours(49);
+        assert_eq!(due(&cache, &linked, &refresh, later), Due::Refresh);
         assert!(!cache.differs(url, "image/png", b"one"));
         assert!(cache.differs(url, "image/png", b"two"));
 
-        // A refresh that fails keeps the copy and waits a day.
-        cache.record_failure(url, "503", next_day).unwrap();
+        // A refresh that fails keeps the copy and waits its interval.
+        cache.record_failure(url, "503", later).unwrap();
         assert_eq!(
-            due(&cache, url, next_day + chrono::TimeDelta::hours(1)),
+            due(
+                &cache,
+                &linked,
+                &refresh,
+                later + chrono::TimeDelta::hours(1)
+            ),
             Due::Wait
         );
         assert_eq!(std::fs::read(cache.get(url).unwrap().path).unwrap(), b"one");

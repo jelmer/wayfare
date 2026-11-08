@@ -1086,7 +1086,10 @@ async fn linked_tickets_are_served_once_fetched() {
     );
 
     let client = wayfare::ticket_image::client().unwrap();
-    wayfare::ticket_image::warm(&cache, &client, [barcode.clone(), page.clone()]).await;
+    let departs = "2026-10-15T17:04:00Z".parse().unwrap();
+    let wanted =
+        [barcode.clone(), page.clone()].map(|url| wayfare::ticket_image::Linked { url, departs });
+    wayfare::ticket_image::warm(&cache, &client, &Default::default(), wanted).await;
 
     // The image is now a ticket; the HTML page wasn't one, so it stays
     // a link.
@@ -1114,7 +1117,11 @@ async fn a_failed_fetch_keeps_the_link_out_of_the_error() {
     let cache = wayfare::ticket_image::Cache::in_dir(tmp.path().to_path_buf());
     let client = wayfare::ticket_image::client().unwrap();
 
-    wayfare::ticket_image::warm(&cache, &client, [url.clone()]).await;
+    let wanted = wayfare::ticket_image::Linked {
+        url: url.clone(),
+        departs: "2026-10-15T17:04:00Z".parse().unwrap(),
+    };
+    wayfare::ticket_image::warm(&cache, &client, &Default::default(), [wanted]).await;
 
     assert_eq!(cache.get(&url), None);
     let failed = fs::read_to_string(
