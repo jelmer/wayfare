@@ -35,7 +35,8 @@ use utoipa_axum::routes;
 use crate::edit::{self, Fields};
 use crate::model::{Action, Barcode, Money, Place, Seat, Segment};
 use crate::stats::{Totals, Travelled};
-use crate::store::Reservations;
+use crate::store::{Reservations, Ticket};
+use crate::trip::Trip;
 use crate::trips::{Store, StoredTrip};
 use crate::web::AppState;
 
@@ -59,6 +60,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .routes(routes!(trip_ical))
         .routes(routes!(trip_map))
         .routes(routes!(merge_trips))
+        .routes(routes!(get_ticket))
         .routes(routes!(add_reservation_to_trip))
         .routes(routes!(remove_reservation_from_trip))
         .routes(routes!(stats))
@@ -863,14 +865,19 @@ struct ApiReservation {
     num_adults: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     num_rooms: Option<u32>,
+    /// Tickets for this leg. A return booking's tickets are split
+    /// between its legs when their slugs say which is which, and
+    /// shown on every leg when they don't.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tickets: Vec<ApiTicket>,
 }
 
 impl ApiReservation {
-    fn new(segment: &Segment, trip: &str) -> Self {
+    fn new(segment: &Segment, trip: &Trip) -> Self {
         ApiReservation {
             source: segment.source.clone(),
             kind: segment.kind.as_str(),
-            trip: trip.to_string(),
+            trip: trip.id.clone(),
             summary: segment.summary(),
             provider: segment.provider.clone(),
             reservation_number: segment.reservation_number.clone(),
@@ -898,8 +905,78 @@ impl ApiReservation {
             price: segment.price.as_ref().map(ApiMoney::from),
             num_adults: segment.num_adults,
             num_rooms: segment.num_rooms,
+            tickets: trip
+                .tickets_for(segment)
+                .into_iter()
+                .map(ApiTicket::from)
+                .collect(),
         }
     }
+}
+
+/// A ticket mailsift filed for a booking: a boarding pass, a rail
+/// ticket, an event e-ticket. The file itself is at
+/// `/api/v1/tickets/:slug`.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiTicket {
+    slug: String,
+    content_type: String,
+    /// Who the ticket is for, when its sidecar says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    under_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+}
+
+impl From<&Ticket> for ApiTicket {
+    fn from(t: &Ticket) -> Self {
+        ApiTicket {
+            slug: t.slug.clone(),
+            content_type: t.content_type.clone(),
+            under_name: t.under_name.clone(),
+            provider: t.provider.clone(),
+        }
+    }
+}
+
+/// Serve a ticket's file, as the web UI's `/ticket/:slug` does.
+///
+/// The slug is looked up against the scan rather than joined onto the
+/// tickets directory, so a request can only ever reach a file mailsift
+/// actually filed.
+#[utoipa::path(
+    get,
+    path = "/api/v1/tickets/{slug}",
+    params(
+        ("slug" = String, Path, description = "Ticket slug, from a reservation's `tickets`"),
+    ),
+    responses(
+        (status = 200, description = "The ticket, in its own content type"),
+        (status = 404, description = "No such ticket", body = ApiErrorBody),
+    ),
+    tag = "reservations",
+)]
+async fn get_ticket(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let scan = crate::store::scan(
+        state.reservations_dir.as_deref(),
+        state.tickets_dir.as_deref(),
+    )?;
+    let ticket = scan
+        .tickets
+        .into_iter()
+        .find(|t| t.slug == slug)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no such ticket: {slug}")))?;
+    // A sidecar whose blob has gone is a ticket that isn't there.
+    let body = std::fs::read(&ticket.path).map_err(|e| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no such ticket: {slug}: {}: {e}", ticket.path.display()),
+        )
+    })?;
+    Ok(([(header::CONTENT_TYPE, ticket.content_type)], body).into_response())
 }
 
 /// Every reservation across every trip, optionally narrowed to those
@@ -929,7 +1006,7 @@ async fn list_reservations(
         .flat_map(|trip| {
             trip.segments
                 .iter()
-                .map(move |segment| ApiReservation::new(segment, &trip.id))
+                .map(move |segment| ApiReservation::new(segment, trip))
         })
         .filter(|r| range.overlaps(r.start_date, r.end_date))
         .collect();
