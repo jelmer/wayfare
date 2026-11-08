@@ -224,6 +224,9 @@ background, and again hourly for new mail, keeping them under
 `$XDG_CACHE_HOME/wayfare/ticket-images`. A fetched ticket is listed and
 served like one mailsift filed; until then it is shown as a link. Only
 PDFs and images are kept, and a link that fails is retried a day later.
+Vendors send no `ETag` or `Last-Modified`, so to notice a ticket
+changing behind the same link, a cached copy is fetched again daily
+and replaced if it differs.
 Only journeys that haven't finished (give or take a day) are fetched
 for: once a journey has been made its ticket is no use, so a link not
 fetched by then stays a link, while a copy already cached is kept.

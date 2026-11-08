@@ -9,9 +9,15 @@
 //! cached image is then listed and served like a ticket mailsift
 //! filed; one not fetched yet is shown as a link.
 //!
+//! Vendors send no validators (Eurostar's barcodes come without
+//! `ETag` or `Last-Modified`), so to notice a ticket changing behind
+//! the same link, a cached copy is fetched again once a day until its
+//! journey is over, and replaced when the bytes differ.
+//!
 //! Each entry is the body under its slug, with a `<slug>.json` naming
-//! the URL and content type. A failed fetch leaves a `<slug>.failed`
-//! instead, so a dead link is retried daily rather than on every pass.
+//! the URL, content type and when it was fetched. A failed fetch leaves
+//! a `<slug>.failed`, so a dead link is retried daily rather than on
+//! every pass; a copy fetched earlier is kept meanwhile.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -37,6 +43,9 @@ const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// delayed train, a ticket check on arrival.
 const GRACE: chrono::TimeDelta = chrono::TimeDelta::days(1);
 
+/// How long a cached copy is trusted before it is fetched again.
+const REFRESH_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(1);
+
 /// How long a failed fetch is left before trying again.
 const RETRY_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(1);
 
@@ -55,12 +64,14 @@ pub struct Cached {
     pub slug: String,
     pub content_type: String,
     pub path: PathBuf,
+    pub fetched_at: DateTime<Utc>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Meta {
     url: String,
     content_type: String,
+    fetched_at: DateTime<Utc>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,6 +124,7 @@ impl Cache {
             slug: slug.to_string(),
             content_type: meta.content_type,
             path,
+            fetched_at: meta.fetched_at,
         })
     }
 
@@ -140,8 +152,18 @@ impl Cache {
         }
     }
 
-    /// Keep `body` as the ticket at `url`.
+    /// Keep `body` as the ticket at `url`, fetched now.
     pub fn store(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Cached> {
+        self.store_at(url, content_type, body, Utc::now())
+    }
+
+    fn store_at(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        fetched_at: DateTime<Utc>,
+    ) -> Result<Cached> {
         let dir = self.dir.as_ref().context("no ticket image cache")?;
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let slug = slug(url);
@@ -150,6 +172,7 @@ impl Cache {
         let meta = serde_json::to_vec(&Meta {
             url: url.to_string(),
             content_type: content_type.to_string(),
+            fetched_at,
         })?;
         write_atomic(&dir.join(format!("{slug}.json")), &meta)?;
         let failed = dir.join(format!("{slug}.failed"));
@@ -162,7 +185,19 @@ impl Cache {
             slug,
             content_type: content_type.to_string(),
             path,
+            fetched_at,
         })
+    }
+
+    /// Whether a fresh fetch differs from the copy kept for `url`.
+    fn differs(&self, url: &str, content_type: &str, body: &[u8]) -> bool {
+        match self.get(url) {
+            Some(cached) => {
+                cached.content_type != content_type
+                    || std::fs::read(&cached.path).map_or(true, |old| old != body)
+            }
+            None => true,
+        }
     }
 
     fn record_failure(&self, url: &str, error: &str, now: DateTime<Utc>) -> Result<()> {
@@ -261,19 +296,46 @@ pub fn still_needed<'a>(
     urls
 }
 
-/// Fetch every URL not cached yet, one at a time. A failure is logged
-/// and recorded, and doesn't stop the walk.
+/// What to do about a URL on this pass.
+#[derive(Debug, PartialEq, Eq)]
+enum Due {
+    Fetch,
+    Refresh,
+    Wait,
+}
+
+fn due(cache: &Cache, url: &str, now: DateTime<Utc>) -> Due {
+    if cache.failed_recently(url, now) {
+        return Due::Wait;
+    }
+    match cache.get(url) {
+        None => Due::Fetch,
+        Some(cached) if now - cached.fetched_at >= REFRESH_AFTER => Due::Refresh,
+        Some(_) => Due::Wait,
+    }
+}
+
+/// Fetch every URL not cached yet, and fetch again those cached more
+/// than a day ago, one at a time. A failure is logged and recorded, and
+/// doesn't stop the walk or drop the copy already there.
 pub async fn warm(cache: &Cache, client: &reqwest::Client, urls: impl IntoIterator<Item = String>) {
-    let (mut fetched, mut failed) = (0usize, 0usize);
+    let (mut fetched, mut changed, mut failed) = (0usize, 0usize, 0usize);
     for url in urls {
-        if cache.get(&url).is_some() || cache.failed_recently(&url, Utc::now()) {
+        let due = due(cache, &url, Utc::now());
+        if due == Due::Wait {
             continue;
         }
         match fetch(client, &url).await {
-            Ok((content_type, body)) => match cache.store(&url, &content_type, &body) {
-                Ok(_) => fetched += 1,
-                Err(err) => tracing::warn!("caching ticket image: {err:#}"),
-            },
+            Ok((content_type, body)) => {
+                if due == Due::Refresh && cache.differs(&url, &content_type, &body) {
+                    changed += 1;
+                    tracing::info!(slug = slug(&url), "linked ticket changed");
+                }
+                match cache.store(&url, &content_type, &body) {
+                    Ok(_) => fetched += 1,
+                    Err(err) => tracing::warn!("caching ticket image: {err:#}"),
+                }
+            }
             Err(err) => {
                 failed += 1;
                 tracing::warn!(slug = slug(&url), "fetching ticket image: {err:#}");
@@ -284,7 +346,7 @@ pub async fn warm(cache: &Cache, client: &reqwest::Client, urls: impl IntoIterat
         }
     }
     if fetched + failed > 0 {
-        tracing::info!(fetched, failed, "ticket images warmed");
+        tracing::info!(fetched, changed, failed, "ticket images warmed");
     }
 }
 
@@ -390,5 +452,32 @@ mod tests {
                 "https://t.example/soon".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn a_cached_copy_is_refreshed_daily_and_kept_through_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::in_dir(tmp.path().to_path_buf());
+        let url = "https://ticket.example/barcode/A";
+        let at = "2026-11-08T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(due(&cache, url, at), Due::Fetch);
+
+        cache.store_at(url, "image/png", b"one", at).unwrap();
+        assert_eq!(
+            due(&cache, url, at + chrono::TimeDelta::hours(23)),
+            Due::Wait
+        );
+        let next_day = at + chrono::TimeDelta::hours(25);
+        assert_eq!(due(&cache, url, next_day), Due::Refresh);
+        assert!(!cache.differs(url, "image/png", b"one"));
+        assert!(cache.differs(url, "image/png", b"two"));
+
+        // A refresh that fails keeps the copy and waits a day.
+        cache.record_failure(url, "503", next_day).unwrap();
+        assert_eq!(
+            due(&cache, url, next_day + chrono::TimeDelta::hours(1)),
+            Due::Wait
+        );
+        assert_eq!(std::fs::read(cache.get(url).unwrap().path).unwrap(), b"one");
     }
 }
