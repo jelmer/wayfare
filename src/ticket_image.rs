@@ -3,8 +3,9 @@
 //! Some vendors put the ticket itself behind a URL: Eurostar's ticket
 //! mails show each passenger's barcode as an image on their server,
 //! which mailsift records as the ticket's `ticketToken`. A link needs a
-//! connection at the gate, so a background task fetches each one once
-//! and keeps it under `$XDG_CACHE_HOME/wayfare/ticket-images`. A
+//! connection at the gate, so a background task fetches each one once,
+//! for journeys still to be made, and keeps it under
+//! `$XDG_CACHE_HOME/wayfare/ticket-images`. A
 //! cached image is then listed and served like a ticket mailsift
 //! filed; one not fetched yet is shown as a link.
 //!
@@ -31,6 +32,10 @@ const ACCEPTED: &[&str] = &[
 
 /// No ticket comes near this; anything larger is not one.
 const MAX_BYTES: usize = 5 * 1024 * 1024;
+
+/// How long after a journey its ticket might still be wanted: a
+/// delayed train, a ticket check on arrival.
+const GRACE: chrono::TimeDelta = chrono::TimeDelta::days(1);
 
 /// How long a failed fetch is left before trying again.
 const RETRY_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(1);
@@ -233,6 +238,29 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>)>
     Ok((content_type, body.to_vec()))
 }
 
+/// The linked tickets worth fetching: those of journeys that haven't
+/// finished yet. A ticket for a journey already made is no use, so a
+/// link not fetched in time stays a link, and a failed one is no
+/// longer retried. Copies already cached are kept either way.
+pub fn still_needed<'a>(
+    segments: impl IntoIterator<Item = &'a crate::model::Segment>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for segment in segments {
+        let ends = segment.end.unwrap_or(segment.start).instant();
+        if segment.cancelled || ends + GRACE < now {
+            continue;
+        }
+        for url in &segment.ticket_urls {
+            if !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
+    }
+    urls
+}
+
 /// Fetch every URL not cached yet, one at a time. A failure is logged
 /// and recorded, and doesn't stop the walk.
 pub async fn warm(cache: &Cache, client: &reqwest::Client, urls: impl IntoIterator<Item = String>) {
@@ -319,6 +347,48 @@ mod tests {
             cache
                 .store("https://ticket.example/a", "image/png", b"x")
                 .is_err()
+        );
+    }
+
+    fn leg(start: &str, end: Option<&str>, url: &str) -> crate::model::Segment {
+        let doc = serde_json::json!({
+            "@type": "TrainReservation",
+            "reservedTicket": {"@type": "Ticket", "ticketToken": url},
+            "reservationFor": {
+                "@type": "TrainTrip",
+                "departureStation": {"name": "Alpha"},
+                "arrivalStation": {"name": "Beta"},
+                "departureTime": start,
+                "arrivalTime": end,
+            },
+        });
+        crate::model::parse(&doc).pop().expect("a segment")
+    }
+
+    #[test]
+    fn only_journeys_not_yet_made_are_fetched() {
+        let now = "2026-11-08T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let legs = [
+            leg(
+                "2026-10-15T18:04:00+01:00",
+                Some("2026-10-15T22:32:00+01:00"),
+                "https://t.example/past",
+            ),
+            // Arrived this morning: still within the day's grace.
+            leg(
+                "2026-11-08T06:00:00+01:00",
+                Some("2026-11-08T09:00:00+01:00"),
+                "https://t.example/today",
+            ),
+            leg("2026-11-20T18:04:00+01:00", None, "https://t.example/soon"),
+        ];
+
+        assert_eq!(
+            still_needed(&legs, now),
+            vec![
+                "https://t.example/today".to_string(),
+                "https://t.example/soon".to_string()
+            ]
         );
     }
 }

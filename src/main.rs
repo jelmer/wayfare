@@ -341,10 +341,7 @@ async fn warm_ticket_images(
     loop {
         match wayfare::store::scan(reservations_dir.as_deref(), None) {
             Ok(scan) => {
-                let urls: Vec<String> = scan
-                    .segments()
-                    .flat_map(|s| s.ticket_urls.iter().cloned())
-                    .collect();
+                let urls = wayfare::ticket_image::still_needed(scan.segments(), chrono::Utc::now());
                 wayfare::ticket_image::warm(&cache, &client, urls).await;
             }
             Err(err) => tracing::warn!("ticket image warm-up skipped, scan failed: {err:#}"),
