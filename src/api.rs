@@ -58,6 +58,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .routes(routes!(get_trip, put_trip, delete_trip))
         .routes(routes!(trip_ical))
         .routes(routes!(trip_map))
+        .routes(routes!(merge_trips))
         .routes(routes!(add_reservation_to_trip))
         .routes(routes!(remove_reservation_from_trip))
         .routes(routes!(stats))
@@ -455,6 +456,63 @@ async fn trip_ical(
         body,
     )
         .into_response())
+}
+
+#[derive(Deserialize, ToSchema)]
+struct MergeBody {
+    /// Trips to fold into the one in the URL. Each is deleted once its
+    /// reservations have moved.
+    from: Vec<String>,
+    /// A name for the merged trip; it keeps its own when absent.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Combine trips into the one in the URL, which keeps its id so any
+/// link to it still works. Its dates widen to cover the merged trips
+/// and their destinations are added to its own.
+#[utoipa::path(
+    post,
+    path = "/api/v1/trips/{id}/merge",
+    params(
+        ("id" = String, Path, description = "Trip to merge the others into"),
+    ),
+    request_body = MergeBody,
+    responses(
+        (status = 200, description = "The merged trip", body = ApiTrip),
+        (status = 400, description = "Nothing to merge, or a trip named twice", body = ApiErrorBody),
+        (status = 404, description = "No such trip", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
+async fn merge_trips(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<MergeBody>,
+) -> Result<Json<ApiTrip>, ApiError> {
+    require_trips(&state)?;
+    if body.from.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "no trips to merge".to_string(),
+        ));
+    }
+    let mut ids = vec![id.clone()];
+    for from in body.from {
+        if ids.contains(&from) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("trip {from} named more than once"),
+            ));
+        }
+        ids.push(from);
+    }
+    let (mut store, trips) = state.view().await?;
+    edit::merge(&mut store, &trips, &ids, body.name.as_deref())?;
+    let merged = store
+        .get(&id)
+        .ok_or_else(|| anyhow!("trip vanished after merge: {id}"))?;
+    Ok(Json(ApiTrip::from(merged)))
 }
 
 /// One point on a trip's map.

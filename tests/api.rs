@@ -301,6 +301,78 @@ async fn a_map_for_a_missing_trip_is_not_found() {
 }
 
 #[tokio::test]
+async fn merging_folds_trips_into_the_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let body = r#"{"id":"2026-06-porto","start":"2026-06-01","end":"2026-06-03"}"#;
+    let (status, _) = json_body(app(tmp.path()), "POST", "/api/v1/trips", body).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, value) = json_body(
+        app(tmp.path()),
+        "POST",
+        "/api/v1/trips/2026-06-porto/merge",
+        r#"{"from":["2026-05-lisbon"],"name":"Portugal"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["id"], "2026-06-porto");
+    assert_eq!(value["name"], "Portugal");
+    assert_eq!(value["start"], "2026-05-14");
+    assert_eq!(value["end"], "2026-06-03");
+    assert_eq!(
+        value["reservations"],
+        serde_json::json!([
+            "2026/hotel-alegria-h-55120.json",
+            "2026/klm-xk9p2r-2026-05-14.json",
+            "2026/klm-xk9p2r-2026-05-17.json",
+        ])
+    );
+
+    let (status, _) = get_json(app(tmp.path()), "/api/v1/trips/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn merging_needs_another_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    // Listing reservations files the inferred trip, so the store has
+    // it to check afterwards.
+    let (status, _) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+
+    for from in [r#"[]"#, r#"["2026-05-lisbon"]"#] {
+        let (status, value) = json_body(
+            app(tmp.path()),
+            "POST",
+            "/api/v1/trips/2026-05-lisbon/merge",
+            &format!(r#"{{"from":{from}}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{from}: {value}");
+    }
+    // Neither request touched the trip.
+    let (status, _) = get_json(app(tmp.path()), "/api/v1/trips/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn merging_an_unknown_trip_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = json_body(
+        app(tmp.path()),
+        "POST",
+        "/api/v1/trips/2026-05-lisbon/merge",
+        r#"{"from":["nope"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+}
+
+#[tokio::test]
 async fn a_missing_trip_is_not_found() {
     let tmp = tempfile::tempdir().unwrap();
     let (status, _) = get_json(app(tmp.path()), "/api/v1/trips/nope").await;
