@@ -214,6 +214,42 @@ and date), so repeated page loads don't burn the free-tier quota.
 Without a key, no calls are made and the timeline renders as it did
 before.
 
+## Linked tickets
+
+Some vendors don't send the ticket at all, only a link to it: each
+Eurostar ticket is a barcode image on Eurostar's servers, which
+mailsift records as the ticket's `ticketToken`. A link is no use at a
+gate with no signal, so `wayfare web` fetches each one in the
+background and keeps it under `$XDG_CACHE_HOME/wayfare/ticket-images`.
+Only PDFs and images are kept.
+
+Linked tickets are listed in the API's `tickets` with the `url` they
+come from. Once wayfare has a copy it is served at
+`/api/v1/tickets/:slug` like a ticket mailsift filed, and `content_type`
+says what it is; until then that is a 404 and a client fetches `url`
+directly. The trip page does the same, showing wayfare's copy when
+there is one and the vendor's otherwise.
+
+A ticket can change behind the same link, so wayfare checks a cached
+copy again. A vendor that sends `ETag` or `Last-Modified` is asked
+whether it changed, and a 304 keeps the copy; one that sends neither,
+like Eurostar's barcode server, is fetched again and the copy replaced
+if it differs. Checks, and retries of a failed fetch, come at an
+interval that follows how far off the journey is: a tenth of the time
+until it leaves, between a minimum and a maximum. With the defaults a
+trip three months off is checked weekly, one three weeks off every two
+days or so, and from ten hours before it leaves until it is over,
+hourly. The minimum is also how often wayfare looks for linked tickets
+in new mail. Once a journey has been made (give or take a day) nothing
+more is fetched for it; a copy already cached is kept.
+
+```toml
+[ticket_image_cache]
+enabled = true              # the default; false never fetches
+min_refresh_minutes = 60    # most often: around and during the journey
+max_refresh_minutes = 10080 # least often: journeys months off
+```
+
 See [`config.toml.example`](config.toml.example) for a full sample
 config covering every section.
 

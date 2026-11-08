@@ -92,6 +92,8 @@ pub struct AppState {
     /// them out. Filled from disk on startup and by an optional
     /// warm-up task; read-only from here.
     pub geocode: crate::geocode::Cache,
+    /// Tickets fetched from the URLs bookings link to.
+    pub ticket_image_cache: crate::ticket_image::Cache,
 }
 
 impl AppState {
@@ -1304,6 +1306,9 @@ fn segment_entry(
     for barcode in &segment.barcodes {
         out.push_str(&barcode_panel(barcode));
     }
+    for url in &segment.ticket_urls {
+        out.push_str(&linked_ticket(url, state));
+    }
     // The details link is always available; the move/remove icons
     // only when the trip is stored and there's somewhere to move to.
     // Both live in the same row so they align.
@@ -1362,6 +1367,38 @@ fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
 /// its `<summary>` is the icon. This works without JavaScript (it
 /// opens inline) and JS enhances it into a floating popover so it
 /// doesn't push the timeline around.
+/// Serve a cached linked ticket, for both the web UI and the API.
+pub(crate) fn linked_ticket_response(
+    cached: &crate::ticket_image::Cached,
+) -> anyhow::Result<Response> {
+    let body = std::fs::read(&cached.path)
+        .with_context(|| format!("reading {}", cached.path.display()))?;
+    Ok(([(header::CONTENT_TYPE, cached.content_type.clone())], body).into_response())
+}
+
+/// A ticket the booking links to, folded away like a barcode: wayfare's
+/// copy when it has one, and otherwise straight from the vendor, with a
+/// link beside it in case it isn't an image.
+fn linked_ticket(url: &str, state: &AppState) -> String {
+    match state.ticket_image_cache.get(url) {
+        Some(cached) if cached.content_type.starts_with("image/") => format!(
+            "<details class=barcode><summary>Show ticket</summary>\
+             <img src=\"{}\" alt=\"Ticket\"></details>",
+            esc(&state.url(&format!("/ticket/{}", cached.slug))),
+        ),
+        Some(cached) => format!(
+            "<span class=notes><a href=\"{}\">Ticket</a></span>",
+            esc(&state.url(&format!("/ticket/{}", cached.slug))),
+        ),
+        None => format!(
+            "<details class=barcode><summary>Show ticket</summary>\
+             <img src=\"{url}\" alt=\"Ticket\" referrerpolicy=no-referrer>\
+             <a href=\"{url}\" rel=noreferrer>Open</a></details>",
+            url = esc(url),
+        ),
+    }
+}
+
 /// A barcode from the booking itself, folded away until needed since
 /// it is large and only matters at the gate.
 fn barcode_panel(barcode: &crate::model::Barcode) -> String {
@@ -1737,6 +1774,10 @@ async fn ticket(
     State(state): State<Arc<AppState>>,
     AxumPath(slug): AxumPath<String>,
 ) -> Result<Response, Error> {
+    if let Some(cached) = state.ticket_image_cache.by_slug(&slug) {
+        return linked_ticket_response(&cached)
+            .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
+    }
     let scan = store::scan(
         state.reservations_dir.as_deref(),
         state.tickets_dir.as_deref(),
@@ -2775,6 +2816,7 @@ mod tests {
             num_rooms: None,
             actions: Vec::new(),
             barcodes: Vec::new(),
+            ticket_urls: Vec::new(),
             cancelled: false,
         };
         assert_eq!(duration_label(&seg).as_deref(), Some("4h 28m"));
@@ -2809,6 +2851,7 @@ mod tests {
             num_rooms: None,
             actions: Vec::new(),
             barcodes: Vec::new(),
+            ticket_urls: Vec::new(),
             cancelled: false,
         };
         let extras = ReservationExtras {

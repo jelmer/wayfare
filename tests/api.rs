@@ -61,6 +61,7 @@ fn app(root: &Path) -> axum::Router {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
+        ticket_image_cache: Default::default(),
     })
 }
 
@@ -685,6 +686,7 @@ async fn a_readonly_deployment_refuses_trip_writes() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
+        ticket_image_cache: Default::default(),
     });
     let body = r#"{"id": "x", "start": "2027-01-05", "end": "2027-01-15"}"#;
     let (status, _) = json_body(app, "POST", "/api/v1/trips", body).await;
@@ -704,6 +706,7 @@ async fn without_a_reservations_dir_uploads_are_refused() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
+        ticket_image_cache: Default::default(),
     });
     let body = r#"{"path": "2026/x.json", "content": {}}"#;
     let (status, _) = json_body(app, "POST", "/api/v1/reservations", body).await;
@@ -1008,4 +1011,134 @@ async fn a_reservation_without_a_seat_omits_it() {
     let hotel = &value.as_array().unwrap()[0];
     assert_eq!(hotel["source"], "2026/hotel-alegria-h-55120.json");
     assert_eq!(hotel["seat"], serde_json::Value::Null);
+}
+
+/// Serve a PNG at `/barcode` and an HTML page at `/page` on a local
+/// port, standing in for a vendor's ticket server.
+async fn ticket_server() -> String {
+    let app = axum::Router::new()
+        .route(
+            "/barcode",
+            axum::routing::get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/png")],
+                    b"\x89PNG ticket".to_vec(),
+                )
+            }),
+        )
+        .route(
+            "/page",
+            axum::routing::get(|| async {
+                ([(header::CONTENT_TYPE, "text/html")], "<html>log in</html>")
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn linked_tickets_are_served_once_fetched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = ticket_server().await;
+    let barcode = format!("{server}/barcode");
+    let page = format!("{server}/page");
+    write(
+        tmp.path(),
+        "reservations/2026/eurostar-gggggg-outbound-9152.json",
+        format!(
+            r#"{{"@type":"TrainReservation","reservationNumber":"eurostar-GGGGGG-outbound",
+                "provider":{{"name":"Eurostar"}},
+                "reservedTicket":[{{"@type":"Ticket","ticketToken":"{barcode}"}},
+                                  {{"@type":"Ticket","ticketToken":"{page}"}}],
+                "reservationFor":{{"@type":"TrainTrip","trainNumber":"9152",
+                  "departureStation":{{"name":"Alpha"}},"arrivalStation":{{"name":"Beta"}},
+                  "departureTime":"2026-10-15T18:04:00+01:00"}}}}"#
+        )
+        .as_bytes(),
+    );
+    let cache = wayfare::ticket_image::Cache::in_dir(tmp.path().join("cache"));
+    let app = || {
+        router(AppState {
+            trips_dir: Some(tmp.path().join("trips")),
+            reservations_dir: Some(tmp.path().join("reservations")),
+            tickets_dir: None,
+            grouping: Grouper::default(),
+            user: Default::default(),
+            base_path: String::new(),
+            csrf: Default::default(),
+            flight_status: None,
+            geocode: Default::default(),
+            ticket_image_cache: cache.clone(),
+        })
+    };
+
+    // Before the fetch both are listed with where they come from, for a
+    // client to fetch itself, and wayfare has neither.
+    let barcode_slug = wayfare::ticket_image::slug(&barcode);
+    let page_slug = wayfare::ticket_image::slug(&page);
+    let (_, value) = get_json(app(), "/api/v1/reservations").await;
+    assert_eq!(
+        value[0]["tickets"],
+        serde_json::json!([
+            {"slug": barcode_slug, "url": barcode, "provider": "Eurostar"},
+            {"slug": page_slug, "url": page, "provider": "Eurostar"},
+        ])
+    );
+    assert_eq!(value[0]["actions"], serde_json::Value::Null);
+    let (status, _) = call(
+        app(),
+        "GET",
+        &format!("/api/v1/tickets/{barcode_slug}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let client = wayfare::ticket_image::client().unwrap();
+    let departs = "2026-10-15T17:04:00Z".parse().unwrap();
+    let wanted =
+        [barcode.clone(), page.clone()].map(|url| wayfare::ticket_image::Linked { url, departs });
+    wayfare::ticket_image::warm(&cache, &client, &Default::default(), wanted).await;
+
+    // The image is cached now and says what it is; the HTML page wasn't
+    // a ticket, so it still isn't.
+    let (_, value) = get_json(app(), "/api/v1/reservations").await;
+    assert_eq!(
+        value[0]["tickets"],
+        serde_json::json!([
+            {"slug": barcode_slug, "content_type": "image/png", "url": barcode, "provider": "Eurostar"},
+            {"slug": page_slug, "url": page, "provider": "Eurostar"},
+        ])
+    );
+    let slug = barcode_slug;
+
+    let (status, body) = call(app(), "GET", &format!("/api/v1/tickets/{slug}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"\x89PNG ticket");
+}
+
+#[tokio::test]
+async fn a_failed_fetch_keeps_the_link_out_of_the_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = ticket_server().await;
+    let url = format!("{server}/gone?auth_token=s3cret");
+    let cache = wayfare::ticket_image::Cache::in_dir(tmp.path().to_path_buf());
+    let client = wayfare::ticket_image::client().unwrap();
+
+    let wanted = wayfare::ticket_image::Linked {
+        url: url.clone(),
+        departs: "2026-10-15T17:04:00Z".parse().unwrap(),
+    };
+    wayfare::ticket_image::warm(&cache, &client, &Default::default(), [wanted]).await;
+
+    assert_eq!(cache.get(&url), None);
+    let failed = fs::read_to_string(
+        tmp.path()
+            .join(format!("{}.failed", wayfare::ticket_image::slug(&url))),
+    )
+    .unwrap();
+    let failure: serde_json::Value = serde_json::from_str(&failed).unwrap();
+    assert_eq!(failure["error"], "HTTP status client error (404 Not Found)");
 }

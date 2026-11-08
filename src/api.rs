@@ -873,7 +873,20 @@ struct ApiReservation {
 }
 
 impl ApiReservation {
-    fn new(segment: &Segment, trip: &Trip) -> Self {
+    fn new(segment: &Segment, trip: &Trip, images: &crate::ticket_image::Cache) -> Self {
+        let mut tickets: Vec<ApiTicket> = trip
+            .tickets_for(segment)
+            .into_iter()
+            .map(ApiTicket::from)
+            .collect();
+        tickets.extend(segment.ticket_urls.iter().map(|url| ApiTicket {
+            slug: crate::ticket_image::slug(url),
+            content_type: images.get(url).map(|cached| cached.content_type),
+            url: Some(url.clone()),
+            under_name: None,
+            provider: segment.provider.clone(),
+        }));
+        let actions: Vec<ApiAction> = segment.actions.iter().map(ApiAction::from).collect();
         ApiReservation {
             source: segment.source.clone(),
             kind: segment.kind.as_str(),
@@ -891,7 +904,7 @@ impl ApiReservation {
             under_name: segment.under_name.clone(),
             detail: segment.detail.clone(),
             url: segment.url.clone(),
-            actions: segment.actions.iter().map(ApiAction::from).collect(),
+            actions,
             barcodes: segment.barcodes.iter().map(ApiBarcode::from).collect(),
             // An all-empty Seat is what a booking with no seat
             // information parses to; report it as absent rather than
@@ -905,22 +918,26 @@ impl ApiReservation {
             price: segment.price.as_ref().map(ApiMoney::from),
             num_adults: segment.num_adults,
             num_rooms: segment.num_rooms,
-            tickets: trip
-                .tickets_for(segment)
-                .into_iter()
-                .map(ApiTicket::from)
-                .collect(),
+            tickets,
         }
     }
 }
 
-/// A ticket mailsift filed for a booking: a boarding pass, a rail
-/// ticket, an event e-ticket. The file itself is at
-/// `/api/v1/tickets/:slug`.
+/// A ticket for a booking: a boarding pass, a rail ticket, an event
+/// e-ticket. The file itself is at `/api/v1/tickets/:slug`.
+///
+/// A ticket the booking only links to (Eurostar's barcodes) also has
+/// `url`. wayfare fetches those itself, but until it has, `content_type`
+/// is absent and `/api/v1/tickets/:slug` is a 404, and a client should
+/// fetch `url` directly instead.
 #[derive(Debug, Serialize, ToSchema)]
 struct ApiTicket {
     slug: String,
-    content_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_type: Option<String>,
+    /// Where a linked ticket comes from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     /// Who the ticket is for, when its sidecar says.
     #[serde(skip_serializing_if = "Option::is_none")]
     under_name: Option<String>,
@@ -932,7 +949,8 @@ impl From<&Ticket> for ApiTicket {
     fn from(t: &Ticket) -> Self {
         ApiTicket {
             slug: t.slug.clone(),
-            content_type: t.content_type.clone(),
+            content_type: Some(t.content_type.clone()),
+            url: None,
             under_name: t.under_name.clone(),
             provider: t.provider.clone(),
         }
@@ -960,6 +978,9 @@ async fn get_ticket(
     State(state): State<Arc<AppState>>,
     AxumPath(slug): AxumPath<String>,
 ) -> Result<Response, ApiError> {
+    if let Some(cached) = state.ticket_image_cache.by_slug(&slug) {
+        return Ok(crate::web::linked_ticket_response(&cached)?);
+    }
     let scan = crate::store::scan(
         state.reservations_dir.as_deref(),
         state.tickets_dir.as_deref(),
@@ -1006,7 +1027,7 @@ async fn list_reservations(
         .flat_map(|trip| {
             trip.segments
                 .iter()
-                .map(move |segment| ApiReservation::new(segment, trip))
+                .map(|segment| ApiReservation::new(segment, trip, &state.ticket_image_cache))
         })
         .filter(|r| range.overlaps(r.start_date, r.end_date))
         .collect();
