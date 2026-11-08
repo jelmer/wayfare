@@ -8,6 +8,7 @@
 //! the trips ([`trip`]), and renders them ([`web`]).
 
 pub mod api;
+pub mod barcode;
 pub mod config;
 pub mod country;
 pub mod csrf;

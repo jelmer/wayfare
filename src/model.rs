@@ -124,6 +124,10 @@ pub struct Segment {
     /// links to Ticketmaster and a hotel confirmation links to the
     /// vendor's booking page.
     pub actions: Vec<Action>,
+    /// Barcodes to scan at the gate or door, from each ticket's
+    /// `ticketToken`. A token that is a URL is a link instead, and
+    /// lands in [`actions`](Self::actions).
+    pub barcodes: Vec<Barcode>,
     /// Whether `reservationStatus` marks the booking as cancelled. A
     /// cancelled booking is kept so it can be listed, but must not
     /// shape a trip.
@@ -138,6 +142,68 @@ pub struct Segment {
 pub struct Action {
     pub name: Option<String>,
     pub url: String,
+}
+
+/// A barcode a ticket carries as data rather than as an image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Barcode {
+    pub format: BarcodeFormat,
+    pub data: String,
+}
+
+/// The symbologies schema.org's `ticketToken` names by prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarcodeFormat {
+    Qr,
+    Aztec,
+    Pdf417,
+    DataMatrix,
+    Code128,
+    Code39,
+}
+
+impl BarcodeFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BarcodeFormat::Qr => "qr",
+            BarcodeFormat::Aztec => "aztec",
+            BarcodeFormat::Pdf417 => "pdf417",
+            BarcodeFormat::DataMatrix => "datamatrix",
+            BarcodeFormat::Code128 => "code128",
+            BarcodeFormat::Code39 => "code39",
+        }
+    }
+}
+
+/// What a `ticketToken` holds: schema.org has it either a URL or a
+/// barcode payload prefixed with its symbology (`qrCode:...`).
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Link(String),
+    Barcode(Barcode),
+}
+
+fn parse_token(raw: &str) -> Option<Token> {
+    let raw = raw.trim();
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        return Some(Token::Link(raw.to_string()));
+    }
+    let (prefix, data) = raw.split_once(':')?;
+    let format = match prefix {
+        "qrCode" => BarcodeFormat::Qr,
+        "aztecCode" => BarcodeFormat::Aztec,
+        "pdf417" => BarcodeFormat::Pdf417,
+        "dataMatrix" => BarcodeFormat::DataMatrix,
+        "barcode128" => BarcodeFormat::Code128,
+        "barcode39" => BarcodeFormat::Code39,
+        _ => return None,
+    };
+    (!data.is_empty()).then(|| {
+        Token::Barcode(Barcode {
+            format,
+            data: data.to_string(),
+        })
+    })
 }
 
 /// A seat on a train, plane, or bus. Fields mirror schema.org's
@@ -618,7 +684,7 @@ struct Record {
     /// name for reservations where those live under a `Ticket` node
     /// (FlixBus, some rail extractors) rather than at the top level.
     #[serde(default)]
-    reserved_ticket: Option<ReservedTicket>,
+    reserved_ticket: ReservedTickets,
     #[serde(default)]
     total_price: Option<Price>,
     /// Alongside a bare-number `totalPrice`; ignored when the price
@@ -647,13 +713,45 @@ struct TicketedSeat {
 }
 
 /// A nested `reservedTicket` node. Only the fields we use downstream
-/// are pulled out; the rest of the ticket (barcodes, PDF blobs) is
-/// left to the raw-JSON view.
+/// are pulled out; the rest of the ticket is left to the raw-JSON
+/// view.
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ReservedTicket {
     #[serde(default)]
     ticketed_seat: Option<TicketedSeat>,
+    #[serde(default)]
+    ticket_token: Option<Scalar>,
+    #[serde(default)]
+    download_url: Option<Scalar>,
+    #[serde(default)]
+    print_url: Option<Scalar>,
+}
+
+/// `reservedTicket` as one `Ticket` or a list of them: Eurostar lists
+/// one per passenger. A ticket of a shape we don't model is skipped
+/// rather than taking the booking down with it, as [`lenient`] does
+/// for other nested nodes.
+#[derive(Debug, Default)]
+struct ReservedTickets(Vec<ReservedTicket>);
+
+impl<'de> Deserialize<'de> for ReservedTickets {
+    fn deserialize<D>(de: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let items = match serde_json::Value::deserialize(de)? {
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::Array(items) => items,
+            other => vec![other],
+        };
+        Ok(ReservedTickets(
+            items
+                .into_iter()
+                .filter_map(|item| serde_json::from_value(item).ok())
+                .collect(),
+        ))
+    }
 }
 
 /// `totalPrice` may be a `PriceSpecification` object or a bare
@@ -1338,11 +1436,15 @@ fn segment_from(r: Record) -> Option<Segment> {
         _ => None,
     };
 
+    // With a ticket per passenger, the first seat stands for the
+    // booking, as the top-level `ticketedSeat` would.
     let seat_source = r.ticketed_seat.as_ref().or_else(|| {
         r.reserved_ticket
-            .as_ref()
-            .and_then(|t| t.ticketed_seat.as_ref())
+            .0
+            .iter()
+            .find_map(|t| t.ticketed_seat.as_ref())
     });
+    let (actions, barcodes) = ticket_links(&r.action.0, &r.reserved_ticket.0);
     let seat = seat_source.and_then(|s| {
         let seat = Seat {
             number: scalar(&s.seat_number),
@@ -1394,9 +1496,54 @@ fn segment_from(r: Record) -> Option<Segment> {
         price,
         num_adults,
         num_rooms,
-        actions: r.action.0.clone(),
+        actions,
+        barcodes,
         cancelled,
     })
+}
+
+/// The booking's actions plus each ticket's download and print links
+/// and URL tokens, and the barcodes its other tokens carry. A link
+/// already among the actions isn't repeated.
+fn ticket_links(actions: &[Action], tickets: &[ReservedTicket]) -> (Vec<Action>, Vec<Barcode>) {
+    let mut actions = actions.to_vec();
+    let mut barcodes = Vec::new();
+    let mut add_link = |name: &str, url: String| {
+        if !actions.iter().any(|a| a.url == url) {
+            actions.push(Action {
+                name: Some(name.to_string()),
+                url,
+            });
+        }
+    };
+    for ticket in tickets {
+        let web = |v: &Option<Scalar>| {
+            scalar(v).filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        };
+        if let Some(url) = web(&ticket.download_url) {
+            add_link("Download ticket", url);
+        }
+        if let Some(url) = web(&ticket.print_url) {
+            add_link("Print ticket", url);
+        }
+        match scalar(&ticket.ticket_token)
+            .as_deref()
+            .and_then(parse_token)
+        {
+            Some(Token::Link(url)) => add_link("Ticket", url),
+            Some(Token::Barcode(b)) if !barcodes.contains(&b) => barcodes.push(b),
+            Some(Token::Barcode(_)) => {}
+            None => {
+                if let Some(raw) = scalar(&ticket.ticket_token) {
+                    tracing::debug!(
+                        prefix = raw.split(':').next().unwrap_or(""),
+                        "ticketToken in a format wayfare can't show"
+                    );
+                }
+            }
+        }
+    }
+    (actions, barcodes)
 }
 
 /// Whether a `reservationStatus` value means the booking is off.
@@ -2174,6 +2321,102 @@ mod tests {
         let seat = s.seat.as_ref().expect("seat");
         assert_eq!(seat.number.as_deref(), Some("11B"));
         assert_eq!(seat.class.as_deref(), Some("Coach"));
+    }
+
+    /// Eurostar lists one `reservedTicket` per passenger. Two of them
+    /// used to fail to parse as a single ticket and lose the booking.
+    #[test]
+    fn reserved_ticket_list_keeps_the_booking_and_its_seat() {
+        let ticket = |seat: &str| {
+            json!({
+                "@type": "Ticket",
+                "ticketNumber": "1",
+                "ticketedSeat": {"@type": "Seat", "seatNumber": seat, "seatSection": "7"},
+            })
+        };
+        let trip = json!({
+            "@type": "TrainTrip",
+            "trainNumber": "9167",
+            "provider": {"name": "Eurostar"},
+            "departureStation": {"name": "Paris Gare du Nord"},
+            "arrivalStation": {"name": "London St Pancras"},
+            "departureTime": "2023-05-02T18:13:00+02:00",
+        });
+        for tickets in [vec![ticket("61")], vec![ticket("61"), ticket("62")]] {
+            let s = one(json!({
+                "@type": "TrainReservation",
+                "reservationNumber": "ABC",
+                "reservedTicket": tickets,
+                "reservationFor": trip,
+            }));
+            let seat = s.seat.as_ref().expect("seat");
+            assert_eq!(seat.number.as_deref(), Some("61"));
+            assert_eq!(seat.section.as_deref(), Some("7"));
+        }
+    }
+
+    #[test]
+    fn ticket_tokens_become_barcodes_or_links() {
+        let s = one(json!({
+            "@type": "BusReservation",
+            "reservationNumber": "336",
+            "potentialAction": {"@type": "ViewAction", "name": "Manage", "url": "https://flix.example/manage"},
+            "reservedTicket": [
+                {"@type": "Ticket", "ticketToken": "qrCode:ABC123"},
+                {"@type": "Ticket", "ticketToken": "qrCode:ABC123"},
+                {"@type": "Ticket", "ticketToken": "aztecCode:XYZ"},
+                {"@type": "Ticket", "ticketToken": "https://flix.example/t/1",
+                 "downloadUrl": "https://flix.example/t/1.pdf", "printUrl": "https://flix.example/manage"},
+                {"@type": "Ticket", "ticketToken": "carrierSpecific:nope"},
+            ],
+            "reservationFor": {
+                "@type": "BusTrip",
+                "departureBusStop": {"name": "Donostia"},
+                "arrivalBusStop": {"name": "Bayonne"},
+                "departureTime": "2026-08-15T19:15:00+02:00",
+            },
+        }));
+        assert_eq!(
+            s.barcodes,
+            vec![
+                Barcode {
+                    format: BarcodeFormat::Qr,
+                    data: "ABC123".to_string()
+                },
+                Barcode {
+                    format: BarcodeFormat::Aztec,
+                    data: "XYZ".to_string()
+                },
+            ]
+        );
+        let links: Vec<(Option<&str>, &str)> = s
+            .actions
+            .iter()
+            .map(|a| (a.name.as_deref(), a.url.as_str()))
+            .collect();
+        // The print link is the manage page already there, so it isn't
+        // listed twice.
+        assert_eq!(
+            links,
+            vec![
+                (Some("Manage"), "https://flix.example/manage"),
+                (Some("Download ticket"), "https://flix.example/t/1.pdf"),
+                (Some("Ticket"), "https://flix.example/t/1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_token_reads_the_schema_org_prefixes() {
+        assert_eq!(
+            parse_token("pdf417:A:B"),
+            Some(Token::Barcode(Barcode {
+                format: BarcodeFormat::Pdf417,
+                data: "A:B".to_string()
+            }))
+        );
+        assert_eq!(parse_token("qrCode:"), None);
+        assert_eq!(parse_token("ABC"), None);
     }
 
     /// A bare-number totalPrice pairs with priceCurrency at the top

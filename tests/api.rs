@@ -373,6 +373,33 @@ async fn merging_an_unknown_trip_is_not_found() {
 }
 
 #[tokio::test]
+async fn reservations_carry_ticket_barcodes_and_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "reservations/2026/flix-336.json",
+        br#"{"@type":"BusReservation","reservationNumber":"336",
+            "reservedTicket":{"@type":"Ticket","ticketToken":"aztecCode:XYZ",
+                              "printUrl":"https://flix.example/t/336"},
+            "reservationFor":{"@type":"BusTrip",
+              "departureBusStop":{"name":"Donostia"},"arrivalBusStop":{"name":"Bayonne"},
+              "departureTime":"2026-08-15T19:15:00+02:00"}}"#,
+    );
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let leg = &value[0];
+    assert_eq!(
+        leg["barcodes"],
+        serde_json::json!([{"format": "aztec", "data": "XYZ"}])
+    );
+    assert_eq!(
+        leg["actions"],
+        serde_json::json!([{"name": "Print ticket", "url": "https://flix.example/t/336"}])
+    );
+}
+
+#[tokio::test]
 async fn a_missing_trip_is_not_found() {
     let tmp = tempfile::tempdir().unwrap();
     let (status, _) = get_json(app(tmp.path()), "/api/v1/trips/nope").await;

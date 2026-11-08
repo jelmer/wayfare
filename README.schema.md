@@ -93,6 +93,18 @@ For `FlightReservation`, `TrainReservation`, `BusReservation`,
 | `boardingGroup`                 | schema.org          | Airline boarding zone.                  |
 | `programMembershipUsed`         | schema.org          | Frequent-flyer / loyalty program used.  |
 
+### `reservedTicket`
+
+Any reservation may carry a `Ticket`, or a list of them with one per
+passenger. The `ticketedSeat` above can also sit inside one; the first
+ticket with a seat gives the booking's seat.
+
+| Property       | Source     | Notes |
+| -------------- | ---------- | ----- |
+| `ticketToken`  | schema.org | A URL, shown as a link, or a barcode payload prefixed with its symbology: `qrCode:`, `aztecCode:`, `pdf417:`, `dataMatrix:`, `barcode128:` or `barcode39:`. Barcodes are drawn on the trip page. |
+| `downloadUrl`  | schema.org | Shown as a "Download ticket" link. |
+| `printUrl`     | schema.org | Shown as a "Print ticket" link. |
+
 ### `reservationFor`
 
 The nested object describing the service booked. For travel, its
