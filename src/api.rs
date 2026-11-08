@@ -33,7 +33,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::edit::{self, Fields};
-use crate::model::{Action, Money, Place, Seat, Segment};
+use crate::model::{Action, Barcode, Money, Place, Seat, Segment};
 use crate::stats::{Totals, Travelled};
 use crate::store::Reservations;
 use crate::trips::{Store, StoredTrip};
@@ -783,6 +783,25 @@ impl From<&Action> for ApiAction {
     }
 }
 
+/// A barcode from a ticket's `ticketToken`.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiBarcode {
+    /// `qr`, `aztec`, `pdf417`, `datamatrix`, `code128` or `code39`.
+    #[schema(value_type = String)]
+    format: &'static str,
+    /// What the barcode encodes, to be drawn by the client.
+    data: String,
+}
+
+impl From<&Barcode> for ApiBarcode {
+    fn from(b: &Barcode) -> Self {
+        ApiBarcode {
+            format: b.format.as_str(),
+            data: b.data.clone(),
+        }
+    }
+}
+
 /// One reservation as the API reports it.
 ///
 /// This is a segment, not a reservation file: a return booking is two
@@ -830,6 +849,9 @@ struct ApiReservation {
     /// Further vendor links ("View My Tickets"), separate from `url`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     actions: Vec<ApiAction>,
+    /// Barcodes the booking carries as data, to draw and scan.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    barcodes: Vec<ApiBarcode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seat: Option<ApiSeat>,
     /// Cabin class as the airline words it ("World Business Class").
@@ -863,6 +885,7 @@ impl ApiReservation {
             detail: segment.detail.clone(),
             url: segment.url.clone(),
             actions: segment.actions.iter().map(ApiAction::from).collect(),
+            barcodes: segment.barcodes.iter().map(ApiBarcode::from).collect(),
             // An all-empty Seat is what a booking with no seat
             // information parses to; report it as absent rather than
             // as an object with nothing in it.

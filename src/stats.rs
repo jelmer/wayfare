@@ -250,6 +250,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            barcodes: Vec::new(),
             cancelled: false,
         }
     }
@@ -278,6 +279,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            barcodes: Vec::new(),
             cancelled: false,
         }
     }

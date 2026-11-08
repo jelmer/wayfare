@@ -44,6 +44,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # object-safe traits without it.
 async-trait = "0.1"
 toml = "0.8"
+# Barcodes for tickets whose `ticketToken` carries one as data. Only
+# the encoders, and the SVG is drawn here, so no image stack comes along.
+rxing = { version = "0.9.3", default-features = false, features = ["encoders", "encoding_rs", "aztec", "qrcode", "datamatrix", "oned", "pdf417"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 utoipa = { version = "6", features = ["axum_extras", "chrono"] }

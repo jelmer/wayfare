@@ -185,6 +185,43 @@ async fn enriched_fields_reach_the_page() {
 
 /// A booking made for a party lists every traveller once on the trip
 /// page, and gathers the shared PNR's legs under one entry.
+/// A ticket's barcode and download link, from the reservation rather
+/// than a filed blob, show on its segment.
+#[tokio::test]
+async fn ticket_tokens_and_links_reach_the_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "reservations/2026/flix-336.json",
+        br#"{"@type":"BusReservation","reservationNumber":"336",
+            "reservedTicket":[{"@type":"Ticket","ticketToken":"qrCode:ABC123",
+                               "downloadUrl":"https://flix.example/t/336.pdf"}],
+            "reservationFor":{"@type":"BusTrip",
+              "departureBusStop":{"name":"Donostia"},"arrivalBusStop":{"name":"Bayonne"},
+              "departureTime":"2026-08-15T19:15:00+02:00"}}"#,
+    );
+    let (status, index) = get_text(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let id = index
+        .split("/trip/")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("a trip link");
+
+    let (status, body) = get_text(tmp.path(), &format!("/trip/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(
+            "<a href=\"https://flix.example/t/336.pdf\" rel=noreferrer>Download ticket</a>"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains("<details class=barcode><summary>Show QR code</summary><svg "),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn trip_page_shows_the_party_and_the_bookings() {
     let tmp = tempfile::tempdir().unwrap();

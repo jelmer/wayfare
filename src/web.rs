@@ -1301,6 +1301,9 @@ fn segment_entry(
         }
         out.push_str("</ul>");
     }
+    for barcode in &segment.barcodes {
+        out.push_str(&barcode_panel(barcode));
+    }
     // The details link is always available; the move/remove icons
     // only when the trip is stored and there's somewhere to move to.
     // Both live in the same row so they align.
@@ -1359,6 +1362,23 @@ fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
 /// its `<summary>` is the icon. This works without JavaScript (it
 /// opens inline) and JS enhances it into a floating popover so it
 /// doesn't push the timeline around.
+/// A barcode from the booking itself, folded away until needed since
+/// it is large and only matters at the gate.
+fn barcode_panel(barcode: &crate::model::Barcode) -> String {
+    let label = match barcode.format {
+        crate::model::BarcodeFormat::Qr => "QR code",
+        crate::model::BarcodeFormat::Aztec => "Aztec code",
+        crate::model::BarcodeFormat::Pdf417 => "PDF417 code",
+        crate::model::BarcodeFormat::DataMatrix => "Data Matrix code",
+        crate::model::BarcodeFormat::Code128 | crate::model::BarcodeFormat::Code39 => "barcode",
+    };
+    let image = match crate::barcode::svg(barcode) {
+        Ok(svg) => svg,
+        Err(e) => format!("<span class=error>{}</span>", esc(&format!("{e:#}"))),
+    };
+    format!("<details class=barcode><summary>Show {label}</summary>{image}</details>")
+}
+
 fn segment_actions(segment: &Segment, trip: &Trip, state: &AppState, trips: &[Trip]) -> String {
     let others = neighbours(trip, trips);
     let editable = state.editable();
@@ -2754,6 +2774,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            barcodes: Vec::new(),
             cancelled: false,
         };
         assert_eq!(duration_label(&seg).as_deref(), Some("4h 28m"));
@@ -2787,6 +2808,7 @@ mod tests {
             num_adults: None,
             num_rooms: None,
             actions: Vec::new(),
+            barcodes: Vec::new(),
             cancelled: false,
         };
         let extras = ReservationExtras {
