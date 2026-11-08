@@ -873,7 +873,29 @@ struct ApiReservation {
 }
 
 impl ApiReservation {
-    fn new(segment: &Segment, trip: &Trip) -> Self {
+    fn new(segment: &Segment, trip: &Trip, images: &crate::ticket_image::Cache) -> Self {
+        // A linked ticket that has been fetched is listed like a filed
+        // one; until then it is a link.
+        let mut tickets: Vec<ApiTicket> = trip
+            .tickets_for(segment)
+            .into_iter()
+            .map(ApiTicket::from)
+            .collect();
+        let mut actions: Vec<ApiAction> = segment.actions.iter().map(ApiAction::from).collect();
+        for url in &segment.ticket_urls {
+            match images.get(url) {
+                Some(cached) => tickets.push(ApiTicket {
+                    slug: cached.slug,
+                    content_type: cached.content_type,
+                    under_name: None,
+                    provider: segment.provider.clone(),
+                }),
+                None => actions.push(ApiAction {
+                    name: Some("Ticket".to_string()),
+                    url: url.clone(),
+                }),
+            }
+        }
         ApiReservation {
             source: segment.source.clone(),
             kind: segment.kind.as_str(),
@@ -891,7 +913,7 @@ impl ApiReservation {
             under_name: segment.under_name.clone(),
             detail: segment.detail.clone(),
             url: segment.url.clone(),
-            actions: segment.actions.iter().map(ApiAction::from).collect(),
+            actions,
             barcodes: segment.barcodes.iter().map(ApiBarcode::from).collect(),
             // An all-empty Seat is what a booking with no seat
             // information parses to; report it as absent rather than
@@ -905,11 +927,7 @@ impl ApiReservation {
             price: segment.price.as_ref().map(ApiMoney::from),
             num_adults: segment.num_adults,
             num_rooms: segment.num_rooms,
-            tickets: trip
-                .tickets_for(segment)
-                .into_iter()
-                .map(ApiTicket::from)
-                .collect(),
+            tickets,
         }
     }
 }
@@ -960,6 +978,9 @@ async fn get_ticket(
     State(state): State<Arc<AppState>>,
     AxumPath(slug): AxumPath<String>,
 ) -> Result<Response, ApiError> {
+    if let Some(cached) = state.ticket_images.by_slug(&slug) {
+        return Ok(crate::web::linked_ticket_response(&cached)?);
+    }
     let scan = crate::store::scan(
         state.reservations_dir.as_deref(),
         state.tickets_dir.as_deref(),
@@ -1006,7 +1027,7 @@ async fn list_reservations(
         .flat_map(|trip| {
             trip.segments
                 .iter()
-                .map(move |segment| ApiReservation::new(segment, trip))
+                .map(|segment| ApiReservation::new(segment, trip, &state.ticket_images))
         })
         .filter(|r| range.overlaps(r.start_date, r.end_date))
         .collect();

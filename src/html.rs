@@ -88,6 +88,7 @@ font-size:.7rem;font-weight:500;letter-spacing:.02em;vertical-align:.1rem;backgr
 .tickets li{margin-top:.15rem}\
 .barcode{margin-top:.35rem;font-size:.85rem}\
 .barcode .error{color:#b3261e}\
+.barcode img{display:block;margin-top:.35rem;max-width:min(24rem,100%);background:#fff;padding:.5rem;border-radius:4px}\
 .barcode svg{display:block;margin-top:.35rem;width:min(16rem,100%);height:auto;border-radius:4px}\
 .subtitle .party{color:var(--dim)}\
 .subtitle .you{color:var(--dim)}\

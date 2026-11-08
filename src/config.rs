@@ -39,6 +39,22 @@ pub struct Config {
     /// [Nominatim's usage policy]: https://operations.osmfoundation.org/policies/nominatim/
     #[serde(default)]
     pub geocode: Geocode,
+    /// Fetching tickets a booking links to rather than carries, so they
+    /// open offline. See [`crate::ticket_image`]. On by default.
+    #[serde(default)]
+    pub ticket_images: TicketImages,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct TicketImages {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for TicketImages {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// Configuration for the live flight-status feature.

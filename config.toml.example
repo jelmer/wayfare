@@ -52,3 +52,10 @@ emails = ["jelmer@jelmer.uk"]
 api_key           = "your-rapidapi-key-here"
 cache_ttl_minutes = 10
 lookahead_hours   = 24
+
+# Tickets a booking only links to (Eurostar's barcode images) are
+# fetched once in the background and kept under
+# $XDG_CACHE_HOME/wayfare/ticket-images, so they open offline. On by
+# default.
+[ticket_images]
+enabled = true

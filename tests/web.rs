@@ -90,6 +90,7 @@ fn app_based(root: &Path, base_path: &str) -> axum::Router {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
+        ticket_images: wayfare::ticket_image::Cache::in_dir(root.join("ticket-images")),
     })
 }
 
@@ -222,6 +223,57 @@ async fn ticket_tokens_and_links_reach_the_page() {
     );
 }
 
+/// A ticket the booking links to is a link until wayfare has a copy,
+/// and then shows inline.
+#[tokio::test]
+async fn linked_tickets_show_once_cached() {
+    let tmp = tempfile::tempdir().unwrap();
+    let barcode = "https://ticket.example/barcode/GGGGGG/a?s=sig";
+    write(
+        tmp.path(),
+        "reservations/2026/eurostar-gggggg-outbound-9152.json",
+        format!(
+            r#"{{"@type":"TrainReservation","reservationNumber":"eurostar-GGGGGG-outbound",
+                "reservedTicket":{{"@type":"Ticket","ticketToken":"{barcode}"}},
+                "reservationFor":{{"@type":"TrainTrip","trainNumber":"9152",
+                  "departureStation":{{"name":"Alpha"}},"arrivalStation":{{"name":"Beta"}},
+                  "departureTime":"2026-10-15T18:04:00+01:00"}}}}"#
+        )
+        .as_bytes(),
+    );
+    let trip_page = || async {
+        let (_, index) = get_text(tmp.path(), "/").await;
+        let id = index
+            .split("/trip/")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("a trip link")
+            .to_string();
+        get_text(tmp.path(), &format!("/trip/{id}")).await.1
+    };
+
+    let body = trip_page().await;
+    assert!(
+        body.contains(&format!("<a href=\"{barcode}\" rel=noreferrer>Ticket</a>")),
+        "{body}"
+    );
+
+    let cache = wayfare::ticket_image::Cache::in_dir(tmp.path().join("ticket-images"));
+    let cached = cache.store(barcode, "image/png", b"\x89PNG").unwrap();
+    let body = trip_page().await;
+    assert!(
+        body.contains(&format!(
+            "<details class=barcode><summary>Show ticket</summary><img src=\"/ticket/{}\" alt=\"Ticket\"></details>",
+            cached.slug
+        )),
+        "{body}"
+    );
+    let (status, image, content_type) = get(tmp.path(), &format!("/ticket/{}", cached.slug)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(image, b"\x89PNG");
+    assert_eq!(content_type.as_deref(), Some("image/png"));
+}
+
 #[tokio::test]
 async fn trip_page_shows_the_party_and_the_bookings() {
     let tmp = tempfile::tempdir().unwrap();
@@ -240,6 +292,7 @@ async fn trip_page_shows_the_party_and_the_bookings() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
+        ticket_images: Default::default(),
     });
     let (status, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
@@ -307,6 +360,7 @@ async fn other_travellers_bookings_hide_and_reveal() {
             csrf: Default::default(),
             flight_status: None,
             geocode: Default::default(),
+            ticket_images: Default::default(),
         })
     };
 
@@ -377,6 +431,7 @@ async fn a_ticket_for_someone_else_is_labelled() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
+        ticket_images: Default::default(),
     });
     let (_, body) = get_text_with(app, "/trip/2026-05-lisbon?others=1").await;
     assert!(
@@ -1143,6 +1198,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
+        ticket_images: Default::default(),
     });
     let (status, body, _) = get_with(read_only, "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
@@ -1159,6 +1215,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
+        ticket_images: Default::default(),
     });
     let response = read_only
         .oneshot(
@@ -1473,6 +1530,7 @@ async fn trip_page_shows_a_flight_status_pill() {
         csrf: Default::default(),
         flight_status: Some(Arc::new(service)),
         geocode: Default::default(),
+        ticket_images: Default::default(),
     });
 
     // The trip id is derived from the flight's date, so build the
@@ -1548,6 +1606,7 @@ async fn distant_flights_get_no_pill() {
         csrf: Default::default(),
         flight_status: Some(Arc::new(service)),
         geocode: Default::default(),
+        ticket_images: Default::default(),
     });
     let (code, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
     assert_eq!(code, StatusCode::OK);
@@ -1672,6 +1731,7 @@ async fn home_endpoints_drop_from_the_map() {
             csrf: Default::default(),
             flight_status: None,
             geocode: Default::default(),
+            ticket_images: Default::default(),
         })
     };
 

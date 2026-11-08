@@ -35,7 +35,7 @@ getrandom = "0.2"
 sha2 = "0.10"
 hmac = "0.12"
 subtle = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 tower-service = "0.3"
 # HTTP client for the flight-status and geocode features. rustls to
 # avoid dragging in OpenSSL for what is otherwise a leaf dependency.

@@ -20,6 +20,7 @@ fn state(root: &Path) -> AppState {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
+        ticket_images: Default::default(),
     }
 }
 

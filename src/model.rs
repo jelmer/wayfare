@@ -128,6 +128,10 @@ pub struct Segment {
     /// `ticketToken`. A token that is a URL is a link instead, and
     /// lands in [`actions`](Self::actions).
     pub barcodes: Vec<Barcode>,
+    /// Tickets the booking links to rather than carries: a `ticketToken`
+    /// that is a URL, such as Eurostar's barcode images. See
+    /// [`crate::ticket_image`].
+    pub ticket_urls: Vec<String>,
     /// Whether `reservationStatus` marks the booking as cancelled. A
     /// cancelled booking is kept so it can be listed, but must not
     /// shape a trip.
@@ -1444,7 +1448,7 @@ fn segment_from(r: Record) -> Option<Segment> {
             .iter()
             .find_map(|t| t.ticketed_seat.as_ref())
     });
-    let (actions, barcodes) = ticket_links(&r.action.0, &r.reserved_ticket.0);
+    let (actions, barcodes, ticket_urls) = ticket_links(&r.action.0, &r.reserved_ticket.0);
     let seat = seat_source.and_then(|s| {
         let seat = Seat {
             number: scalar(&s.seat_number),
@@ -1498,16 +1502,21 @@ fn segment_from(r: Record) -> Option<Segment> {
         num_rooms,
         actions,
         barcodes,
+        ticket_urls,
         cancelled,
     })
 }
 
-/// The booking's actions plus each ticket's download and print links
-/// and URL tokens, and the barcodes its other tokens carry. A link
+/// The booking's actions plus each ticket's download and print links,
+/// the barcodes its tokens carry and the tickets they link to. A link
 /// already among the actions isn't repeated.
-fn ticket_links(actions: &[Action], tickets: &[ReservedTicket]) -> (Vec<Action>, Vec<Barcode>) {
+fn ticket_links(
+    actions: &[Action],
+    tickets: &[ReservedTicket],
+) -> (Vec<Action>, Vec<Barcode>, Vec<String>) {
     let mut actions = actions.to_vec();
     let mut barcodes = Vec::new();
+    let mut ticket_urls: Vec<String> = Vec::new();
     let mut add_link = |name: &str, url: String| {
         if !actions.iter().any(|a| a.url == url) {
             actions.push(Action {
@@ -1530,7 +1539,8 @@ fn ticket_links(actions: &[Action], tickets: &[ReservedTicket]) -> (Vec<Action>,
             .as_deref()
             .and_then(parse_token)
         {
-            Some(Token::Link(url)) => add_link("Ticket", url),
+            Some(Token::Link(url)) if !ticket_urls.contains(&url) => ticket_urls.push(url),
+            Some(Token::Link(_)) => {}
             Some(Token::Barcode(b)) if !barcodes.contains(&b) => barcodes.push(b),
             Some(Token::Barcode(_)) => {}
             None => {
@@ -1543,7 +1553,7 @@ fn ticket_links(actions: &[Action], tickets: &[ReservedTicket]) -> (Vec<Action>,
             }
         }
     }
-    (actions, barcodes)
+    (actions, barcodes, ticket_urls)
 }
 
 /// Whether a `reservationStatus` value means the booking is off.
@@ -2401,9 +2411,10 @@ mod tests {
             vec![
                 (Some("Manage"), "https://flix.example/manage"),
                 (Some("Download ticket"), "https://flix.example/t/1.pdf"),
-                (Some("Ticket"), "https://flix.example/t/1"),
             ]
         );
+        // The URL token is the ticket itself, for wayfare to fetch.
+        assert_eq!(s.ticket_urls, vec!["https://flix.example/t/1".to_string()]);
     }
 
     #[test]

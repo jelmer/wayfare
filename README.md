@@ -214,6 +214,22 @@ and date), so repeated page loads don't burn the free-tier quota.
 Without a key, no calls are made and the timeline renders as it did
 before.
 
+## Linked tickets
+
+Some vendors don't send the ticket at all, only a link to it: each
+Eurostar ticket is a barcode image on Eurostar's servers, which
+mailsift records as the ticket's `ticketToken`. A link is no use at a
+gate with no signal, so `wayfare web` fetches each one once in the
+background, and again hourly for new mail, keeping them under
+`$XDG_CACHE_HOME/wayfare/ticket-images`. A fetched ticket is listed and
+served like one mailsift filed; until then it is shown as a link. Only
+PDFs and images are kept, and a link that fails is retried a day later.
+
+```toml
+[ticket_images]
+enabled = true              # the default; false never fetches
+```
+
 See [`config.toml.example`](config.toml.example) for a full sample
 config covering every section.
 

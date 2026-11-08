@@ -254,6 +254,10 @@ fn main() -> Result<()> {
                 csrf: Default::default(),
                 flight_status,
                 geocode: wayfare::geocode::Cache::load()?,
+                ticket_images: match config.ticket_images.enabled {
+                    true => wayfare::ticket_image::Cache::open()?,
+                    false => Default::default(),
+                },
             };
             let listen = listen
                 .iter()
@@ -266,6 +270,14 @@ fn main() -> Result<()> {
                 let tickets_dir = config.tickets_dir.clone();
                 runtime.spawn(async move {
                     warm_geocode_cache(client, cache, reservations_dir, tickets_dir).await;
+                });
+            }
+            if config.ticket_images.enabled {
+                let client = wayfare::ticket_image::client()?;
+                let cache = state.ticket_images.clone();
+                let reservations_dir = config.reservations_dir.clone();
+                runtime.spawn(async move {
+                    warm_ticket_images(client, cache, reservations_dir).await;
                 });
             }
             runtime.block_on(serve(state, &listen, socket_mode))
@@ -316,6 +328,29 @@ async fn warm_geocode_cache(
     }
     tracing::info!("geocoding {} place(s) in the background", places.len());
     wayfare::geocode::warm(&cache, &client, places).await;
+}
+
+/// Fetch the tickets bookings link to, now and then hourly so ones
+/// from new mail follow. Like the geocode warm-up, problems are logged
+/// and the server carries on without them.
+async fn warm_ticket_images(
+    client: reqwest::Client,
+    cache: wayfare::ticket_image::Cache,
+    reservations_dir: Option<PathBuf>,
+) {
+    loop {
+        match wayfare::store::scan(reservations_dir.as_deref(), None) {
+            Ok(scan) => {
+                let urls: Vec<String> = scan
+                    .segments()
+                    .flat_map(|s| s.ticket_urls.iter().cloned())
+                    .collect();
+                wayfare::ticket_image::warm(&cache, &client, urls).await;
+            }
+            Err(err) => tracing::warn!("ticket image warm-up skipped, scan failed: {err:#}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    }
 }
 
 /// Print every trip found on disk, with the bookings and tickets that

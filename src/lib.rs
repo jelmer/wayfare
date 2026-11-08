@@ -24,6 +24,7 @@ pub mod model;
 pub mod person;
 pub mod stats;
 pub mod store;
+pub mod ticket_image;
 pub mod trip;
 pub mod trips;
 pub mod web;
