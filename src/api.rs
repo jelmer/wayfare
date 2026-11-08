@@ -57,6 +57,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .routes(routes!(list_trips, create_trip))
         .routes(routes!(get_trip, put_trip, delete_trip))
         .routes(routes!(trip_ical))
+        .routes(routes!(trip_map))
         .routes(routes!(add_reservation_to_trip))
         .routes(routes!(remove_reservation_from_trip))
         .routes(routes!(stats))
@@ -454,6 +455,61 @@ async fn trip_ical(
         body,
     )
         .into_response())
+}
+
+/// One point on a trip's map.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiStop {
+    lat: f64,
+    lon: f64,
+    /// Short label - IATA code or place name - to show against the
+    /// marker.
+    label: String,
+}
+
+/// What the trip page plots: its stops in visit order, to be joined
+/// by a line.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiMap {
+    stops: Vec<ApiStop>,
+}
+
+/// The points the trip page's map plots, resolved the same way: from
+/// the reservation, the airport list, then the geocode cache. Empty
+/// when fewer than two distinct places resolve, which is when the web
+/// UI shows no map either.
+#[utoipa::path(
+    get,
+    path = "/api/v1/trips/{id}/map",
+    params(
+        ("id" = String, Path, description = "Trip id"),
+    ),
+    responses(
+        (status = 200, description = "The trip's map stops", body = ApiMap),
+        (status = 404, description = "No such trip", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
+async fn trip_map(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ApiMap>, ApiError> {
+    let (_store, trips) = state.view().await?;
+    let trip = trips
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
+    let stops = crate::map::stops(trip, &state.grouping.home, &state.geocode).await;
+    Ok(Json(ApiMap {
+        stops: stops
+            .into_iter()
+            .map(|s| ApiStop {
+                lat: s.coord.lat,
+                lon: s.coord.lon,
+                label: s.label,
+            })
+            .collect(),
+    }))
 }
 
 #[derive(Deserialize, ToSchema)]
