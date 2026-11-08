@@ -266,6 +266,41 @@ async fn an_ical_feed_for_a_missing_trip_is_not_found() {
 }
 
 #[tokio::test]
+async fn a_trip_map_lists_its_stops_in_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/trips/2026-05-lisbon/map").await;
+    assert_eq!(status, StatusCode::OK);
+    // Airports resolve from the bundled list. The hotel carries no
+    // coordinates and there is no geocode cache, so it is left out,
+    // and the two visits to LIS collapse into one stop.
+    let labels: Vec<&str> = value["stops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, vec!["AMS", "LIS", "AMS"]);
+    let lisbon = &value["stops"][1];
+    assert!(
+        (lisbon["lat"].as_f64().unwrap() - 38.78).abs() < 0.1,
+        "{lisbon}"
+    );
+    assert!(
+        (lisbon["lon"].as_f64().unwrap() + 9.13).abs() < 0.1,
+        "{lisbon}"
+    );
+}
+
+#[tokio::test]
+async fn a_map_for_a_missing_trip_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, _) = get_json(app(tmp.path()), "/api/v1/trips/nope/map").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_missing_trip_is_not_found() {
     let tmp = tempfile::tempdir().unwrap();
     let (status, _) = get_json(app(tmp.path()), "/api/v1/trips/nope").await;
