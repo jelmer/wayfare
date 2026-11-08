@@ -42,11 +42,11 @@ pub struct Config {
     /// Fetching tickets a booking links to rather than carries, so they
     /// open offline. See [`crate::ticket_image`]. On by default.
     #[serde(default)]
-    pub ticket_images: TicketImages,
+    pub ticket_image_cache: TicketImageCache,
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct TicketImages {
+pub struct TicketImageCache {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// The most often a cached ticket is fetched again, which it is
@@ -57,27 +57,27 @@ pub struct TicketImages {
     /// The least often a cached ticket is fetched again, for journeys
     /// months off. In between, the interval is a tenth of the time
     /// until the journey.
-    #[serde(default = "default_max_refresh_hours")]
-    pub max_refresh_hours: u32,
+    #[serde(default = "default_max_refresh_minutes")]
+    pub max_refresh_minutes: u32,
 }
 
-impl Default for TicketImages {
+impl Default for TicketImageCache {
     fn default() -> Self {
         Self {
             enabled: true,
             min_refresh_minutes: default_min_refresh_minutes(),
-            max_refresh_hours: default_max_refresh_hours(),
+            max_refresh_minutes: default_max_refresh_minutes(),
         }
     }
 }
 
-impl TicketImages {
+impl TicketImageCache {
     pub fn refresh(&self) -> anyhow::Result<crate::ticket_image::Refresh> {
         crate::ticket_image::Refresh::new(
             chrono::TimeDelta::minutes(self.min_refresh_minutes.into()),
-            chrono::TimeDelta::hours(self.max_refresh_hours.into()),
+            chrono::TimeDelta::minutes(self.max_refresh_minutes.into()),
         )
-        .context("[ticket_images]")
+        .context("[ticket_image_cache]")
     }
 }
 
@@ -85,8 +85,8 @@ fn default_min_refresh_minutes() -> u32 {
     60
 }
 
-fn default_max_refresh_hours() -> u32 {
-    7 * 24
+fn default_max_refresh_minutes() -> u32 {
+    7 * 24 * 60
 }
 
 /// Configuration for the live flight-status feature.
@@ -675,24 +675,26 @@ mod tests {
 
     #[test]
     fn ticket_image_refresh_bounds_come_from_the_config() {
-        let config: Config =
-            toml::from_str("[ticket_images]\nmin_refresh_minutes = 30\nmax_refresh_hours = 24\n")
-                .unwrap();
+        let config: Config = toml::from_str(
+            "[ticket_image_cache]\nmin_refresh_minutes = 30\nmax_refresh_minutes = 1440\n",
+        )
+        .unwrap();
         assert_eq!(
-            config.ticket_images.refresh().unwrap(),
+            config.ticket_image_cache.refresh().unwrap(),
             crate::ticket_image::Refresh {
                 min: chrono::TimeDelta::minutes(30),
-                max: chrono::TimeDelta::hours(24),
+                max: chrono::TimeDelta::minutes(1440),
             }
         );
         assert_eq!(
-            Config::default().ticket_images.refresh().unwrap(),
+            Config::default().ticket_image_cache.refresh().unwrap(),
             crate::ticket_image::Refresh::default()
         );
 
-        let backwards: Config =
-            toml::from_str("[ticket_images]\nmin_refresh_minutes = 600\nmax_refresh_hours = 1\n")
-                .unwrap();
-        assert!(backwards.ticket_images.refresh().is_err());
+        let backwards: Config = toml::from_str(
+            "[ticket_image_cache]\nmin_refresh_minutes = 600\nmax_refresh_minutes = 60\n",
+        )
+        .unwrap();
+        assert!(backwards.ticket_image_cache.refresh().is_err());
     }
 }

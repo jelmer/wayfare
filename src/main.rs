@@ -254,7 +254,7 @@ fn main() -> Result<()> {
                 csrf: Default::default(),
                 flight_status,
                 geocode: wayfare::geocode::Cache::load()?,
-                ticket_images: match config.ticket_images.enabled {
+                ticket_image_cache: match config.ticket_image_cache.enabled {
                     true => wayfare::ticket_image::Cache::open()?,
                     false => Default::default(),
                 },
@@ -272,13 +272,13 @@ fn main() -> Result<()> {
                     warm_geocode_cache(client, cache, reservations_dir, tickets_dir).await;
                 });
             }
-            if config.ticket_images.enabled {
+            if config.ticket_image_cache.enabled {
                 let client = wayfare::ticket_image::client()?;
-                let refresh = config.ticket_images.refresh()?;
-                let cache = state.ticket_images.clone();
+                let refresh = config.ticket_image_cache.refresh()?;
+                let cache = state.ticket_image_cache.clone();
                 let reservations_dir = config.reservations_dir.clone();
                 runtime.spawn(async move {
-                    warm_ticket_images(client, cache, refresh, reservations_dir).await;
+                    warm_ticket_image_cache(client, cache, refresh, reservations_dir).await;
                 });
             }
             runtime.block_on(serve(state, &listen, socket_mode))
@@ -335,7 +335,7 @@ async fn warm_geocode_cache(
 /// shortest refresh interval, so ones from new mail follow and the
 /// ones due a refresh get it. Like the geocode warm-up, problems are
 /// logged and the server carries on without them.
-async fn warm_ticket_images(
+async fn warm_ticket_image_cache(
     client: reqwest::Client,
     cache: wayfare::ticket_image::Cache,
     refresh: wayfare::ticket_image::Refresh,

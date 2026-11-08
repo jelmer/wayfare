@@ -93,7 +93,7 @@ pub struct AppState {
     /// warm-up task; read-only from here.
     pub geocode: crate::geocode::Cache,
     /// Tickets fetched from the URLs bookings link to.
-    pub ticket_images: crate::ticket_image::Cache,
+    pub ticket_image_cache: crate::ticket_image::Cache,
 }
 
 impl AppState {
@@ -1376,10 +1376,11 @@ pub(crate) fn linked_ticket_response(
     Ok(([(header::CONTENT_TYPE, cached.content_type.clone())], body).into_response())
 }
 
-/// A ticket the booking links to: the cached copy when there is one,
-/// folded away like a barcode, and otherwise the link itself.
+/// A ticket the booking links to, folded away like a barcode: wayfare's
+/// copy when it has one, and otherwise straight from the vendor, with a
+/// link beside it in case it isn't an image.
 fn linked_ticket(url: &str, state: &AppState) -> String {
-    match state.ticket_images.get(url) {
+    match state.ticket_image_cache.get(url) {
         Some(cached) if cached.content_type.starts_with("image/") => format!(
             "<details class=barcode><summary>Show ticket</summary>\
              <img src=\"{}\" alt=\"Ticket\"></details>",
@@ -1390,8 +1391,10 @@ fn linked_ticket(url: &str, state: &AppState) -> String {
             esc(&state.url(&format!("/ticket/{}", cached.slug))),
         ),
         None => format!(
-            "<span class=notes><a href=\"{}\" rel=noreferrer>Ticket</a></span>",
-            esc(url)
+            "<details class=barcode><summary>Show ticket</summary>\
+             <img src=\"{url}\" alt=\"Ticket\" referrerpolicy=no-referrer>\
+             <a href=\"{url}\" rel=noreferrer>Open</a></details>",
+            url = esc(url),
         ),
     }
 }
@@ -1771,7 +1774,7 @@ async fn ticket(
     State(state): State<Arc<AppState>>,
     AxumPath(slug): AxumPath<String>,
 ) -> Result<Response, Error> {
-    if let Some(cached) = state.ticket_images.by_slug(&slug) {
+    if let Some(cached) = state.ticket_image_cache.by_slug(&slug) {
         return linked_ticket_response(&cached)
             .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
     }

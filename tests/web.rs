@@ -90,7 +90,7 @@ fn app_based(root: &Path, base_path: &str) -> axum::Router {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
-        ticket_images: wayfare::ticket_image::Cache::in_dir(root.join("ticket-images")),
+        ticket_image_cache: wayfare::ticket_image::Cache::in_dir(root.join("ticket-images")),
     })
 }
 
@@ -223,8 +223,8 @@ async fn ticket_tokens_and_links_reach_the_page() {
     );
 }
 
-/// A ticket the booking links to is a link until wayfare has a copy,
-/// and then shows inline.
+/// A ticket the booking links to shows inline: from the vendor until
+/// wayfare has a copy, and then from that.
 #[tokio::test]
 async fn linked_tickets_show_once_cached() {
     let tmp = tempfile::tempdir().unwrap();
@@ -252,9 +252,14 @@ async fn linked_tickets_show_once_cached() {
         get_text(tmp.path(), &format!("/trip/{id}")).await.1
     };
 
+    // Not cached: the browser fetches it from the vendor.
     let body = trip_page().await;
     assert!(
-        body.contains(&format!("<a href=\"{barcode}\" rel=noreferrer>Ticket</a>")),
+        body.contains(&format!(
+            "<details class=barcode><summary>Show ticket</summary>\
+             <img src=\"{barcode}\" alt=\"Ticket\" referrerpolicy=no-referrer>\
+             <a href=\"{barcode}\" rel=noreferrer>Open</a></details>"
+        )),
         "{body}"
     );
 
@@ -292,7 +297,7 @@ async fn trip_page_shows_the_party_and_the_bookings() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
-        ticket_images: Default::default(),
+        ticket_image_cache: Default::default(),
     });
     let (status, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
@@ -360,7 +365,7 @@ async fn other_travellers_bookings_hide_and_reveal() {
             csrf: Default::default(),
             flight_status: None,
             geocode: Default::default(),
-            ticket_images: Default::default(),
+            ticket_image_cache: Default::default(),
         })
     };
 
@@ -431,7 +436,7 @@ async fn a_ticket_for_someone_else_is_labelled() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
-        ticket_images: Default::default(),
+        ticket_image_cache: Default::default(),
     });
     let (_, body) = get_text_with(app, "/trip/2026-05-lisbon?others=1").await;
     assert!(
@@ -1198,7 +1203,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
-        ticket_images: Default::default(),
+        ticket_image_cache: Default::default(),
     });
     let (status, body, _) = get_with(read_only, "/trip/2026-05-lisbon").await;
     assert_eq!(status, StatusCode::OK);
@@ -1215,7 +1220,7 @@ async fn editing_is_hidden_and_refused_without_a_store() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
-        ticket_images: Default::default(),
+        ticket_image_cache: Default::default(),
     });
     let response = read_only
         .oneshot(
@@ -1530,7 +1535,7 @@ async fn trip_page_shows_a_flight_status_pill() {
         csrf: Default::default(),
         flight_status: Some(Arc::new(service)),
         geocode: Default::default(),
-        ticket_images: Default::default(),
+        ticket_image_cache: Default::default(),
     });
 
     // The trip id is derived from the flight's date, so build the
@@ -1606,7 +1611,7 @@ async fn distant_flights_get_no_pill() {
         csrf: Default::default(),
         flight_status: Some(Arc::new(service)),
         geocode: Default::default(),
-        ticket_images: Default::default(),
+        ticket_image_cache: Default::default(),
     });
     let (code, body) = get_text_with(app, "/trip/2026-05-lisbon").await;
     assert_eq!(code, StatusCode::OK);
@@ -1731,7 +1736,7 @@ async fn home_endpoints_drop_from_the_map() {
             csrf: Default::default(),
             flight_status: None,
             geocode: Default::default(),
-            ticket_images: Default::default(),
+            ticket_image_cache: Default::default(),
         })
     };
 

@@ -61,7 +61,7 @@ fn app(root: &Path) -> axum::Router {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
-        ticket_images: Default::default(),
+        ticket_image_cache: Default::default(),
     })
 }
 
@@ -686,7 +686,7 @@ async fn a_readonly_deployment_refuses_trip_writes() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
-        ticket_images: Default::default(),
+        ticket_image_cache: Default::default(),
     });
     let body = r#"{"id": "x", "start": "2027-01-05", "end": "2027-01-15"}"#;
     let (status, _) = json_body(app, "POST", "/api/v1/trips", body).await;
@@ -706,7 +706,7 @@ async fn without_a_reservations_dir_uploads_are_refused() {
         csrf: Default::default(),
         flight_status: None,
         geocode: Default::default(),
-        ticket_images: Default::default(),
+        ticket_image_cache: Default::default(),
     });
     let body = r#"{"path": "2026/x.json", "content": {}}"#;
     let (status, _) = json_body(app, "POST", "/api/v1/reservations", body).await;
@@ -1070,20 +1070,31 @@ async fn linked_tickets_are_served_once_fetched() {
             csrf: Default::default(),
             flight_status: None,
             geocode: Default::default(),
-            ticket_images: cache.clone(),
+            ticket_image_cache: cache.clone(),
         })
     };
 
-    // Before the fetch both are links.
+    // Before the fetch both are listed with where they come from, for a
+    // client to fetch itself, and wayfare has neither.
+    let barcode_slug = wayfare::ticket_image::slug(&barcode);
+    let page_slug = wayfare::ticket_image::slug(&page);
     let (_, value) = get_json(app(), "/api/v1/reservations").await;
-    assert_eq!(value[0]["tickets"], serde_json::Value::Null);
     assert_eq!(
-        value[0]["actions"],
+        value[0]["tickets"],
         serde_json::json!([
-            {"name": "Ticket", "url": barcode},
-            {"name": "Ticket", "url": page},
+            {"slug": barcode_slug, "url": barcode, "provider": "Eurostar"},
+            {"slug": page_slug, "url": page, "provider": "Eurostar"},
         ])
     );
+    assert_eq!(value[0]["actions"], serde_json::Value::Null);
+    let (status, _) = call(
+        app(),
+        "GET",
+        &format!("/api/v1/tickets/{barcode_slug}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let client = wayfare::ticket_image::client().unwrap();
     let departs = "2026-10-15T17:04:00Z".parse().unwrap();
@@ -1091,18 +1102,17 @@ async fn linked_tickets_are_served_once_fetched() {
         [barcode.clone(), page.clone()].map(|url| wayfare::ticket_image::Linked { url, departs });
     wayfare::ticket_image::warm(&cache, &client, &Default::default(), wanted).await;
 
-    // The image is now a ticket; the HTML page wasn't one, so it stays
-    // a link.
+    // The image is cached now and says what it is; the HTML page wasn't
+    // a ticket, so it still isn't.
     let (_, value) = get_json(app(), "/api/v1/reservations").await;
-    let slug = wayfare::ticket_image::slug(&barcode);
     assert_eq!(
         value[0]["tickets"],
-        serde_json::json!([{"slug": slug, "content_type": "image/png", "provider": "Eurostar"}])
+        serde_json::json!([
+            {"slug": barcode_slug, "content_type": "image/png", "url": barcode, "provider": "Eurostar"},
+            {"slug": page_slug, "url": page, "provider": "Eurostar"},
+        ])
     );
-    assert_eq!(
-        value[0]["actions"],
-        serde_json::json!([{"name": "Ticket", "url": page}])
-    );
+    let slug = barcode_slug;
 
     let (status, body) = call(app(), "GET", &format!("/api/v1/tickets/{slug}"), None).await;
     assert_eq!(status, StatusCode::OK);
