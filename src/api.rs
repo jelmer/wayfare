@@ -241,6 +241,11 @@ struct ApiTrip {
     end: NaiveDate,
     #[serde(default)]
     reservations: Vec<String>,
+    /// Travellers named on the trip's bookings other than the
+    /// configured user, each listed once. Ignored on upload.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    #[schema(read_only)]
+    others: Vec<String>,
     /// Whether every booking on the trip has been cancelled. Ignored on
     /// upload.
     #[serde(
@@ -253,9 +258,15 @@ struct ApiTrip {
 }
 
 impl ApiTrip {
-    /// `trips` is the grouping the trip is looked up in, for whether it
-    /// has been cancelled.
-    fn new(t: &StoredTrip, trips: &[Trip]) -> Self {
+    /// `trips` is the grouping the trip is looked up in, for the
+    /// travellers named on its bookings and whether it has been
+    /// cancelled.
+    fn new(t: &StoredTrip, trips: &[Trip], user: &crate::config::User) -> Self {
+        let names = trips
+            .iter()
+            .flat_map(|trip| &trip.segments)
+            .filter(|s| t.reservations.contains(&s.source))
+            .flat_map(|s| s.under_name.iter().map(String::as_str));
         ApiTrip {
             id: t.id.clone(),
             name: t.name.clone(),
@@ -263,12 +274,18 @@ impl ApiTrip {
             start: t.start,
             end: t.end,
             reservations: t.reservations.clone(),
+            others: others(names, user),
             cancelled: trips
                 .iter()
                 .find(|trip| trip.id == t.id)
                 .is_some_and(Trip::is_cancelled),
         }
     }
+}
+
+/// The distinct names that aren't the user.
+fn others<'a>(names: impl IntoIterator<Item = &'a str>, user: &crate::config::User) -> Vec<String> {
+    crate::person::distinct(names.into_iter().filter(|name| !user.matches(name)))
 }
 
 fn store_of(state: &AppState) -> Result<Store, ApiError> {
@@ -300,7 +317,7 @@ async fn list_trips(
         .trips()
         .iter()
         .filter(|t| range.overlaps(t.start, t.end))
-        .map(|t| ApiTrip::new(t, &trips))
+        .map(|t| ApiTrip::new(t, &trips, &state.user))
         .collect();
     Ok(Json(out))
 }
@@ -327,7 +344,7 @@ async fn get_trip(
     let trip = store
         .get(&id)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
-    Ok(Json(ApiTrip::new(trip, &trips)))
+    Ok(Json(ApiTrip::new(trip, &trips, &state.user)))
 }
 
 /// A trip create request. Either name a trip the grouper already
@@ -376,7 +393,11 @@ async fn create_trip(
     let trip = store
         .get(&id)
         .ok_or_else(|| anyhow!("trip vanished after create: {id}"))?;
-    Ok((StatusCode::CREATED, Json(ApiTrip::new(trip, &trips))).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(ApiTrip::new(trip, &trips, &state.user)),
+    )
+        .into_response())
 }
 
 /// Upload a trip verbatim. The id in the URL wins over one in the
@@ -418,7 +439,7 @@ async fn put_trip(
     let saved = store
         .get(&id)
         .ok_or_else(|| anyhow!("trip vanished after save: {id}"))?;
-    Ok(Json(ApiTrip::new(saved, &trips)))
+    Ok(Json(ApiTrip::new(saved, &trips, &state.user)))
 }
 
 #[utoipa::path(
@@ -534,7 +555,7 @@ async fn merge_trips(
     let merged = store
         .get(&id)
         .ok_or_else(|| anyhow!("trip vanished after merge: {id}"))?;
-    Ok(Json(ApiTrip::new(merged, &trips)))
+    Ok(Json(ApiTrip::new(merged, &trips, &state.user)))
 }
 
 /// One point on a trip's map.
@@ -862,6 +883,14 @@ struct ApiReservation {
     /// Who the booking is for. A family booking names several people.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     under_name: Vec<String>,
+    /// Those in `under_name` other than the configured user, each
+    /// listed once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    others: Vec<String>,
+    /// Whether the booking names travellers but not the configured
+    /// user.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    for_others: bool,
     /// Whether the booking has been cancelled. A cancelled booking
     /// stays on its trip, but no longer shapes it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -897,7 +926,12 @@ struct ApiReservation {
 }
 
 impl ApiReservation {
-    fn new(segment: &Segment, trip: &Trip, images: &crate::ticket_image::Cache) -> Self {
+    fn new(
+        segment: &Segment,
+        trip: &Trip,
+        images: &crate::ticket_image::Cache,
+        user: &crate::config::User,
+    ) -> Self {
         let mut tickets: Vec<ApiTicket> = trip
             .tickets_for(segment)
             .into_iter()
@@ -926,6 +960,8 @@ impl ApiReservation {
             destination: segment.destination.as_ref().map(ApiPlace::from),
             service_code: segment.service_code(),
             under_name: segment.under_name.clone(),
+            others: others(segment.under_name.iter().map(String::as_str), user),
+            for_others: crate::trip::is_others_only(segment, user),
             cancelled: segment.cancelled,
             detail: segment.detail.clone(),
             url: segment.url.clone(),
@@ -1050,8 +1086,9 @@ async fn list_reservations(
     let mut out: Vec<ApiReservation> = trips
         .iter()
         .flat_map(|trip| {
-            trip.all_segments()
-                .map(|segment| ApiReservation::new(segment, trip, &state.ticket_image_cache))
+            trip.all_segments().map(|segment| {
+                ApiReservation::new(segment, trip, &state.ticket_image_cache, &state.user)
+            })
         })
         .filter(|r| range.overlaps(r.start_date, r.end_date))
         .collect();

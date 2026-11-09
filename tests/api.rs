@@ -51,7 +51,11 @@ fn fixture(root: &Path) {
 }
 
 fn app(root: &Path) -> axum::Router {
-    router(AppState {
+    router(state(root))
+}
+
+fn state(root: &Path) -> AppState {
+    AppState {
         trips_dir: Some(root.join("trips")),
         reservations_dir: Some(root.join("reservations")),
         tickets_dir: Some(root.join("tickets")),
@@ -62,7 +66,7 @@ fn app(root: &Path) -> axum::Router {
         flight_status: None,
         geocode: Default::default(),
         ticket_image_cache: Default::default(),
-    })
+    }
 }
 
 async fn call(
@@ -1195,4 +1199,83 @@ async fn cancellations_are_marked() {
     let (_, value) = get_json(app(tmp.path()), "/api/v1/trips").await;
     assert_eq!(value.as_array().unwrap().len(), 1);
     assert_eq!(value[0]["cancelled"], true);
+}
+
+/// Travellers other than the configured user are listed on each
+/// reservation and, once each, on the trip.
+#[tokio::test]
+async fn other_travellers_are_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/eurostar-hzjqmt.json",
+        br#"{"@type":"TrainReservation","reservationNumber":"HZJQMT",
+            "underName":[{"name":"Jelmer Vernooij"},{"name":"SAM EXAMPLE"}],
+            "reservationFor":{"@type":"TrainTrip",
+              "trainNumber":"9114",
+              "departureStation":{"name":"London St Pancras"},
+              "arrivalStation":{"name":"Rotterdam Centraal"},
+              "departureTime":"2026-05-15T18:04:00+01:00",
+              "arrivalTime":"2026-05-15T22:32:00+02:00"}}"#,
+    );
+    write(
+        tmp.path(),
+        "reservations/2026/eurostar-qq1234.json",
+        br#"{"@type":"TrainReservation","reservationNumber":"QQ1234",
+            "underName":[{"name":"Sam Example"},{"name":"Cara"}],
+            "reservationFor":{"@type":"TrainTrip",
+              "trainNumber":"9116",
+              "departureStation":{"name":"London St Pancras"},
+              "arrivalStation":{"name":"Rotterdam Centraal"},
+              "departureTime":"2026-05-15T19:04:00+01:00",
+              "arrivalTime":"2026-05-15T23:32:00+02:00"}}"#,
+    );
+    let mut state = state(tmp.path());
+    state.user = wayfare::config::User {
+        names: vec!["Jelmer".to_string()],
+        emails: Vec::new(),
+    };
+    let app = router(state);
+
+    let (status, value) = get_json(app.clone(), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let field = |source: &str, name: &str| {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["source"] == source)
+            .map(|r| r.get(name).cloned())
+            .expect("reservation")
+    };
+    assert_eq!(
+        field("2026/eurostar-hzjqmt.json", "others"),
+        Some(serde_json::json!(["SAM EXAMPLE"]))
+    );
+    assert_eq!(field("2026/eurostar-hzjqmt.json", "for_others"), None);
+    assert_eq!(
+        field("2026/eurostar-qq1234.json", "others"),
+        Some(serde_json::json!(["Sam Example", "Cara"]))
+    );
+    assert_eq!(
+        field("2026/eurostar-qq1234.json", "for_others"),
+        Some(serde_json::json!(true))
+    );
+    assert_eq!(field("2026/hotel-alegria-h-55120.json", "others"), None);
+
+    let (status, value) = get_json(app, "/api/v1/trips").await;
+    assert_eq!(status, StatusCode::OK);
+    let trip = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| {
+            t["reservations"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("2026/eurostar-hzjqmt.json"))
+        })
+        .expect("trip with the train");
+    assert_eq!(trip["others"], serde_json::json!(["Sam Example", "Cara"]));
 }
