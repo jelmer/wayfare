@@ -43,7 +43,7 @@ use crate::edit::{self, Fields};
 use crate::html::{esc, page};
 use crate::map::{self, Stop, Visit};
 use crate::model::{Money, Seat, Segment, SegmentKind};
-use crate::stats::{DayCount, DaysAway, Totals, Travelled};
+use crate::stats::{self, DayCount, DaysAway, Totals, Travelled};
 use crate::store::{self, Reservations, Ticket};
 use crate::trip::{self, Booking, Grouper, Layover, Trip, format_duration};
 use crate::trips::Store;
@@ -492,29 +492,24 @@ fn travelled_label(t: &Travelled) -> String {
 /// summing up that year. `past` is newest first, so a year's trips
 /// are consecutive.
 fn past_by_year(past: &[Trip], state: &AppState) -> String {
-    // Counted over every past trip, so a trip over New Year adds its
-    // days to both years.
-    let days = DaysAway::of(past, Utc::now().date_naive());
     let mut out = String::new();
-    for trips in past.chunk_by(|a, b| a.start_date().year() == b.start_date().year()) {
-        let year = trips[0].start_date().year();
-        let _ = write!(out, "<h3 class=year>{year}</h3>");
-        out.push_str(&year_summary(trips, days.years.get(&year)));
-        out.push_str(&trip_list(trips, state));
+    for year in stats::past_years(past, Utc::now().date_naive()) {
+        let _ = write!(out, "<h3 class=year>{}</h3>", year.year);
+        out.push_str(&year_summary(&year.totals, &year.days));
+        out.push_str(&trip_list(year.trips, state));
     }
     out
 }
 
 /// One line on a year's trips: how many, days away, nights, journeys,
 /// distance and countries. A count of zero is left out.
-fn year_summary(trips: &[Trip], days: Option<&DayCount>) -> String {
-    let t = Totals::of(trips);
+fn year_summary(t: &Totals, days: &DayCount) -> String {
     let count = |n: usize, one: &str, many: &str| match n {
         1 => format!("1 {one}"),
         n => format!("{n} {many}"),
     };
     let mut parts = vec![count(t.trips, "trip", "trips")];
-    if let Some(days) = days.filter(|d| d.total() > 0) {
+    if days.total() > 0 {
         parts.push(count(days.total() as usize, "day away", "days away"));
     }
     if t.nights > 0 {

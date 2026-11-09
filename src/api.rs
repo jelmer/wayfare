@@ -26,7 +26,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
@@ -34,7 +34,7 @@ use utoipa_axum::routes;
 
 use crate::edit::{self, Fields};
 use crate::model::{Action, Barcode, Money, Place, Seat, Segment};
-use crate::stats::{Totals, Travelled};
+use crate::stats::{DaysAway, Totals, Travelled, past_years};
 use crate::store::{Reservations, Ticket};
 use crate::trip::Trip;
 use crate::trips::{Store, StoredTrip};
@@ -672,10 +672,9 @@ async fn remove_reservation_from_trip(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Aggregate totals across every trip, as the CLI's `stats` prints
-/// and the index page shows.
+/// Aggregate totals across a set of trips.
 #[derive(Debug, Serialize, ToSchema)]
-struct ApiStats {
+struct ApiTotals {
     trips: usize,
     nights: i64,
     /// Each carries `journeys`, `unknown_route` and `distance_km`;
@@ -690,9 +689,9 @@ struct ApiStats {
     cost: std::collections::BTreeMap<String, f64>,
 }
 
-impl From<Totals> for ApiStats {
+impl From<Totals> for ApiTotals {
     fn from(t: Totals) -> Self {
-        ApiStats {
+        ApiTotals {
             trips: t.trips,
             nights: t.nights,
             flights: t.flights,
@@ -702,6 +701,100 @@ impl From<Totals> for ApiStats {
             cost: t.cost,
         }
     }
+}
+
+/// Aggregate stats across every trip: the totals the CLI's `stats`
+/// prints, plus what the index page draws its charts, world map and
+/// year headings from.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiStats {
+    #[serde(flatten)]
+    totals: ApiTotals,
+    days_away: ApiDaysAway,
+    /// Every place any trip reached, for a world map. Places collapse
+    /// by coordinate, so a city visited on several trips is one entry.
+    visited: Vec<ApiVisit>,
+    /// The trips that have ended, per year they started in, newest
+    /// first.
+    past_years: Vec<ApiYearSummary>,
+}
+
+/// Calendar days away from home. Departure and return day both
+/// count, and a day covered by overlapping trips counts once.
+/// `past` is days up to and including today, `planned` the days
+/// after it.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiDaysAway {
+    /// Every year from the first trip's to the last one's, oldest
+    /// first, including years with no days away.
+    years: Vec<ApiYearDays>,
+    /// Every month in the same range, oldest first.
+    months: Vec<ApiMonthDays>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiYearDays {
+    year: i32,
+    past: u32,
+    planned: u32,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiMonthDays {
+    year: i32,
+    /// 1 to 12.
+    month: u32,
+    past: u32,
+    planned: u32,
+}
+
+impl From<DaysAway> for ApiDaysAway {
+    fn from(d: DaysAway) -> Self {
+        ApiDaysAway {
+            years: d
+                .years
+                .into_iter()
+                .map(|(year, c)| ApiYearDays {
+                    year,
+                    past: c.past,
+                    planned: c.planned,
+                })
+                .collect(),
+            months: d
+                .months
+                .into_iter()
+                .map(|((year, month), c)| ApiMonthDays {
+                    year,
+                    month,
+                    past: c.past,
+                    planned: c.planned,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A place on the world map.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiVisit {
+    lat: f64,
+    lon: f64,
+    label: String,
+    /// How many trips touched this place.
+    trips: usize,
+}
+
+/// One year of past trips, as the index page's year headings sum it
+/// up.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiYearSummary {
+    year: i32,
+    /// Days away within the year, past and planned together. Counted
+    /// over every past trip, so a trip over New Year adds its days
+    /// to both years.
+    days_away: u32,
+    #[serde(flatten)]
+    totals: ApiTotals,
 }
 
 #[utoipa::path(
@@ -714,7 +807,36 @@ impl From<Totals> for ApiStats {
 )]
 async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiStats>, ApiError> {
     let (_, trips) = state.view().await?;
-    Ok(Json(ApiStats::from(Totals::of(trips.iter()))))
+    let now = Utc::now();
+    let today = now.date_naive();
+    let all: Vec<&Trip> = trips.iter().collect();
+    let visited = crate::map::visited(&all, &state.geocode)
+        .await
+        .into_iter()
+        .map(|v| ApiVisit {
+            lat: v.coord.lat,
+            lon: v.coord.lon,
+            label: v.label,
+            trips: v.trips,
+        })
+        .collect();
+    let days_away = DaysAway::of(trips.iter(), today).into();
+    let totals = Totals::of(trips.iter()).into();
+    let (_, past) = crate::trip::partition(trips, now);
+    let past_years = past_years(&past, today)
+        .into_iter()
+        .map(|y| ApiYearSummary {
+            year: y.year,
+            days_away: y.days.total(),
+            totals: y.totals.into(),
+        })
+        .collect();
+    Ok(Json(ApiStats {
+        totals,
+        days_away,
+        visited,
+        past_years,
+    }))
 }
 
 /// A place on a reservation, flattened to the fields a caller can act
