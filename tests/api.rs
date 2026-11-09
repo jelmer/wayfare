@@ -549,6 +549,156 @@ async fn the_url_id_wins_over_the_body_id_on_put() {
 }
 
 #[tokio::test]
+async fn patching_a_trip_changes_only_the_fields_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = json_body(
+        app(tmp.path()),
+        "PATCH",
+        "/api/v1/trips/2026-05-lisbon",
+        r#"{"name":" Spring break ","destinations":["Lisbon"," Sintra"],"end":"2026-05-18"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["name"], "Spring break");
+    assert_eq!(
+        value["destinations"],
+        serde_json::json!(["Lisbon", "Sintra"])
+    );
+    assert_eq!(value["start"], "2026-05-14");
+    assert_eq!(value["end"], "2026-05-18");
+    assert_eq!(
+        value["reservations"],
+        serde_json::json!([
+            "2026/hotel-alegria-h-55120.json",
+            "2026/klm-xk9p2r-2026-05-14.json",
+            "2026/klm-xk9p2r-2026-05-17.json",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn patched_fields_survive_regrouping() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = json_body(
+        app(tmp.path()),
+        "PATCH",
+        "/api/v1/trips/2026-05-lisbon",
+        r#"{"destinations":["Portugal"],"end":"2026-05-18"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+
+    // Every read regroups; unpinned fields would be re-derived from the
+    // bookings here.
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/trips/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["destinations"], serde_json::json!(["Portugal"]));
+    assert_eq!(value["end"], "2026-05-18");
+    let stored = fs::read_to_string(tmp.path().join("trips/2026-05-lisbon.yaml")).unwrap();
+    let stored: serde_json::Value = serde_norway::from_str(&stored).unwrap();
+    assert_eq!(stored["pinned"], serde_json::json!(["destinations", "end"]));
+}
+
+#[tokio::test]
+async fn patching_an_empty_or_null_name_clears_it() {
+    for name in [r#""""#, "null"] {
+        let tmp = tempfile::tempdir().unwrap();
+        fixture(tmp.path());
+        json_body(
+            app(tmp.path()),
+            "PATCH",
+            "/api/v1/trips/2026-05-lisbon",
+            r#"{"name":"Spring break"}"#,
+        )
+        .await;
+
+        let (status, value) = json_body(
+            app(tmp.path()),
+            "PATCH",
+            "/api/v1/trips/2026-05-lisbon",
+            &format!(r#"{{"name":{name}}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {value}");
+        assert_eq!(value.get("name"), None, "{name}: {value}");
+        let stored = fs::read_to_string(tmp.path().join("trips/2026-05-lisbon.yaml")).unwrap();
+        let stored: serde_json::Value = serde_norway::from_str(&stored).unwrap();
+        assert_eq!(stored.get("pinned"), None, "{name}: {stored}");
+    }
+}
+
+#[tokio::test]
+async fn patching_rejects_what_it_cannot_apply() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    for (body, error) in [
+        (r#"{"destinations":[]}"#, "destinations cannot be cleared"),
+        (r#"{"destinations":null}"#, "destinations cannot be cleared"),
+        (
+            r#"{"destinations":["Lisbon"," "]}"#,
+            "destinations cannot be blank",
+        ),
+        (r#"{"start":null}"#, "start cannot be cleared"),
+        (r#"{"end":null}"#, "end cannot be cleared"),
+        (
+            r#"{"end":"2026-05-01"}"#,
+            "trip \"2026-05-lisbon\" ends (2026-05-01) before it starts (2026-05-14)",
+        ),
+    ] {
+        let (status, value) = json_body(
+            app(tmp.path()),
+            "PATCH",
+            "/api/v1/trips/2026-05-lisbon",
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {value}");
+        assert_eq!(value["error"], error, "{body}");
+    }
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/trips/2026-05-lisbon").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["destinations"], serde_json::json!(["Lisbon"]));
+    assert_eq!(value["end"], "2026-05-17");
+}
+
+#[tokio::test]
+async fn patching_refuses_fields_it_does_not_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, _) = call(
+        app(tmp.path()),
+        "PATCH",
+        "/api/v1/trips/2026-05-lisbon",
+        Some(r#"{"reservations":[]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn patching_an_unknown_trip_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = json_body(
+        app(tmp.path()),
+        "PATCH",
+        "/api/v1/trips/nope",
+        r#"{"name":"x"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["error"], "no such trip: nope");
+}
+
+#[tokio::test]
 async fn deleting_a_trip_removes_the_file() {
     let tmp = tempfile::tempdir().unwrap();
     let body = r#"{"id": "2027-01-japan", "start": "2027-01-05", "end": "2027-01-15"}"#;
