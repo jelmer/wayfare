@@ -2421,17 +2421,11 @@ fn duration_label(seg: &Segment) -> Option<String> {
     if seg.start.is_date_only() || end.is_date_only() {
         return None;
     }
-    let minutes = (end.instant() - seg.start.instant()).num_minutes();
-    if minutes <= 0 {
+    let length = end.instant() - seg.start.instant();
+    if length.num_minutes() <= 0 {
         return None;
     }
-    let hours = minutes / 60;
-    let mins = minutes % 60;
-    match (hours, mins) {
-        (0, m) => Some(format!("{m}m")),
-        (h, 0) => Some(format!("{h}h")),
-        (h, m) => Some(format!("{h}h {m}m")),
-    }
+    Some(format_duration(length))
 }
 
 fn render_where_fact(out: &mut String, segment: Option<&Segment>, extras: &ReservationExtras) {
@@ -2905,6 +2899,8 @@ mod tests {
             checkin_opens: None,
         };
         assert_eq!(duration_label(&seg).as_deref(), Some("4h 28m"));
+        seg.end = Some(crate::model::parse_timestamp("2026-09-08T20:34:00").unwrap());
+        assert_eq!(duration_label(&seg).as_deref(), Some("1d 2h 30m"));
         seg.kind = SegmentKind::Lodging;
         seg.start = crate::model::parse_timestamp("2026-08-09").unwrap();
         seg.end = Some(crate::model::parse_timestamp("2026-08-14").unwrap());
