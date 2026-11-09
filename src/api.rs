@@ -26,14 +26,14 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::edit::{self, Fields};
-use crate::model::{Action, Barcode, Money, Place, Seat, Segment};
+use crate::model::{Action, Barcode, Money, Place, Seat, Segment, Timestamp};
 use crate::stats::{DaysAway, Totals, Travelled, past_years};
 use crate::store::{Reservations, Ticket};
 use crate::trip::{Layover, Trip};
@@ -1270,9 +1270,23 @@ struct ApiReservation {
     provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reservation_number: Option<String>,
+    /// Local wall-clock time as the booking gives it: `YYYY-MM-DD HH:MM`,
+    /// or `YYYY-MM-DD` when it names a day but no time of day.
     start: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     end: Option<String>,
+    /// The exact moment `start` names, as RFC 3339 with the offset the
+    /// booking gave. Absent when the booking carries no offset (a
+    /// floating time) or no time of day (a bare date): those name no
+    /// single moment, and the iCalendar feed exports them as floating
+    /// `DATE-TIME` and `DATE` values respectively.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    start_at: Option<DateTime<FixedOffset>>,
+    /// The exact moment `end` names, on the same terms as `start_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    end_at: Option<DateTime<FixedOffset>>,
     /// The dates the segment covers, which are what `?from=`/`?to=`
     /// match against.
     start_date: NaiveDate,
@@ -1398,6 +1412,8 @@ impl ApiReservation {
             reservation_number: segment.reservation_number.clone(),
             start: segment.start.to_string(),
             end: segment.end.map(|e| e.to_string()),
+            start_at: segment.start.zoned(),
+            end_at: segment.end.and_then(Timestamp::zoned),
             start_date: segment.start.date(),
             end_date: segment.end.unwrap_or(segment.start).date(),
             origin: segment.origin.as_ref().map(ApiPlace::from),
