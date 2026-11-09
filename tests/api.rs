@@ -1279,3 +1279,43 @@ async fn other_travellers_are_listed() {
         .expect("trip with the train");
     assert_eq!(trip["others"], serde_json::json!(["Sam Example", "Cara"]));
 }
+
+/// A trip lists its booking references with the travellers on each,
+/// one spelling per person, cancelled legs included.
+#[tokio::test]
+async fn trips_list_their_bookings() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let name = |source: &str, names: &[&str]| {
+        let path = tmp.path().join("reservations").join(source);
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        v["underName"] = names
+            .iter()
+            .map(|n| serde_json::json!({ "name": n }))
+            .collect();
+        fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    name(
+        "2026/klm-xk9p2r-2026-05-14.json",
+        &["SAM EXAMPLE", "Jelmer Vernooij"],
+    );
+    name(
+        "2026/klm-xk9p2r-2026-05-17.json",
+        &["Jelmer Vernooij", "Sam Example"],
+    );
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/trips").await;
+    assert_eq!(status, StatusCode::OK);
+    let id = value[0]["id"].as_str().unwrap().to_string();
+    cancel(tmp.path(), "2026/klm-xk9p2r-2026-05-17.json");
+
+    let expected = serde_json::json!([
+        {"reference": "H-55120"},
+        {"reference": "XK9P2R", "travellers": ["Sam Example", "Jelmer Vernooij"]},
+    ]);
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/trips").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value[0]["bookings"], expected);
+    let (status, value) = get_json(app(tmp.path()), &format!("/api/v1/trips/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["bookings"], expected);
+}
