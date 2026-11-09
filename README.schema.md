@@ -73,9 +73,9 @@ means the booking stands.
 
 A cancelled booking keeps the rest of its fields, but it no longer
 shapes trips: it does not start or extend one, and it is left out of
-statistics, maps and the API's reservation listing. It still joins the
-trip whose days it falls in, or stays on the trip it was filed on,
-listed as cancelled and exported to the trip's iCal feed with
+statistics and maps. It still joins the trip whose days it falls in, or
+stays on the trip it was filed on, listed as cancelled (with
+`cancelled: true` in the API) and exported to the trip's iCal feed with
 `STATUS:CANCELLED`. One that falls in no trip shows up among the
 unfiled reservations.
 
