@@ -1063,6 +1063,15 @@ struct ApiReservation {
     /// stays on its trip, but no longer shapes it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     cancelled: bool,
+    /// `reservationStatus` in words, as the web page shows it:
+    /// "Confirmed", "Pending", "Hold". Use `cancelled` to tell whether
+    /// the booking is off; it also understands spellings this passes
+    /// through unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    /// The day the booking was made, when the confirmation says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    booked_on: Option<NaiveDate>,
     /// Free-text detail: party size for a restaurant, the event name.
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
@@ -1131,6 +1140,11 @@ impl ApiReservation {
             others: others(segment.under_name.iter().map(String::as_str), user),
             for_others: crate::trip::is_others_only(segment, user),
             cancelled: segment.cancelled,
+            status: segment
+                .status
+                .as_deref()
+                .map(crate::model::reservation_status_label),
+            booked_on: segment.booking_time.map(|t| t.date()),
             detail: segment.detail.clone(),
             url: segment.url.clone(),
             actions,

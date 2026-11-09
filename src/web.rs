@@ -2100,7 +2100,7 @@ impl ReservationExtras {
         extras.status = value
             .get("reservationStatus")
             .and_then(|v| v.as_str())
-            .map(reservation_status_label);
+            .map(crate::model::reservation_status_label);
         extras.booking_time = value
             .get("bookingTime")
             .and_then(|v| v.as_str())
@@ -2108,14 +2108,6 @@ impl ReservationExtras {
 
         extras
     }
-}
-
-/// Trim `http://schema.org/ReservationConfirmed` down to the
-/// human-friendly tail ("Confirmed"). Any other URL passes through
-/// unchanged.
-fn reservation_status_label(raw: &str) -> String {
-    let tail = raw.rsplit('/').next().unwrap_or(raw);
-    tail.strip_prefix("Reservation").unwrap_or(tail).to_string()
 }
 
 /// `"2026-06-25T22:02:50Z"` → `"25 June 2026"`, or None if the
@@ -2747,21 +2739,6 @@ mod tests {
         assert_eq!(extras.country.as_deref(), Some("ES"));
     }
 
-    #[test]
-    fn reservation_status_label_trims_url_and_prefix() {
-        assert_eq!(
-            reservation_status_label("http://schema.org/ReservationConfirmed"),
-            "Confirmed"
-        );
-        assert_eq!(
-            reservation_status_label("https://schema.org/ReservationCancelled"),
-            "Cancelled"
-        );
-        // Non-URL passes through unchanged: some extractors emit the
-        // bare word already.
-        assert_eq!(reservation_status_label("Confirmed"), "Confirmed");
-    }
-
     /// The monthly chart covers only the last five years, while the
     /// yearly chart keeps every year.
     #[test]
@@ -2815,6 +2792,8 @@ mod tests {
             barcodes: Vec::new(),
             ticket_urls: Vec::new(),
             cancelled: false,
+            status: None,
+            booking_time: None,
         };
         assert_eq!(duration_label(&seg).as_deref(), Some("4h 28m"));
         seg.kind = SegmentKind::Lodging;
@@ -2850,6 +2829,8 @@ mod tests {
             barcodes: Vec::new(),
             ticket_urls: Vec::new(),
             cancelled: false,
+            status: None,
+            booking_time: None,
         };
         let extras = ReservationExtras {
             email: Some("traveller@example.com".to_string()),

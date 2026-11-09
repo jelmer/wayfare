@@ -442,6 +442,8 @@ mod tests {
             barcodes: Vec::new(),
             ticket_urls: Vec::new(),
             cancelled: false,
+            status: None,
+            booking_time: None,
         }
     }
 
