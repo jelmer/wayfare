@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde::Deserialize;
 
 /// What kind of thing a segment is. Mirrors the schema.org
@@ -247,7 +247,34 @@ pub struct Money {
     pub currency: String,
 }
 
+/// How long a segment lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Length {
+    /// A stay, in nights. Check-in and check-out times are hotel-side
+    /// (three in the afternoon, eleven the next morning) and reading
+    /// them as raw hours undersells the stay.
+    Nights(i64),
+    /// Anything else, between the two instants.
+    Timed(Duration),
+}
+
 impl Segment {
+    /// How long the segment lasts, when its end is known and comes
+    /// after its start. A timed segment needs a time of day at both
+    /// ends.
+    pub fn length(&self) -> Option<Length> {
+        let end = self.end?;
+        if self.kind == SegmentKind::Lodging {
+            let nights = (end.date() - self.start.date()).num_days();
+            return (nights > 0).then_some(Length::Nights(nights));
+        }
+        if self.start.is_date_only() || end.is_date_only() {
+            return None;
+        }
+        let length = end.instant() - self.start.instant();
+        (length.num_minutes() > 0).then_some(Length::Timed(length))
+    }
+
     /// One-line description, the way it reads on the timeline.
     pub fn summary(&self) -> String {
         match self.kind {
@@ -1725,6 +1752,50 @@ mod tests {
             s.origin.unwrap().address.as_deref(),
             Some("Rua Garrett 12, Lisbon, Portugal")
         );
+    }
+
+    #[test]
+    fn a_flight_lasts_between_its_instants() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "reservationFor": {
+                "departureAirport": {"iataCode": "AMS"},
+                "arrivalAirport": {"iataCode": "LIS"},
+                "departureTime": "2026-05-14T07:25:00+02:00",
+                "arrivalTime": "2026-05-14T09:50:00+01:00"
+            }
+        }));
+        assert_eq!(s.length(), Some(Length::Timed(Duration::minutes(205))));
+    }
+
+    #[test]
+    fn a_stay_lasts_nights() {
+        let s = one(json!({
+            "@type": "LodgingReservation",
+            "checkinTime": "2026-05-14T15:00:00",
+            "checkoutTime": "2026-05-18T11:00:00",
+            "reservationFor": {"name": "Hotel Alegria"}
+        }));
+        assert_eq!(s.length(), Some(Length::Nights(4)));
+    }
+
+    #[test]
+    fn a_length_needs_times_in_order() {
+        let mut s = one(json!({
+            "@type": "EventReservation",
+            "reservationFor": {
+                "name": "Beethoven 9",
+                "startDate": "2026-05-16T20:00:00",
+                "endDate": "2026-05-16"
+            }
+        }));
+        assert_eq!(s.length(), None);
+        s.end = None;
+        assert_eq!(s.length(), None);
+        s.end = parse_timestamp("2026-05-16T19:00:00");
+        assert_eq!(s.length(), None);
+        s.end = parse_timestamp("2026-05-16T22:15:00");
+        assert_eq!(s.length(), Some(Length::Timed(Duration::minutes(135))));
     }
 
     /// A hotel is itself a Place, so its coordinates sit on

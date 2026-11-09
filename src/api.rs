@@ -36,7 +36,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::edit::{self, Fields};
-use crate::model::{Action, Barcode, Money, Place, Seat, Segment, Timestamp};
+use crate::model::{Action, Barcode, Length, Money, Place, Seat, Segment, Timestamp};
 use crate::stats::{DaysAway, Totals, Travelled, past_years};
 use crate::store::{Reservations, Ticket};
 use crate::trip::{Layover, Trip};
@@ -1310,6 +1310,16 @@ struct ApiReservation {
     /// match against.
     start_date: NaiveDate,
     end_date: NaiveDate,
+    /// How long a timed booking lasts, in minutes, between the real
+    /// instants: `start` and `end` are wall-clock times, so a flight
+    /// across time zones can't be measured from them. Absent for a
+    /// stay, and when either end lacks a time of day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_minutes: Option<i64>,
+    /// How many nights a stay lasts. Only set for lodging, which is
+    /// counted in nights instead of `duration_minutes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nights: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<ApiPlace>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1435,6 +1445,7 @@ impl ApiReservation {
                 .position(|s| std::ptr::eq(s, segment))
                 .and_then(|index| trip.layover_before(index))
         });
+        let length = segment.length();
         ApiReservation {
             source: segment.source.clone(),
             kind: segment.kind.as_str(),
@@ -1448,6 +1459,14 @@ impl ApiReservation {
             end_at: segment.end.and_then(Timestamp::zoned),
             start_date: segment.start.date(),
             end_date: segment.end.unwrap_or(segment.start).date(),
+            duration_minutes: match length {
+                Some(Length::Timed(d)) => Some(d.num_minutes()),
+                _ => None,
+            },
+            nights: match length {
+                Some(Length::Nights(n)) => Some(n),
+                _ => None,
+            },
             origin: segment.origin.as_ref().map(ApiPlace::from),
             destination: segment.destination.as_ref().map(ApiPlace::from),
             service_code: segment.service_code(),
