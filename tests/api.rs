@@ -216,6 +216,25 @@ async fn creating_an_inferred_trip_pins_it() {
     assert!(tmp.path().join("trips/2026-05-lisbon.yaml").exists());
 }
 
+/// Creating an empty trip under the id of one already stored must not
+/// replace it and lose the bookings filed on it.
+#[tokio::test]
+async fn creating_a_trip_under_a_taken_id_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (_, value) = get_json(app(tmp.path()), "/api/v1/trips/2026-05-lisbon").await;
+    assert_eq!(value["reservations"].as_array().unwrap().len(), 3);
+
+    let body = r#"{"id": "2026-05-lisbon", "start": "2027-01-05", "end": "2027-01-15"}"#;
+    let (status, value) = json_body(app(tmp.path()), "POST", "/api/v1/trips", body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(value["error"], "trip 2026-05-lisbon already exists");
+
+    let (_, value) = get_json(app(tmp.path()), "/api/v1/trips/2026-05-lisbon").await;
+    assert_eq!(value["reservations"].as_array().unwrap().len(), 3);
+    assert_eq!(value["start"], "2026-05-14");
+}
+
 #[tokio::test]
 async fn listing_trips_returns_the_stored_ones() {
     let tmp = tempfile::tempdir().unwrap();

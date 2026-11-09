@@ -95,7 +95,8 @@ impl IntoResponse for ApiError {
 /// prefixes exactly so this mapping stays honest: `no such ...` is a
 /// stale reference (404), `bad reservation path`, `does not hold` and
 /// `before it starts` and `named more than once` are caller mistakes
-/// (400), anything else is the server (500).
+/// (400), `already exists` is a clash (409), anything else is the
+/// server (500).
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         let message = format!("{e:#}");
@@ -108,6 +109,8 @@ impl From<anyhow::Error> for ApiError {
             || message.contains("named more than once")
         {
             StatusCode::BAD_REQUEST
+        } else if message.contains("already exists") {
+            StatusCode::CONFLICT
         } else {
             StatusCode::INTERNAL_SERVER_ERROR
         };
@@ -373,6 +376,7 @@ struct CreateTripBody {
         (status = 201, description = "Trip created", body = ApiTrip),
         (status = 400, description = "Bad request", body = ApiErrorBody),
         (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 409, description = "A trip with that id already exists", body = ApiErrorBody),
     ),
     tag = "trips",
 )]
