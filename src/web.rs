@@ -1237,7 +1237,7 @@ fn segment_entry(
 
     let mut notes: Vec<String> = Vec::new();
     if let Some(status) = status {
-        notes.extend(status_notes(status));
+        notes.extend(status_notes(status).iter().map(|note| esc(note)));
     }
     if let Some(provider) = &segment.provider {
         // For a stay or a meal the provider is already the summary.
@@ -1338,8 +1338,8 @@ fn status_pill(status: &crate::flight_status::Status) -> String {
 
 /// Extra flight-status detail worth putting in the notes row: delay
 /// amount, and any assigned gate/terminal. Skipped when the provider
-/// gave us nothing beyond the pill.
-fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
+/// gave us nothing beyond the pill. Plain text, for the API as well.
+pub(crate) fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
     let mut notes = Vec::new();
     if let (Some(sched), Some(actual)) = (status.scheduled_departure, status.actual_departure) {
         let delta = actual.signed_duration_since(sched);
@@ -1350,18 +1350,18 @@ fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
             } else {
                 format!("Departing {} early", trip::format_duration(-delta))
             };
-            notes.push(esc(&label));
+            notes.push(label);
         }
     }
     let mut gate = String::new();
     if let Some(t) = &status.departure_terminal {
-        gate.push_str(&format!("Terminal {}", esc(t)));
+        gate.push_str(&format!("Terminal {t}"));
     }
     if let Some(g) = &status.departure_gate {
         if !gate.is_empty() {
             gate.push(' ');
         }
-        gate.push_str(&format!("Gate {}", esc(g)));
+        gate.push_str(&format!("Gate {g}"));
     }
     if !gate.is_empty() {
         notes.push(gate);

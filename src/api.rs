@@ -26,7 +26,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
@@ -59,6 +59,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .routes(routes!(get_trip, put_trip, patch_trip, delete_trip))
         .routes(routes!(trip_ical))
         .routes(routes!(trip_map))
+        .routes(routes!(trip_flight_status))
         .routes(routes!(merge_trips))
         .routes(routes!(get_ticket))
         .routes(routes!(add_reservation_to_trip))
@@ -768,6 +769,131 @@ async fn trip_map(
             })
             .collect(),
     }))
+}
+
+/// Live status of one flight, as the trip page's pill and notes show
+/// it. Times are UTC; any of them can be missing.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiFlightStatus {
+    /// The leg this is for: its `source` and `start` as
+    /// `/api/v1/reservations` lists them. A reservation file can hold
+    /// several legs, so `source` alone doesn't identify one.
+    source: String,
+    start: String,
+    state: crate::flight_status::State,
+    /// `state` as the pill words it.
+    label: &'static str,
+    /// What the trip page adds below the pill: how late or early the
+    /// flight departs, and its terminal and gate.
+    notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduled_departure: Option<DateTime<Utc>>,
+    /// Actual, or failing that revised, departure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual_departure: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduled_arrival: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual_arrival: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    departure_terminal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    departure_gate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arrival_terminal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arrival_gate: Option<String>,
+    /// When the provider was asked. Statuses are cached for a while to
+    /// save quota.
+    fetched_at: DateTime<Utc>,
+}
+
+impl ApiFlightStatus {
+    fn new((source, start): crate::web::StatusKey, status: crate::flight_status::Status) -> Self {
+        ApiFlightStatus {
+            source,
+            start,
+            state: status.state,
+            label: status.state.label(),
+            notes: crate::web::status_notes(&status),
+            scheduled_departure: status.scheduled_departure,
+            actual_departure: status.actual_departure,
+            scheduled_arrival: status.scheduled_arrival,
+            actual_arrival: status.actual_arrival,
+            departure_terminal: status.departure_terminal,
+            departure_gate: status.departure_gate,
+            arrival_terminal: status.arrival_terminal,
+            arrival_gate: status.arrival_gate,
+            fetched_at: status.fetched_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiFlightStatuses {
+    statuses: Vec<ApiFlightStatus>,
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+struct FlightStatusParams {
+    /// Also look up flights booked only for other travellers, as the
+    /// trip page does with `?others`.
+    #[serde(default)]
+    others: bool,
+}
+
+/// The error a server without flight status configured answers with.
+const FLIGHT_STATUS_OFF: &str = "flight status not configured";
+
+/// Live status of the trip's flights, looked up the way the trip page
+/// does it: flights that aren't cancelled and depart within the
+/// configured window of now. Lookups go to an external provider, so
+/// this can be slow; results are cached for a while.
+///
+/// A flight the provider knows nothing about, or whose lookup failed,
+/// is left out. When flight status isn't configured, the answer is a
+/// 403 with the error `flight status not configured`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/trips/{id}/flight-status",
+    params(
+        ("id" = String, Path, description = "Trip id"),
+        FlightStatusParams,
+    ),
+    responses(
+        (status = 200, description = "Statuses of the trip's flights", body = ApiFlightStatuses),
+        (status = 403, description = "Flight status not configured", body = ApiErrorBody),
+        (status = 404, description = "No such trip", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
+async fn trip_flight_status(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<FlightStatusParams>,
+) -> Result<Json<ApiFlightStatuses>, ApiError> {
+    if state.flight_status.is_none() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            FLIGHT_STATUS_OFF.to_string(),
+        ));
+    }
+    let (_store, trips) = state.view().await?;
+    let trip = trips
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
+    let visible = trip.visible_segments(&state.user, params.others);
+    let mut found = crate::web::fetch_statuses(&visible, &state).await;
+    let statuses = visible
+        .iter()
+        .filter_map(|segment| {
+            let key = crate::web::status_key(segment);
+            let status = found.remove(&key)?;
+            Some(ApiFlightStatus::new(key, status))
+        })
+        .collect();
+    Ok(Json(ApiFlightStatuses { statuses }))
 }
 
 #[derive(Deserialize, ToSchema)]

@@ -214,6 +214,12 @@ and date), so repeated page loads don't burn the free-tier quota.
 Without a key, no calls are made and the timeline renders as it did
 before.
 
+The API has the same statuses at `/api/v1/trips/:id/flight-status`,
+each naming the reservation `source` and `start` of the leg it is for.
+Add `?others=true` to include flights booked only for other
+travellers. Without a key it answers 403 with the error
+`flight status not configured`.
+
 ## Linked tickets
 
 Some vendors don't send the ticket at all, only a link to it: each
