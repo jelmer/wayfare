@@ -1142,3 +1142,57 @@ async fn a_failed_fetch_keeps_the_link_out_of_the_error() {
     let failure: serde_json::Value = serde_json::from_str(&failed).unwrap();
     assert_eq!(failure["error"], "HTTP status client error (404 Not Found)");
 }
+
+/// Mark a fixture reservation as cancelled, as a vendor's cancellation
+/// email does.
+fn cancel(root: &Path, source: &str) {
+    let path = root.join("reservations").join(source);
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    v["reservationStatus"] = serde_json::json!("http://schema.org/ReservationCancelled");
+    fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+}
+
+/// A cancelled booking stays on its trip and is marked, and a trip
+/// whose bookings have all been cancelled is marked too.
+#[tokio::test]
+async fn cancellations_are_marked() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let sources = [
+        "2026/klm-xk9p2r-2026-05-14.json",
+        "2026/klm-xk9p2r-2026-05-17.json",
+        "2026/hotel-alegria-h-55120.json",
+    ];
+    // Filed while the bookings are live, as a trip that is later
+    // called off would have been.
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/trips").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value[0]["cancelled"], serde_json::Value::Null);
+
+    cancel(tmp.path(), sources[2]);
+    let (_, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    let cancelled: Vec<(&str, bool)> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["source"].as_str().unwrap(),
+                r.get("cancelled").is_some_and(|c| c == true),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cancelled,
+        vec![(sources[2], true), (sources[0], false), (sources[1], false)]
+    );
+    let (_, value) = get_json(app(tmp.path()), "/api/v1/trips").await;
+    assert_eq!(value[0]["cancelled"], serde_json::Value::Null);
+
+    for source in &sources[..2] {
+        cancel(tmp.path(), source);
+    }
+    let (_, value) = get_json(app(tmp.path()), "/api/v1/trips").await;
+    assert_eq!(value.as_array().unwrap().len(), 1);
+    assert_eq!(value[0]["cancelled"], true);
+}

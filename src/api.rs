@@ -241,10 +241,21 @@ struct ApiTrip {
     end: NaiveDate,
     #[serde(default)]
     reservations: Vec<String>,
+    /// Whether every booking on the trip has been cancelled. Ignored on
+    /// upload.
+    #[serde(
+        default,
+        skip_deserializing,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    #[schema(read_only)]
+    cancelled: bool,
 }
 
-impl From<&StoredTrip> for ApiTrip {
-    fn from(t: &StoredTrip) -> Self {
+impl ApiTrip {
+    /// `trips` is the grouping the trip is looked up in, for whether it
+    /// has been cancelled.
+    fn new(t: &StoredTrip, trips: &[Trip]) -> Self {
         ApiTrip {
             id: t.id.clone(),
             name: t.name.clone(),
@@ -252,6 +263,10 @@ impl From<&StoredTrip> for ApiTrip {
             start: t.start,
             end: t.end,
             reservations: t.reservations.clone(),
+            cancelled: trips
+                .iter()
+                .find(|trip| trip.id == t.id)
+                .is_some_and(Trip::is_cancelled),
         }
     }
 }
@@ -279,12 +294,13 @@ async fn list_trips(
     Query(range): Query<Range>,
 ) -> Result<Json<Vec<ApiTrip>>, ApiError> {
     let range = range.validate()?;
-    let store = store_of(&state)?;
+    require_trips(&state)?;
+    let (store, trips) = state.view().await?;
     let out: Vec<ApiTrip> = store
         .trips()
         .iter()
         .filter(|t| range.overlaps(t.start, t.end))
-        .map(ApiTrip::from)
+        .map(|t| ApiTrip::new(t, &trips))
         .collect();
     Ok(Json(out))
 }
@@ -306,11 +322,12 @@ async fn get_trip(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<ApiTrip>, ApiError> {
-    let store = store_of(&state)?;
+    require_trips(&state)?;
+    let (store, trips) = state.view().await?;
     let trip = store
         .get(&id)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no such trip: {id}")))?;
-    Ok(Json(ApiTrip::from(trip)))
+    Ok(Json(ApiTrip::new(trip, &trips)))
 }
 
 /// A trip create request. Either name a trip the grouper already
@@ -359,7 +376,7 @@ async fn create_trip(
     let trip = store
         .get(&id)
         .ok_or_else(|| anyhow!("trip vanished after create: {id}"))?;
-    Ok((StatusCode::CREATED, Json(ApiTrip::from(trip))).into_response())
+    Ok((StatusCode::CREATED, Json(ApiTrip::new(trip, &trips))).into_response())
 }
 
 /// Upload a trip verbatim. The id in the URL wins over one in the
@@ -384,7 +401,10 @@ async fn put_trip(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ApiTrip>,
 ) -> Result<Json<ApiTrip>, ApiError> {
-    let mut store = store_of(&state)?;
+    require_trips(&state)?;
+    // Group before saving, so refiling can't touch the trip as
+    // uploaded.
+    let (mut store, trips) = state.view().await?;
     let stored = StoredTrip {
         id: id.clone(),
         name: body.name,
@@ -398,7 +418,7 @@ async fn put_trip(
     let saved = store
         .get(&id)
         .ok_or_else(|| anyhow!("trip vanished after save: {id}"))?;
-    Ok(Json(ApiTrip::from(saved)))
+    Ok(Json(ApiTrip::new(saved, &trips)))
 }
 
 #[utoipa::path(
@@ -514,7 +534,7 @@ async fn merge_trips(
     let merged = store
         .get(&id)
         .ok_or_else(|| anyhow!("trip vanished after merge: {id}"))?;
-    Ok(Json(ApiTrip::from(merged)))
+    Ok(Json(ApiTrip::new(merged, &trips)))
 }
 
 /// One point on a trip's map.
@@ -842,6 +862,10 @@ struct ApiReservation {
     /// Who the booking is for. A family booking names several people.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     under_name: Vec<String>,
+    /// Whether the booking has been cancelled. A cancelled booking
+    /// stays on its trip, but no longer shapes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cancelled: bool,
     /// Free-text detail: party size for a restaurant, the event name.
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
@@ -902,6 +926,7 @@ impl ApiReservation {
             destination: segment.destination.as_ref().map(ApiPlace::from),
             service_code: segment.service_code(),
             under_name: segment.under_name.clone(),
+            cancelled: segment.cancelled,
             detail: segment.detail.clone(),
             url: segment.url.clone(),
             actions,
@@ -1025,8 +1050,7 @@ async fn list_reservations(
     let mut out: Vec<ApiReservation> = trips
         .iter()
         .flat_map(|trip| {
-            trip.segments
-                .iter()
+            trip.all_segments()
                 .map(|segment| ApiReservation::new(segment, trip, &state.ticket_image_cache))
         })
         .filter(|r| range.overlaps(r.start_date, r.end_date))
