@@ -122,6 +122,30 @@ impl AppState {
         Ok((store, trips))
     }
 
+    /// Move `reservation` onto `id`, a trip just created in `store`.
+    ///
+    /// Done after the trip exists so the grouper has somewhere to move
+    /// it to; `move_reservations` needs a view that includes the new
+    /// trip, so the grouping is rebuilt first.
+    pub(crate) fn file_into_new(
+        &self,
+        store: &mut Store,
+        reservation: &str,
+        id: &str,
+    ) -> Result<()> {
+        let scan = store::scan(
+            self.reservations_dir.as_deref(),
+            self.tickets_dir.as_deref(),
+        )?;
+        let refreshed = trip::group_with(&scan, &self.grouping, store);
+        edit::move_reservations(
+            store,
+            &refreshed,
+            std::slice::from_ref(&reservation.to_string()),
+            id,
+        )
+    }
+
     /// Like [`view`], but also returns the raw scan. The unfiled page
     /// needs it to answer "what did mailsift file that isn't on any
     /// trip"; every other caller only wants the trips.
@@ -3211,26 +3235,10 @@ async fn create_trip(
                 end,
             },
         )?;
-        // Attach the seeding reservation after the trip exists so the
-        // grouper has somewhere to move it to. `move_reservations`
-        // needs the up-to-date view, so rebuild before calling it.
-        if let Some(reservation) = reservation.as_deref() {
-            let refreshed = crate::trip::group_with(
-                &crate::store::scan(
-                    state.reservations_dir.as_deref(),
-                    state.tickets_dir.as_deref(),
-                )?,
-                &state.grouping,
-                store,
-            );
-            edit::move_reservations(
-                store,
-                &refreshed,
-                std::slice::from_ref(&reservation.to_string()),
-                &id,
-            )?;
+        match reservation.as_deref() {
+            Some(reservation) => state.file_into_new(store, reservation, &id),
+            None => Ok(()),
         }
-        Ok(())
     })
     .await?;
     Ok(redirect(&state, &format!("/trip/{id}")))
