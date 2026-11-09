@@ -89,10 +89,13 @@ pub fn create(
         // An empty trip to fill in later has no segments to take its
         // dates from, so it has to be told them.
         None => StoredTrip {
-            id: fields
-                .id
-                .context("an id is required when creating an empty trip")?
-                .to_string(),
+            id: match fields.id {
+                // Saving would replace the stored trip, and lose what
+                // is filed on it.
+                Some(id) if store.get(id).is_some() => bail!("trip {id} already exists"),
+                Some(id) => id.to_string(),
+                None => bail!("an id is required when creating an empty trip"),
+            },
             name: None,
             destinations: Vec::new(),
             start: fields

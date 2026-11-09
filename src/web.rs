@@ -266,6 +266,8 @@ impl From<anyhow::Error> for Error {
             StatusCode::NOT_FOUND
         } else if message.contains("before it starts") || message.contains("named more than once") {
             StatusCode::BAD_REQUEST
+        } else if message.contains("already exists") {
+            StatusCode::CONFLICT
         } else {
             StatusCode::INTERNAL_SERVER_ERROR
         };
