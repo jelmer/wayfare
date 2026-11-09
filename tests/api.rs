@@ -694,6 +694,47 @@ async fn stats_sums_across_every_trip() {
     assert_eq!(countries, vec!["NL", "PT"]);
 }
 
+#[tokio::test]
+async fn stats_carry_days_away_visits_and_years() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        value["days_away"],
+        serde_json::json!({
+            "years": [{"year": 2026, "past": 4, "planned": 0}],
+            "months": [{"year": 2026, "month": 5, "past": 4, "planned": 0}],
+        })
+    );
+    // The hotel has only an address and nothing geocoded it, so only
+    // the airports make it onto the map.
+    let visited: Vec<(String, usize)> = value["visited"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["label"].as_str().unwrap().to_string(),
+                v["trips"].as_u64().unwrap() as usize,
+            )
+        })
+        .collect();
+    assert_eq!(
+        visited,
+        vec![("AMS".to_string(), 1), ("LIS".to_string(), 1)]
+    );
+    let years = value["past_years"].as_array().unwrap();
+    assert_eq!(years.len(), 1);
+    assert_eq!(years[0]["year"], 2026);
+    assert_eq!(years[0]["days_away"], 4);
+    assert_eq!(years[0]["trips"], 1);
+    assert_eq!(years[0]["nights"], 3);
+    assert_eq!(years[0]["flights"], value["flights"]);
+    assert_eq!(years[0]["countries"], serde_json::json!(["NL", "PT"]));
+}
+
 /// Without a trips directory the API refuses writes, the same way
 /// the HTML forms do.
 #[tokio::test]

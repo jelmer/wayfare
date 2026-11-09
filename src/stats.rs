@@ -23,7 +23,8 @@
 //! contributes nothing rather than a guess.
 //!
 //! [`DaysAway`] counts calendar days away per month and per year, for
-//! the charts on the index page.
+//! the charts on the index page, and [`past_years`] sums up past trips
+//! per year for the headings on the trip list.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -208,6 +209,37 @@ impl DaysAway {
         }
         out
     }
+}
+
+/// One year of past trips, as the year headings on the trip list sum
+/// it up.
+#[derive(Debug)]
+pub struct YearSummary<'a> {
+    pub year: i32,
+    pub trips: &'a [Trip],
+    pub totals: Totals,
+    /// Days away within the year, counted over every past trip, so a
+    /// trip over New Year adds its days to both years.
+    pub days: DayCount,
+}
+
+/// Past trips grouped under the year they started in. `past` must
+/// keep a year's trips consecutive, as the newest-first order from
+/// [`crate::trip::partition`] does.
+pub fn past_years(past: &[Trip], today: NaiveDate) -> Vec<YearSummary<'_>> {
+    let days = DaysAway::of(past, today);
+    past.chunk_by(|a, b| a.start_date().year() == b.start_date().year())
+        .map(|trips| {
+            let year = trips[0].start_date().year();
+            YearSummary {
+                year,
+                trips,
+                totals: Totals::of(trips),
+                // A year whose only trips were cancelled has no days.
+                days: days.years.get(&year).copied().unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -661,6 +693,31 @@ mod tests {
             )]
             .into()
         );
+    }
+
+    /// Each year sums only the trips that started in it, but a trip
+    /// over New Year adds its days to both years.
+    #[test]
+    fn past_years_split_on_the_start_year() {
+        let scan = scan_of(vec![
+            flight("AMS", "LIS", "2026-12-30T07:00:00Z", "2026-12-30T09:00:00Z"),
+            flight("LIS", "AMS", "2027-01-02T18:00:00Z", "2027-01-02T20:00:00Z"),
+            flight("AMS", "BER", "2025-06-10T08:00:00Z", "2025-06-10T10:00:00Z"),
+        ]);
+        let (_, past) = crate::trip::partition(
+            group(&scan, &Grouper::default()),
+            "2028-01-01T00:00:00Z".parse().unwrap(),
+        );
+        let years = past_years(&past, date("2028-01-01"));
+        let summary: Vec<_> = years
+            .iter()
+            .map(|y| (y.year, y.trips.len(), y.totals.flights.journeys, y.days))
+            .collect();
+        let past = |n| DayCount {
+            past: n,
+            planned: 0,
+        };
+        assert_eq!(summary, vec![(2026, 1, 2, past(2)), (2025, 1, 1, past(1))]);
     }
 
     #[test]
