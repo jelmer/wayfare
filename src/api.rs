@@ -258,6 +258,38 @@ struct ApiTrip {
     )]
     #[schema(read_only)]
     cancelled: bool,
+    /// The trip's booking references, each with the travellers named
+    /// on its legs, cancelled ones included. The legs of a booking are
+    /// the trip's reservations with that `reservation_number`. Ignored
+    /// on upload.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    #[schema(read_only)]
+    bookings: Vec<ApiBooking>,
+}
+
+/// One booking reference on a trip, as the web UI's "Bookings" panel
+/// lists it.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiBooking {
+    reference: String,
+    /// The distinct travellers named on the booking's legs, the
+    /// configured user included, each listed once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    travellers: Vec<String>,
+}
+
+impl From<crate::trip::Booking<'_>> for ApiBooking {
+    fn from(booking: crate::trip::Booking<'_>) -> Self {
+        ApiBooking {
+            reference: booking.reference.to_string(),
+            travellers: crate::person::distinct(
+                booking
+                    .segments
+                    .iter()
+                    .flat_map(|s| s.under_name.iter().map(String::as_str)),
+            ),
+        }
+    }
 }
 
 impl ApiTrip {
@@ -265,6 +297,12 @@ impl ApiTrip {
     /// travellers named on its bookings and whether it has been
     /// cancelled.
     fn new(t: &StoredTrip, trips: &[Trip], user: &crate::config::User) -> Self {
+        let mut legs: Vec<&Segment> = trips
+            .iter()
+            .flat_map(|trip| trip.segments.iter().chain(&trip.cancelled))
+            .filter(|s| t.reservations.contains(&s.source))
+            .collect();
+        legs.sort_by_key(|s| s.start.instant());
         let names = trips
             .iter()
             .flat_map(|trip| &trip.segments)
@@ -282,6 +320,10 @@ impl ApiTrip {
                 .iter()
                 .find(|trip| trip.id == t.id)
                 .is_some_and(Trip::is_cancelled),
+            bookings: crate::trip::bookings(legs)
+                .into_iter()
+                .map(ApiBooking::from)
+                .collect(),
         }
     }
 }

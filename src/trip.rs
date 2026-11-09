@@ -504,20 +504,7 @@ impl Trip {
     /// one entry with every leg listed under it. Segments without a
     /// booking reference are not included.
     pub fn bookings(&self) -> Vec<Booking<'_>> {
-        let mut bookings: Vec<Booking<'_>> = Vec::new();
-        for segment in &self.segments {
-            let Some(reference) = segment.reservation_number.as_deref() else {
-                continue;
-            };
-            match bookings.iter_mut().find(|b| b.reference == reference) {
-                Some(existing) => existing.segments.push(segment),
-                None => bookings.push(Booking {
-                    reference,
-                    segments: vec![segment],
-                }),
-            }
-        }
-        bookings
+        bookings(&self.segments)
     }
 
     /// Segments grouped by the day they start on, in order. This is
@@ -575,6 +562,26 @@ impl Trip {
             duration: gap,
         })
     }
+}
+
+/// The distinct booking references among `segments`, each with the
+/// segments filed under it, in order of first appearance. Segments
+/// without a booking reference are left out.
+pub fn bookings<'a>(segments: impl IntoIterator<Item = &'a Segment>) -> Vec<Booking<'a>> {
+    let mut bookings: Vec<Booking<'a>> = Vec::new();
+    for segment in segments {
+        let Some(reference) = segment.reservation_number.as_deref() else {
+            continue;
+        };
+        match bookings.iter_mut().find(|b| b.reference == reference) {
+            Some(existing) => existing.segments.push(segment),
+            None => bookings.push(Booking {
+                reference,
+                segments: vec![segment],
+            }),
+        }
+    }
+    bookings
 }
 
 fn visible<'a>(
