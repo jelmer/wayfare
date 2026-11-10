@@ -2210,3 +2210,125 @@ async fn only_unfiled_reservations_are_dismissed_and_only_dismissed_ones_restore
         "no such dismissed reservation: 2026/hotel-solo-h-42.json"
     );
 }
+
+/// A GET with the given `If-None-Match`, returning the status, the
+/// `ETag` and `Cache-Control` sent back, and the body.
+async fn conditional_get(
+    app: axum::Router,
+    uri: &str,
+    if_none_match: Option<&str>,
+) -> (StatusCode, Option<String>, Option<String>, Vec<u8>) {
+    let mut req = Request::builder().method("GET").uri(uri);
+    if let Some(tag) = if_none_match {
+        req = req.header(header::IF_NONE_MATCH, tag);
+    }
+    let response = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    let status = response.status();
+    let get = |name| {
+        response
+            .headers()
+            .get(name)
+            .map(|v: &header::HeaderValue| v.to_str().unwrap().to_string())
+    };
+    let etag = get(header::ETAG);
+    let cache_control = get(header::CACHE_CONTROL);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, etag, cache_control, body)
+}
+
+#[tokio::test]
+async fn api_gets_carry_a_body_hash_etag() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let trip = r#"{"id": "2027-01-japan", "start": "2027-01-05", "end": "2027-01-15"}"#;
+    json_body(app(tmp.path()), "POST", "/api/v1/trips", trip).await;
+    for uri in [
+        "/api/v1/trips",
+        "/api/v1/trips/2027-01-japan",
+        "/api/v1/reservations",
+        "/api/v1/unfiled",
+        "/api/v1/stats",
+    ] {
+        let (status, etag, cache_control, body) = conditional_get(app(tmp.path()), uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(etag, Some(wayfare::etag::etag(&body)), "{uri}");
+        assert_eq!(cache_control.as_deref(), Some("no-cache"), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_matching_if_none_match_is_not_modified() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (_, etag, _, _) = conditional_get(app(tmp.path()), "/api/v1/trips", None).await;
+    let etag = etag.unwrap();
+
+    for header in [
+        etag.clone(),
+        format!("W/{etag}"),
+        format!("\"other\", {etag}"),
+        "*".to_string(),
+    ] {
+        let (status, sent, _, body) =
+            conditional_get(app(tmp.path()), "/api/v1/trips", Some(&header)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{header}");
+        assert_eq!(sent.as_deref(), Some(etag.as_str()), "{header}");
+        assert_eq!(body, b"", "{header}");
+    }
+}
+
+#[tokio::test]
+async fn a_stale_if_none_match_gets_the_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (_, etag, _, expected) = conditional_get(app(tmp.path()), "/api/v1/trips", None).await;
+
+    let (status, sent, _, body) =
+        conditional_get(app(tmp.path()), "/api/v1/trips", Some("\"stale\"")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent, etag);
+    assert_eq!(body, expected);
+}
+
+#[tokio::test]
+async fn the_etag_changes_with_the_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (_, before, _, _) = conditional_get(app(tmp.path()), "/api/v1/trips", None).await;
+    let before = before.unwrap();
+
+    let trip = r#"{"id": "2027-01-japan", "start": "2027-01-05", "end": "2027-01-15"}"#;
+    json_body(app(tmp.path()), "POST", "/api/v1/trips", trip).await;
+
+    let (status, after, _, body) =
+        conditional_get(app(tmp.path()), "/api/v1/trips", Some(&before)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(after.as_deref(), Some(before.as_str()));
+    assert!(!body.is_empty());
+}
+
+#[tokio::test]
+async fn errors_and_writes_carry_no_etag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (status, etag, _, _) =
+        conditional_get(app(tmp.path()), "/api/v1/trips/no-such-trip", Some("*")).await;
+    assert_eq!((status, etag), (StatusCode::NOT_FOUND, None));
+
+    let trip = r#"{"id": "2027-01-japan", "start": "2027-01-05", "end": "2027-01-15"}"#;
+    let response = app(tmp.path())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/trips")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(trip))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers().get(header::ETAG), None);
+}
