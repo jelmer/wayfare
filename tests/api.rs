@@ -2406,3 +2406,54 @@ async fn errors_and_writes_carry_no_etag() {
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(response.headers().get(header::ETAG), None);
 }
+
+/// A timed booking says how long it lasts between its real instants,
+/// a stay how many nights, and a booking without times says neither.
+#[tokio::test]
+async fn reservations_say_how_long_they_last() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/coliseu-e-1.json",
+        br#"{"@type":"EventReservation","reservationNumber":"E-1",
+            "reservationFor":{"name":"Beethoven 9",
+              "startDate":"2026-05-16",
+              "location":{"name":"Coliseu","address":{"addressLocality":"Lisbon"}}}}"#,
+    );
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let lengths: Vec<(&str, Option<&serde_json::Value>, Option<&serde_json::Value>)> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["source"].as_str().unwrap(),
+                r.get("duration_minutes"),
+                r.get("nights"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lengths,
+        vec![
+            (
+                "2026/hotel-alegria-h-55120.json",
+                None,
+                Some(&serde_json::json!(3))
+            ),
+            (
+                "2026/klm-xk9p2r-2026-05-14.json",
+                Some(&serde_json::json!(205)),
+                None
+            ),
+            ("2026/coliseu-e-1.json", None, None),
+            (
+                "2026/klm-xk9p2r-2026-05-17.json",
+                Some(&serde_json::json!(195)),
+                None
+            ),
+        ]
+    );
+}

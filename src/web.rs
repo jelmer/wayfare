@@ -42,7 +42,7 @@ use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
 use crate::html::{esc, page};
 use crate::map::{self, Stop, Visit};
-use crate::model::{Money, Seat, Segment, SegmentKind, Timestamp};
+use crate::model::{Length, Money, Seat, Segment, SegmentKind, Timestamp};
 use crate::stats::{self, DayCount, DaysAway, Totals, Travelled};
 use crate::store::{self, Reservations, Ticket};
 use crate::trip::{self, Booking, Grouper, Layover, Trip, format_duration};
@@ -2407,31 +2407,10 @@ fn render_when_fact(out: &mut String, segment: Option<&Segment>, now: DateTime<U
 }
 
 fn duration_label(seg: &Segment) -> Option<String> {
-    let end = seg.end?;
-    // Lodging is always counted in nights: the check-in and check-out
-    // times are hotel-side (three in the afternoon, eleven the next
-    // morning) and reading them as raw hours undersells the stay.
-    if seg.kind == SegmentKind::Lodging {
-        let nights = (end.date() - seg.start.date()).num_days();
-        return match nights {
-            n if n > 0 => Some(format!("{n} night{}", if n == 1 { "" } else { "s" })),
-            _ => None,
-        };
-    }
-    if seg.start.is_date_only() || end.is_date_only() {
-        return None;
-    }
-    let minutes = (end.instant() - seg.start.instant()).num_minutes();
-    if minutes <= 0 {
-        return None;
-    }
-    let hours = minutes / 60;
-    let mins = minutes % 60;
-    match (hours, mins) {
-        (0, m) => Some(format!("{m}m")),
-        (h, 0) => Some(format!("{h}h")),
-        (h, m) => Some(format!("{h}h {m}m")),
-    }
+    Some(match seg.length()? {
+        Length::Nights(n) => format!("{n} night{}", if n == 1 { "" } else { "s" }),
+        Length::Timed(d) => format_duration(d),
+    })
 }
 
 fn render_where_fact(out: &mut String, segment: Option<&Segment>, extras: &ReservationExtras) {
@@ -2905,6 +2884,8 @@ mod tests {
             checkin_opens: None,
         };
         assert_eq!(duration_label(&seg).as_deref(), Some("4h 28m"));
+        seg.end = Some(crate::model::parse_timestamp("2026-09-08T20:34:00").unwrap());
+        assert_eq!(duration_label(&seg).as_deref(), Some("1d 2h 30m"));
         seg.kind = SegmentKind::Lodging;
         seg.start = crate::model::parse_timestamp("2026-08-09").unwrap();
         seg.end = Some(crate::model::parse_timestamp("2026-08-14").unwrap());
