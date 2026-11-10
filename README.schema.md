@@ -51,7 +51,8 @@ These apply to every reservation type.
 | ---------------------------- | ---------- | -------------------------------------------- |
 | `@type`                      | schema.org | Required. Drives the mapping above.          |
 | `reservationNumber`          | schema.org | Booking reference. Aliases: `reservationId`, `identifier`. |
-| `reservationStatus`          | schema.org | Marks the booking cancelled; see below.      |
+| `reservationStatus`          | schema.org | Shown as the booking's status; also marks it cancelled, see below. |
+| `bookingTime`                | schema.org | When the booking was made. Shown as a date.  |
 | `underName`                  | schema.org | The traveler. May be a `Person`, a bare string, or an array for multi-passenger bookings. |
 | `provider`                   | schema.org | Airline, train operator, hotel chain, etc.   |
 | `broker`                     | schema.org | Where the booking was made, if different.    |

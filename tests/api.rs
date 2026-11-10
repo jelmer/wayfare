@@ -1379,3 +1379,44 @@ async fn trips_list_their_bookings() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value["bookings"], expected);
 }
+
+/// A reservation's status is reported in words and its booking time as
+/// a date; a reservation that carries neither leaves both out.
+#[tokio::test]
+async fn status_and_booking_date_are_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let hotel = "2026/hotel-alegria-h-55120.json";
+    let path = tmp.path().join("reservations").join(hotel);
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    v["reservationStatus"] = serde_json::json!("http://schema.org/ReservationPending");
+    v["bookingTime"] = serde_json::json!("2026-02-03T21:15:00Z");
+    fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let fields: Vec<(&str, Option<&serde_json::Value>, Option<&serde_json::Value>)> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["source"].as_str().unwrap(),
+                r.get("status"),
+                r.get("booked_on"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            (
+                hotel,
+                Some(&serde_json::json!("Pending")),
+                Some(&serde_json::json!("2026-02-03"))
+            ),
+            ("2026/klm-xk9p2r-2026-05-14.json", None, None),
+            ("2026/klm-xk9p2r-2026-05-17.json", None, None),
+        ]
+    );
+}

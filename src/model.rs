@@ -136,6 +136,11 @@ pub struct Segment {
     /// cancelled booking is kept so it can be listed, but must not
     /// shape a trip.
     pub cancelled: bool,
+    /// `reservationStatus` as the record spells it, usually a
+    /// schema.org URL. See [`reservation_status_label`].
+    pub status: Option<String>,
+    /// When the booking was made (`bookingTime`).
+    pub booking_time: Option<Timestamp>,
 }
 
 /// A named actionable link on a segment: `name` is what the vendor
@@ -682,6 +687,8 @@ struct Record {
     action: Actions,
     #[serde(default)]
     reservation_status: Option<Scalar>,
+    #[serde(default)]
+    booking_time: Option<Scalar>,
     #[serde(default)]
     ticketed_seat: Option<TicketedSeat>,
     /// `reservedTicket` wraps the seat, ticket number and passenger
@@ -1335,7 +1342,15 @@ pub fn parse(doc: &serde_json::Value) -> Vec<Segment> {
 fn segment_from(r: Record) -> Option<Segment> {
     let kind = kind_for(r.type_.as_deref()?)?;
 
-    let cancelled = scalar(&r.reservation_status).is_some_and(|s| is_cancelled_status(&s));
+    let status = scalar(&r.reservation_status);
+    let cancelled = status.as_deref().is_some_and(is_cancelled_status);
+    let booking_time = scalar(&r.booking_time).and_then(|raw| {
+        let parsed = parse_timestamp(&raw);
+        if parsed.is_none() {
+            tracing::debug!(raw, "bookingTime wayfare can't parse");
+        }
+        parsed
+    });
 
     let f = r.reservation_for;
 
@@ -1504,6 +1519,8 @@ fn segment_from(r: Record) -> Option<Segment> {
         barcodes,
         ticket_urls,
         cancelled,
+        status,
+        booking_time,
     })
 }
 
@@ -1554,6 +1571,14 @@ fn ticket_links(
         }
     }
     (actions, barcodes, ticket_urls)
+}
+
+/// Trim `http://schema.org/ReservationConfirmed` down to the
+/// human-friendly tail ("Confirmed"). Any other value passes through
+/// unchanged.
+pub fn reservation_status_label(raw: &str) -> String {
+    let tail = raw.rsplit('/').next().unwrap_or(raw);
+    tail.strip_prefix("Reservation").unwrap_or(tail).to_string()
 }
 
 /// Whether a `reservationStatus` value means the booking is off.
@@ -1945,6 +1970,52 @@ mod tests {
             }
         });
         assert!(!one(v).cancelled);
+    }
+
+    #[test]
+    fn reservation_status_label_trims_url_and_prefix() {
+        assert_eq!(
+            reservation_status_label("http://schema.org/ReservationConfirmed"),
+            "Confirmed"
+        );
+        assert_eq!(
+            reservation_status_label("https://schema.org/ReservationCancelled"),
+            "Cancelled"
+        );
+        // Non-URL passes through unchanged: some extractors emit the
+        // bare word already.
+        assert_eq!(reservation_status_label("Confirmed"), "Confirmed");
+    }
+
+    #[test]
+    fn status_and_booking_time_are_kept() {
+        let v = json!({
+            "@type": "LodgingReservation",
+            "reservationStatus": "http://schema.org/ReservationPending",
+            "bookingTime": "2026-03-01T09:30:00Z",
+            "checkinDate": "2026-05-15",
+            "reservationFor": {"name": "Hotel"}
+        });
+        let s = one(v);
+        assert_eq!(
+            s.status.as_deref(),
+            Some("http://schema.org/ReservationPending")
+        );
+        assert_eq!(
+            s.booking_time.map(|t| t.date()),
+            NaiveDate::from_ymd_opt(2026, 3, 1)
+        );
+    }
+
+    #[test]
+    fn unparseable_booking_time_is_dropped() {
+        let v = json!({
+            "@type": "LodgingReservation",
+            "bookingTime": "last Tuesday",
+            "checkinDate": "2026-05-15",
+            "reservationFor": {"name": "Hotel"}
+        });
+        assert!(one(v).booking_time.is_none());
     }
 
     #[test]
