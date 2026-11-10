@@ -56,7 +56,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .routes(routes!(list_reservations, upload_reservation))
         .routes(routes!(delete_reservation))
         .routes(routes!(list_trips, create_trip))
-        .routes(routes!(get_trip, put_trip, delete_trip))
+        .routes(routes!(get_trip, put_trip, patch_trip, delete_trip))
         .routes(routes!(trip_ical))
         .routes(routes!(trip_map))
         .routes(routes!(merge_trips))
@@ -449,6 +449,11 @@ async fn create_trip(
 /// Upload a trip verbatim. The id in the URL wins over one in the
 /// body, so a caller can't quietly write to a different trip than the
 /// one it thinks it is addressing.
+///
+/// This replaces the record wholesale, including forgetting which
+/// fields were set by hand: the next booking to join the trip
+/// re-derives its dates and destinations. To change a trip the way the
+/// web UI's edit form does, use PATCH.
 #[utoipa::path(
     put,
     path = "/api/v1/trips/{id}",
@@ -486,6 +491,112 @@ async fn put_trip(
         .get(&id)
         .ok_or_else(|| anyhow!("trip vanished after save: {id}"))?;
     Ok(Json(ApiTrip::new(saved, &trips, &state.user)))
+}
+
+/// A partial trip edit. A field left out is left alone.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct PatchTripBody {
+    /// The new name. An empty string or null clears it, handing the
+    /// trip back to its derived title.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = String, nullable)]
+    name: Option<Option<String>>,
+    /// Destinations can be replaced but not cleared.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Vec<String>)]
+    destinations: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = NaiveDate)]
+    start: Option<Option<NaiveDate>>,
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = NaiveDate)]
+    end: Option<Option<NaiveDate>>,
+}
+
+/// Tell an explicit `null` (`Some(None)`) apart from a missing field
+/// (`None`, via `#[serde(default)]`).
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// Reject a `null` for a field that can't be cleared.
+fn not_null<T>(field: &str, value: Option<Option<T>>) -> Result<Option<T>, ApiError> {
+    value.map_or(Ok(None), |v| {
+        v.map(Some).ok_or_else(|| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("{field} cannot be cleared"),
+            )
+        })
+    })
+}
+
+/// Validate the destinations a PATCH sets; empty when it sets none.
+///
+/// `edit::update` takes an empty list to mean "leave alone", so an
+/// explicit empty list is refused rather than silently doing nothing.
+fn destinations_of(value: Option<Option<Vec<String>>>) -> Result<Vec<String>, ApiError> {
+    let Some(destinations) = not_null("destinations", value)? else {
+        return Ok(Vec::new());
+    };
+    let bad = |message: &str| Err(ApiError(StatusCode::BAD_REQUEST, message.to_string()));
+    if destinations.is_empty() {
+        return bad("destinations cannot be cleared");
+    }
+    if destinations.iter().any(|d| d.trim().is_empty()) {
+        return bad("destinations cannot be blank");
+    }
+    Ok(destinations.iter().map(|d| d.trim().to_string()).collect())
+}
+
+/// Change a trip's name, destinations or dates, as the web UI's edit
+/// form does. Only the fields present in the body change, and each one
+/// set is pinned: bookings that join the trip later no longer
+/// re-derive it. Clearing the name unpins it.
+///
+/// Unlike PUT, this leaves the trip's reservations and the fields not
+/// mentioned alone. An inferred trip is stored first.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/trips/{id}",
+    params(
+        ("id" = String, Path, description = "Trip id"),
+    ),
+    request_body = PatchTripBody,
+    responses(
+        (status = 200, description = "The updated trip", body = ApiTrip),
+        (status = 400, description = "Bad request, e.g. a field that can't be cleared or an end before the start", body = ApiErrorBody),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such trip", body = ApiErrorBody),
+    ),
+    tag = "trips",
+)]
+async fn patch_trip(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<PatchTripBody>,
+) -> Result<Json<ApiTrip>, ApiError> {
+    require_trips(&state)?;
+    let destinations = destinations_of(body.destinations)?;
+    let fields = Fields {
+        id: None,
+        // edit::apply treats an empty name as clearing it.
+        name: body.name.as_ref().map(|n| n.as_deref().unwrap_or("")),
+        destinations: &destinations,
+        start: not_null("start", body.start)?,
+        end: not_null("end", body.end)?,
+    };
+    let (mut store, trips) = state.view().await?;
+    edit::update(&mut store, &trips, &id, &fields)?;
+    let updated = store
+        .get(&id)
+        .ok_or_else(|| anyhow!("trip vanished after update: {id}"))?;
+    Ok(Json(ApiTrip::new(updated, &trips, &state.user)))
 }
 
 #[utoipa::path(
