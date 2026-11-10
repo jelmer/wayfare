@@ -36,7 +36,7 @@ use crate::edit::{self, Fields};
 use crate::model::{Action, Barcode, Money, Place, Seat, Segment};
 use crate::stats::{DaysAway, Totals, Travelled, past_years};
 use crate::store::{Reservations, Ticket};
-use crate::trip::Trip;
+use crate::trip::{Layover, Trip};
 use crate::trips::{Store, StoredTrip};
 use crate::web::AppState;
 
@@ -1337,6 +1337,30 @@ struct ApiReservation {
     /// shown on every leg when they don't.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tickets: Vec<ApiTicket>,
+    /// The wait at this leg's origin since the previous travel leg
+    /// arrived there, as the trip page shows it ("3h 15m in AMS").
+    /// Present only on a travel leg that connects from another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layover_before: Option<ApiLayover>,
+}
+
+/// A wait between two travel legs at one port. Mirrors [`Layover`].
+/// Computed by the server because the reservation times are local to
+/// each port, so a client can't subtract them across time zones.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiLayover {
+    place: ApiPlace,
+    /// Length of the wait in whole minutes.
+    minutes: i64,
+}
+
+impl From<&Layover> for ApiLayover {
+    fn from(l: &Layover) -> Self {
+        ApiLayover {
+            place: ApiPlace::from(&l.at),
+            minutes: l.duration.num_minutes(),
+        }
+    }
 }
 
 impl ApiReservation {
@@ -1359,6 +1383,12 @@ impl ApiReservation {
             provider: segment.provider.clone(),
         }));
         let actions: Vec<ApiAction> = segment.actions.iter().map(ApiAction::from).collect();
+        // Cancelled segments aren't in `trip.segments`, so they get none.
+        let layover_before = trip
+            .segments
+            .iter()
+            .position(|s| std::ptr::eq(s, segment))
+            .and_then(|index| trip.layover_before(index));
         ApiReservation {
             source: segment.source.clone(),
             kind: segment.kind.as_str(),
@@ -1399,6 +1429,7 @@ impl ApiReservation {
             num_adults: segment.num_adults,
             num_rooms: segment.num_rooms,
             tickets,
+            layover_before: layover_before.as_ref().map(ApiLayover::from),
         }
     }
 }

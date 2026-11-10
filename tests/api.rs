@@ -1808,3 +1808,43 @@ async fn the_openapi_document_describes_flight_status() {
         ])
     );
 }
+
+/// A leg that connects from another at the same port carries the
+/// wait, as the trip page shows it; the others don't.
+#[tokio::test]
+async fn a_connecting_leg_carries_its_layover() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/klm-xk9p2r-2026-05-18.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"XK9P2R",
+            "reservationFor":{"flightNumber":"1775",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"BER"},
+              "departureTime":"2026-05-18T02:10:00+02:00",
+              "arrivalTime":"2026-05-18T03:25:00+02:00"}}"#,
+    );
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let layovers: Vec<(&str, Option<&serde_json::Value>)> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["source"].as_str().unwrap(), r.get("layover_before")))
+        .collect();
+    let expected = serde_json::json!({
+        "place": {"label": "AMS", "code": "AMS"},
+        "minutes": 195,
+    });
+    assert_eq!(
+        layovers,
+        vec![
+            ("2026/hotel-alegria-h-55120.json", None),
+            ("2026/klm-xk9p2r-2026-05-14.json", None),
+            ("2026/klm-xk9p2r-2026-05-17.json", None),
+            ("2026/klm-xk9p2r-2026-05-18.json", Some(&expected)),
+        ]
+    );
+}
