@@ -375,6 +375,74 @@ async fn reservations_list_the_tickets_of_their_leg() {
 }
 
 #[tokio::test]
+async fn reservations_give_the_exact_moment_when_zoned() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/tram.json",
+        br#"{"@type":"TrainReservation","reservationNumber":"T1",
+            "reservationFor":{"trainNumber":"28",
+              "departureStation":{"name":"Martim Moniz"},
+              "arrivalStation":{"name":"Prazeres"},
+              "departureTime":"2026-05-15T10:00:00",
+              "arrivalTime":"2026-05-15T10:40:00"}}"#,
+    );
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let times: Vec<_> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["source"].as_str().unwrap(),
+                r["start"].clone(),
+                r["end"].clone(),
+                r["start_at"].clone(),
+                r["end_at"].clone(),
+            )
+        })
+        .collect();
+    let null = serde_json::Value::Null;
+    let json = |s: &str| serde_json::Value::from(s);
+    assert_eq!(
+        times,
+        vec![
+            (
+                "2026/hotel-alegria-h-55120.json",
+                json("2026-05-14"),
+                json("2026-05-17"),
+                null.clone(),
+                null.clone(),
+            ),
+            (
+                "2026/klm-xk9p2r-2026-05-14.json",
+                json("2026-05-14 07:25"),
+                json("2026-05-14 09:50"),
+                json("2026-05-14T07:25:00+02:00"),
+                json("2026-05-14T09:50:00+01:00"),
+            ),
+            (
+                "2026/tram.json",
+                json("2026-05-15 10:00"),
+                json("2026-05-15 10:40"),
+                null.clone(),
+                null.clone(),
+            ),
+            (
+                "2026/klm-xk9p2r-2026-05-17.json",
+                json("2026-05-17 18:40"),
+                json("2026-05-17 22:55"),
+                json("2026-05-17T18:40:00+01:00"),
+                json("2026-05-17T22:55:00+02:00"),
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_ticket_is_served_in_its_own_type() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());

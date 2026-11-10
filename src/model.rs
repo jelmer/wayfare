@@ -571,6 +571,15 @@ impl Timestamp {
     pub fn date(self) -> NaiveDate {
         self.naive().date()
     }
+
+    /// The exact moment, with the offset the booking gave. Floating
+    /// times and bare dates have none.
+    pub fn zoned(self) -> Option<DateTime<FixedOffset>> {
+        match self {
+            Timestamp::Zoned(dt) => Some(dt),
+            Timestamp::Floating(_) | Timestamp::Date(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for Timestamp {
