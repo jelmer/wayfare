@@ -1570,3 +1570,241 @@ async fn status_and_booking_date_are_reported() {
         ]
     );
 }
+
+/// Flights departing within a few hours of now, so they are always in
+/// the flight-status window: a connection booked as one reservation,
+/// and a flight booked only for Bob.
+fn live_fixture(root: &Path) {
+    let now = chrono::Utc::now();
+    let leg = |number: &str, from: &str, to: &str, hours: i64, under: &str| {
+        let departs = now + chrono::Duration::hours(hours);
+        format!(
+            r#"{{"@type":"FlightReservation","reservationNumber":"LIVE01",
+                "underName":{{"name":"{under}"}},
+                "reservationFor":{{"flightNumber":"{number}",
+                  "airline":{{"iataCode":"KL","name":"KLM"}},
+                  "departureAirport":{{"iataCode":"{from}"}},
+                  "arrivalAirport":{{"iataCode":"{to}","address":{{"addressLocality":"Lisbon"}}}},
+                  "departureTime":"{}",
+                  "arrivalTime":"{}"}}}}"#,
+            departs.to_rfc3339(),
+            (departs + chrono::Duration::hours(1)).to_rfc3339(),
+        )
+    };
+    write(
+        root,
+        "reservations/live/klm-connection.json",
+        format!(
+            "[{},{}]",
+            leg("1", "AMS", "CDG", 2, "Ann"),
+            leg("2", "CDG", "LIS", 4, "Ann")
+        )
+        .as_bytes(),
+    );
+    write(
+        root,
+        "reservations/live/klm-bob.json",
+        leg("3", "AMS", "LIS", 3, "Bob").as_bytes(),
+    );
+}
+
+/// Answers every lookup with the flight number as the gate, so a test
+/// can tell which flight a status is for.
+struct GateProvider;
+
+#[async_trait::async_trait]
+impl wayfare::flight_status::Provider for GateProvider {
+    async fn fetch(
+        &self,
+        flight_number: &str,
+        _date: chrono::NaiveDate,
+        _origin_iata: Option<&str>,
+    ) -> anyhow::Result<Option<wayfare::flight_status::Status>> {
+        let at = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        Ok(Some(wayfare::flight_status::Status {
+            state: wayfare::flight_status::State::Delayed,
+            scheduled_departure: Some(at("2030-01-01T10:00:00Z")),
+            actual_departure: Some(at("2030-01-01T10:25:00Z")),
+            scheduled_arrival: None,
+            actual_arrival: None,
+            departure_terminal: Some("2".to_string()),
+            departure_gate: Some(flight_number.to_string()),
+            arrival_terminal: None,
+            arrival_gate: None,
+            fetched_at: at("2030-01-01T09:00:00Z"),
+        }))
+    }
+}
+
+/// An app over [`live_fixture`] with flight status served by
+/// [`GateProvider`], plus the trip the flights were grouped into.
+async fn live_app(root: &Path, cache: &Path) -> (axum::Router, String) {
+    live_fixture(root);
+    let mut state = state(root);
+    state.user = wayfare::config::User {
+        names: vec!["Ann".to_string()],
+        emails: Vec::new(),
+    };
+    state.flight_status = Some(std::sync::Arc::new(
+        wayfare::flight_status::Service::with_provider(
+            Box::new(GateProvider),
+            cache.to_path_buf(),
+            10,
+            24,
+        ),
+    ));
+    let app = router(state);
+    let (status, value) = get_json(app.clone(), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let trips: std::collections::BTreeSet<&str> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trip"].as_str().unwrap())
+        .collect();
+    assert_eq!(trips.len(), 1, "{value}");
+    let trip = trips.into_iter().next().unwrap().to_string();
+    (app, trip)
+}
+
+/// The start of each leg, by flight, as the reservations listing has it.
+async fn starts(app: axum::Router) -> std::collections::BTreeMap<String, String> {
+    let (_, value) = get_json(app, "/api/v1/reservations").await;
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["service_code"].as_str().unwrap().to_string(),
+                r["start"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn flight_status_is_listed_per_leg() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (app, trip) = live_app(tmp.path(), cache.path()).await;
+    let starts = starts(app.clone()).await;
+
+    let (status, value) = get_json(app, &format!("/api/v1/trips/{trip}/flight-status")).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let expected = |flight: &str| {
+        serde_json::json!({
+            "source": "live/klm-connection.json",
+            "start": starts[flight],
+            "state": "delayed",
+            "label": "Delayed",
+            "notes": ["Departing 25m late", format!("Terminal 2 Gate {flight}")],
+            "scheduled_departure": "2030-01-01T10:00:00Z",
+            "actual_departure": "2030-01-01T10:25:00Z",
+            "departure_terminal": "2",
+            "departure_gate": flight,
+            "fetched_at": "2030-01-01T09:00:00Z",
+        })
+    };
+    // Bob's flight is left out, as the trip page leaves it out.
+    assert_eq!(
+        value,
+        serde_json::json!({"statuses": [expected("KL1"), expected("KL2")]})
+    );
+}
+
+#[tokio::test]
+async fn flight_status_of_other_travellers_on_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (app, trip) = live_app(tmp.path(), cache.path()).await;
+
+    let (status, value) = get_json(
+        app,
+        &format!("/api/v1/trips/{trip}/flight-status?others=true"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let gates: Vec<&str> = value["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["departure_gate"].as_str().unwrap())
+        .collect();
+    assert_eq!(gates, vec!["KL1", "KL3", "KL2"]);
+}
+
+#[tokio::test]
+async fn flight_status_for_a_missing_trip_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (app, _) = live_app(tmp.path(), cache.path()).await;
+    let (status, _) = get_json(app, "/api/v1/trips/nope/flight-status").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Without flight status configured the endpoint says so, rather than
+/// answering with no statuses.
+#[tokio::test]
+async fn flight_status_when_not_configured_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (status, value) = get_json(
+        app(tmp.path()),
+        "/api/v1/trips/2026-05-lisbon/flight-status",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        value,
+        serde_json::json!({"error": "flight status not configured"})
+    );
+}
+
+/// Flights outside the window aren't looked up, so a trip with none in
+/// it has no statuses.
+#[tokio::test]
+async fn distant_flights_have_no_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let cache = tempfile::tempdir().unwrap();
+    let mut state = state(tmp.path());
+    state.flight_status = Some(std::sync::Arc::new(
+        wayfare::flight_status::Service::with_provider(
+            Box::new(GateProvider),
+            cache.path().to_path_buf(),
+            10,
+            24,
+        ),
+    ));
+    let (status, value) =
+        get_json(router(state), "/api/v1/trips/2026-05-lisbon/flight-status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value, serde_json::json!({"statuses": []}));
+}
+
+#[tokio::test]
+async fn the_openapi_document_describes_flight_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let responses = &value["paths"]["/api/v1/trips/{id}/flight-status"]["get"]["responses"];
+    assert_eq!(
+        responses["403"]["description"],
+        "Flight status not configured"
+    );
+    assert_eq!(
+        value["components"]["schemas"]["FlightState"]["enum"],
+        serde_json::json!([
+            "on_time",
+            "delayed",
+            "cancelled",
+            "diverted",
+            "boarding",
+            "departed",
+            "en_route",
+            "landed",
+            "unknown"
+        ])
+    );
+}

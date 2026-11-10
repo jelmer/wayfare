@@ -850,7 +850,7 @@ async fn show_trip(
             {
                 body.push_str(&layover_entry(&layover));
             }
-            let status = statuses.get(&segment.source);
+            let status = statuses.get(&status_key(segment));
             body.push_str(&segment_entry(segment, trip, &state, &trips, status));
         }
         body.push_str("</ul></li>");
@@ -1148,17 +1148,26 @@ fn price_label(price: &Money) -> String {
     }
 }
 
+/// Identifies a segment's flight status. A reservation file can hold
+/// several legs, so the source alone isn't enough; its start tells
+/// them apart.
+pub(crate) type StatusKey = (String, String);
+
+pub(crate) fn status_key(segment: &Segment) -> StatusKey {
+    (segment.source.clone(), segment.start.to_string())
+}
+
 /// Fetch live status for every visible Flight segment in the trip's
 /// lookahead window, concurrently. Returns a map keyed by
-/// `segment.source` so the renderer can pull the right entry per row.
+/// [`status_key`] so the renderer can pull the right entry per row.
 ///
 /// When the feature is off, when no segments qualify, or when the
 /// provider has nothing to say, the map is empty and the page renders
 /// as it did before.
-async fn fetch_statuses(
+pub(crate) async fn fetch_statuses(
     visible: &[&Segment],
     state: &AppState,
-) -> std::collections::HashMap<String, crate::flight_status::Status> {
+) -> std::collections::HashMap<StatusKey, crate::flight_status::Status> {
     let mut out = std::collections::HashMap::new();
     let Some(service) = state.flight_status.as_ref() else {
         return out;
@@ -1180,19 +1189,19 @@ async fn fetch_statuses(
             .as_ref()
             .and_then(|p| p.code.as_deref())
             .map(str::to_string);
-        let source = segment.source.clone();
+        let key = status_key(segment);
         let service = service.clone();
         jobs.push(tokio::spawn(async move {
             let status = service.lookup(&flight, date, origin.as_deref(), now).await;
-            (source, status)
+            (key, status)
         }));
     }
     // A trip has at most a handful of flights, so spawning one task
     // per lookup is fine.
     for job in jobs {
         match job.await {
-            Ok((source, Some(status))) => {
-                out.insert(source, status);
+            Ok((key, Some(status))) => {
+                out.insert(key, status);
             }
             Ok((_, None)) => {}
             Err(err) => tracing::warn!(error = %err, "flight-status task"),
@@ -1228,7 +1237,7 @@ fn segment_entry(
 
     let mut notes: Vec<String> = Vec::new();
     if let Some(status) = status {
-        notes.extend(status_notes(status));
+        notes.extend(status_notes(status).iter().map(|note| esc(note)));
     }
     if let Some(provider) = &segment.provider {
         // For a stay or a meal the provider is already the summary.
@@ -1329,8 +1338,8 @@ fn status_pill(status: &crate::flight_status::Status) -> String {
 
 /// Extra flight-status detail worth putting in the notes row: delay
 /// amount, and any assigned gate/terminal. Skipped when the provider
-/// gave us nothing beyond the pill.
-fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
+/// gave us nothing beyond the pill. Plain text, for the API as well.
+pub(crate) fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
     let mut notes = Vec::new();
     if let (Some(sched), Some(actual)) = (status.scheduled_departure, status.actual_departure) {
         let delta = actual.signed_duration_since(sched);
@@ -1341,18 +1350,18 @@ fn status_notes(status: &crate::flight_status::Status) -> Vec<String> {
             } else {
                 format!("Departing {} early", trip::format_duration(-delta))
             };
-            notes.push(esc(&label));
+            notes.push(label);
         }
     }
     let mut gate = String::new();
     if let Some(t) = &status.departure_terminal {
-        gate.push_str(&format!("Terminal {}", esc(t)));
+        gate.push_str(&format!("Terminal {t}"));
     }
     if let Some(g) = &status.departure_gate {
         if !gate.is_empty() {
             gate.push(' ');
         }
-        gate.push_str(&format!("Gate {}", esc(g)));
+        gate.push_str(&format!("Gate {g}"));
     }
     if !gate.is_empty() {
         notes.push(gate);

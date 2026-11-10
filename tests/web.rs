@@ -1551,6 +1551,93 @@ async fn trip_page_shows_a_flight_status_pill() {
     assert!(body.contains("Gate D7"), "no gate: {body}");
 }
 
+/// A reservation file can hold several legs, such as a connection sold
+/// as one booking; each leg gets its own flight's status.
+#[tokio::test]
+async fn legs_of_one_booking_get_their_own_status() {
+    use chrono::Utc;
+    use std::sync::Arc;
+    use wayfare::flight_status::{Provider, Service, State, Status};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let first = now + chrono::Duration::hours(2);
+    let second = now + chrono::Duration::hours(5);
+    let leg = |number: &str, from: &str, to: &str, departs: chrono::DateTime<Utc>| {
+        format!(
+            r#"{{"@type":"FlightReservation","reservationNumber":"CONN01",
+                "reservationFor":{{"flightNumber":"{number}",
+                  "airline":{{"iataCode":"KL","name":"KLM"}},
+                  "departureAirport":{{"iataCode":"{from}"}},
+                  "arrivalAirport":{{"iataCode":"{to}","address":{{"addressLocality":"Lisbon"}}}},
+                  "departureTime":"{}",
+                  "arrivalTime":"{}"}}}}"#,
+            departs.to_rfc3339(),
+            (departs + chrono::Duration::hours(1)).to_rfc3339(),
+        )
+    };
+    write(
+        tmp.path(),
+        &format!("reservations/{}/klm-conn01.json", first.format("%Y")),
+        format!(
+            "[{},{}]",
+            leg("1", "AMS", "CDG", first),
+            leg("2", "CDG", "LIS", second)
+        )
+        .as_bytes(),
+    );
+
+    struct ByNumber;
+    #[async_trait::async_trait]
+    impl Provider for ByNumber {
+        async fn fetch(
+            &self,
+            flight_number: &str,
+            _date: chrono::NaiveDate,
+            _origin_iata: Option<&str>,
+        ) -> anyhow::Result<Option<Status>> {
+            Ok(Some(Status {
+                state: State::OnTime,
+                scheduled_departure: None,
+                actual_departure: None,
+                scheduled_arrival: None,
+                actual_arrival: None,
+                departure_terminal: None,
+                departure_gate: Some(format!("G-{flight_number}")),
+                arrival_terminal: None,
+                arrival_gate: None,
+                fetched_at: Utc::now(),
+            }))
+        }
+    }
+    let cache = tempfile::tempdir().unwrap();
+    let service = Service::with_provider(Box::new(ByNumber), cache.path().to_path_buf(), 10, 24);
+
+    let app = router(AppState {
+        trips_dir: Some(tmp.path().join("trips")),
+        reservations_dir: Some(tmp.path().join("reservations")),
+        tickets_dir: Some(tmp.path().join("tickets")),
+        grouping: Grouper::default(),
+        user: Default::default(),
+        base_path: String::new(),
+        csrf: Default::default(),
+        flight_status: Some(Arc::new(service)),
+        geocode: Default::default(),
+        ticket_image_cache: Default::default(),
+    });
+    let uri = format!("/trip/{}-lisbon", first.format("%Y-%m"));
+    let (code, body) = get_text_with(app, &uri).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        (
+            body.matches("Gate G-KL1 ").count(),
+            body.matches("Gate G-KL2 ").count()
+        ),
+        (1, 1),
+        "{body}"
+    );
+}
+
 /// A flight far outside the lookahead window doesn't get a pill,
 /// even when a provider is configured: the API isn't called and the
 /// page renders as it did without the feature.

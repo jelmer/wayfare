@@ -67,8 +67,9 @@ pub struct Status {
 }
 
 /// Coarse flight state, mapped from provider-specific vocabulary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = FlightState)]
 pub enum State {
     /// Scheduled on time.
     OnTime,
