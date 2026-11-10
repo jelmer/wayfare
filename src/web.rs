@@ -34,7 +34,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use tracing::warn;
 
@@ -42,7 +42,7 @@ use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
 use crate::html::{esc, page};
 use crate::map::{self, Stop, Visit};
-use crate::model::{Money, Seat, Segment, SegmentKind};
+use crate::model::{Money, Seat, Segment, SegmentKind, Timestamp};
 use crate::stats::{self, DayCount, DaysAway, Totals, Travelled};
 use crate::store::{self, Reservations, Ticket};
 use crate::trip::{self, Booking, Grouper, Layover, Trip, format_duration};
@@ -1303,7 +1303,30 @@ fn segment_entry(
     if !notes.is_empty() {
         let _ = write!(out, "<span class=notes>{}</span>", notes.join(" &middot; "));
     }
-    if let Some(url) = &segment.url {
+    let now = Utc::now();
+    let checkin = checkin_url(segment, now);
+    let opens = checkin_opens(segment, now).map(|t| when_label(t, "%-d %b"));
+    match (checkin, opens) {
+        (Some(url), opens) => {
+            let _ = write!(
+                out,
+                "<span class=notes><a href=\"{}\" rel=noreferrer>Check in</a>{}</span>",
+                esc(url),
+                opens
+                    .map(|o| format!(" &middot; opens {}", esc(&o)))
+                    .unwrap_or_default(),
+            );
+        }
+        (None, Some(opens)) => {
+            let _ = write!(
+                out,
+                "<span class=notes>Check-in opens {}</span>",
+                esc(&opens)
+            );
+        }
+        (None, None) => {}
+    }
+    if let Some(url) = segment.url.as_ref().filter(|u| Some(u.as_str()) != checkin) {
         let _ = write!(
             out,
             "<span class=notes><a href=\"{}\" rel=noreferrer>Manage booking</a></span>",
@@ -1346,6 +1369,38 @@ fn segment_entry(
 
     out.push_str("</div></li>");
     out
+}
+
+/// The online check-in page, while there is a departure left to check
+/// in for.
+fn checkin_url(segment: &Segment, now: DateTime<Utc>) -> Option<&str> {
+    segment
+        .checkin_url
+        .as_deref()
+        .filter(|_| !segment.cancelled && segment.start.instant() > now)
+}
+
+/// When online check-in opens, if that is still to come. The airline
+/// may give it in UTC, so it is moved to the departure's offset to
+/// read like the departure time does.
+fn checkin_opens(segment: &Segment, now: DateTime<Utc>) -> Option<Timestamp> {
+    let opens = segment
+        .checkin_opens
+        .filter(|t| !segment.cancelled && t.instant() > now)?;
+    Some(match (opens, segment.start.zoned()) {
+        (Timestamp::Zoned(at), Some(start)) => Timestamp::Zoned(at.with_timezone(start.offset())),
+        _ => opens,
+    })
+}
+
+/// A timestamp as "<date> at HH:MM", or just the date when it has no
+/// time of day.
+fn when_label(t: Timestamp, date_format: &str) -> String {
+    let date = t.date().format(date_format);
+    match t.is_date_only() {
+        true => date.to_string(),
+        false => format!("{date} at {}", t.naive().format("%H:%M")),
+    }
 }
 
 /// The status pill shown next to a flight's summary line. Kind is the
@@ -1954,11 +2009,12 @@ fn reservation_page_body(
         .or_else(|| fallback_segments.first());
     let extras = ReservationExtras::from_json(value);
 
-    let today = Utc::now().date_naive();
+    let now = Utc::now();
+    let today = now.date_naive();
     render_hero(&mut out, segment, &extras, today);
 
     out.push_str("<dl class=facts>");
-    render_when_fact(&mut out, segment, today);
+    render_when_fact(&mut out, segment, now);
     render_where_fact(&mut out, segment, &extras);
     render_booking_fact(&mut out, segment, &extras, value);
     render_who_fact(&mut out, segment, &extras);
@@ -1966,7 +2022,7 @@ fn reservation_page_body(
     render_status_fact(&mut out, &extras);
     out.push_str("</dl>");
 
-    render_action_links(&mut out, segment, &extras);
+    render_action_links(&mut out, segment, &extras, now);
 
     if let Some(trip) = containing {
         let siblings: Vec<&Segment> = trip
@@ -2293,7 +2349,7 @@ fn countdown_label(seg: &Segment, today: NaiveDate) -> Option<String> {
     }
 }
 
-fn render_when_fact(out: &mut String, segment: Option<&Segment>, _today: NaiveDate) {
+fn render_when_fact(out: &mut String, segment: Option<&Segment>, now: DateTime<Utc>) {
     let Some(seg) = segment else {
         return;
     };
@@ -2339,6 +2395,12 @@ fn render_when_fact(out: &mut String, segment: Option<&Segment>, _today: NaiveDa
 
     if let Some(dur) = duration_label(seg) {
         lines.push(dur);
+    }
+    if let Some(opens) = checkin_opens(seg, now) {
+        lines.push(format!(
+            "Check-in opens {}",
+            when_label(opens, "%A %-d %B %Y")
+        ));
     }
 
     render_fact(out, "When", &lines);
@@ -2542,10 +2604,22 @@ fn render_fact(out: &mut String, label: &str, lines: &[String]) {
     render_fact_raw(out, label, &escaped);
 }
 
-fn render_action_links(out: &mut String, segment: Option<&Segment>, extras: &ReservationExtras) {
+fn render_action_links(
+    out: &mut String,
+    segment: Option<&Segment>,
+    extras: &ReservationExtras,
+    now: DateTime<Utc>,
+) {
     let mut links: Vec<(String, String)> = Vec::new();
     if let Some(seg) = segment {
-        if let Some(url) = &seg.url {
+        if let Some(url) = checkin_url(seg, now) {
+            links.push(("Check in".to_string(), url.to_string()));
+        }
+        if let Some(url) = seg
+            .url
+            .as_ref()
+            .filter(|u| !links.iter().any(|(_, l)| l == *u))
+        {
             links.push(("Manage booking".to_string(), url.clone()));
         }
         for action in &seg.actions {
@@ -2827,6 +2901,8 @@ mod tests {
             cancelled: false,
             status: None,
             booking_time: None,
+            checkin_url: None,
+            checkin_opens: None,
         };
         assert_eq!(duration_label(&seg).as_deref(), Some("4h 28m"));
         seg.kind = SegmentKind::Lodging;
@@ -2864,6 +2940,8 @@ mod tests {
             cancelled: false,
             status: None,
             booking_time: None,
+            checkin_url: None,
+            checkin_opens: None,
         };
         let extras = ReservationExtras {
             email: Some("traveller@example.com".to_string()),

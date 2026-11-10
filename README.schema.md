@@ -14,7 +14,10 @@ carry extra fields for other consumers without breaking the scan.
 
 ## Namespaces
 
-- **No prefix** - defined by [schema.org](https://schema.org/).
+- **No prefix** - defined by [schema.org](https://schema.org/), or
+  by Google's
+  [Gmail markup](https://developers.google.com/workspace/gmail/markup/reference),
+  which airlines embed in their confirmation emails.
 - **`pending:`** - proposed terms hosted at
   [pending.schema.org](https://pending.schema.org/). These are on the
   vocabulary's trial track and may move to the base namespace later.
@@ -93,6 +96,7 @@ For `FlightReservation`, `TrainReservation`, `BusReservation`,
 | `ticketedSeat.seatingType`      | schema.org          | e.g. `Standard`, `Business`.            |
 | `boardingGroup`                 | schema.org          | Airline boarding zone.                  |
 | `programMembershipUsed`         | schema.org          | Frequent-flyer / loyalty program used.  |
+| `checkinUrl`                    | Gmail markup        | Online check-in page, shown as a "Check in" link. A `potentialAction` of `@type` `CheckInAction` works too. |
 
 ### `reservedTicket`
 
@@ -120,6 +124,7 @@ The nested object describing the service booked. For travel, its
 | `departureTime`, `arrivalTime` | schema.org       | ISO-8601 timestamps.                      |
 | `aircraft`                  | schema.org          | Model or `Vehicle` node.                  |
 | `pending:cabinClass`        | pending.schema.org  | e.g. `Economy`, `Business`. On `Flight`.  |
+| `webCheckinTime`            | Gmail markup        | When online check-in opens. On `Flight`.  |
 
 ## Lodging fields (`LodgingReservation`)
 

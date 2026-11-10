@@ -708,6 +708,81 @@ async fn a_date_only_stay_shows_no_invented_time() {
     assert!(!body.contains("00:00"), "{body}");
 }
 
+fn upcoming_flight_with_checkin(root: &Path) {
+    write(
+        root,
+        "reservations/2099/tap-ab12cd.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"AB12CD",
+            "checkinUrl":"https://www.flytap.com/check-in",
+            "url":"https://www.flytap.com/check-in",
+            "potentialAction":{"@type":"ViewAction","name":"Check in now",
+              "url":"https://www.flytap.com/check-in"},
+            "reservationFor":{"@type":"Flight","flightNumber":"1234",
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"LIS"},
+              "departureTime":"2099-05-14T07:25:00+02:00",
+              "arrivalTime":"2099-05-14T09:50:00+01:00",
+              "webCheckinTime":"2099-05-13T05:25:00Z"}}"#,
+    );
+}
+
+#[tokio::test]
+async fn an_upcoming_flight_links_to_check_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    upcoming_flight_with_checkin(tmp.path());
+
+    let (status, body) = get_text(tmp.path(), "/trip/2099-05-lis").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(
+            "<span class=notes><a href=\"https://www.flytap.com/check-in\" rel=noreferrer>\
+             Check in</a> &middot; opens 13 May at 07:25</span>"
+        ),
+        "{body}"
+    );
+    assert_eq!(body.matches("https://www.flytap.com/check-in").count(), 1);
+
+    let (status, body) = get_text(tmp.path(), "/reservation/2099/tap-ab12cd.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Check-in opens Wednesday 13 May 2099 at 07:25"),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "<div class=action-links><a class=action-link \
+             href=\"https://www.flytap.com/check-in\" rel=noreferrer>Check in</a></div>"
+        ),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_past_flight_offers_no_check_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/klm-xk9p2r-2026-05-14.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"XK9P2R",
+            "checkinUrl":"https://www.klm.com/check-in",
+            "reservationFor":{"flightNumber":"1023",
+              "airline":{"iataCode":"KL","name":"KLM"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"LIS"},
+              "departureTime":"2026-05-14T07:25:00+02:00",
+              "arrivalTime":"2026-05-14T09:50:00+01:00",
+              "webCheckinTime":"2026-05-13T07:25:00+02:00"}}"#,
+    );
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-05-lisbon").await;
+    assert!(!body.contains("klm.com/check-in"), "{body}");
+    assert!(!body.contains("Check-in opens"), "{body}");
+    let (_, body) = get_text(tmp.path(), "/reservation/2026/klm-xk9p2r-2026-05-14.json").await;
+    assert!(!body.contains("klm.com/check-in"), "{body}");
+    assert!(!body.contains("Check-in opens"), "{body}");
+}
+
 /// Behind `location /wayfare/`, nginx strips the prefix before
 /// forwarding, so every generated link has to re-add it or the
 /// browser navigates out of the mount point.

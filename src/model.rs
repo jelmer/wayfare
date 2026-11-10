@@ -141,6 +141,11 @@ pub struct Segment {
     pub status: Option<String>,
     /// When the booking was made (`bookingTime`).
     pub booking_time: Option<Timestamp>,
+    /// Where to check in online: Gmail markup's `checkinUrl`, or the
+    /// URL of a `CheckInAction`. Kept out of [`actions`](Self::actions).
+    pub checkin_url: Option<String>,
+    /// When online check-in opens (`webCheckinTime` on the flight).
+    pub checkin_opens: Option<Timestamp>,
 }
 
 /// A named actionable link on a segment: `name` is what the vendor
@@ -694,6 +699,13 @@ struct Record {
     /// spell it just `action`, so we accept both.
     #[serde(default, alias = "potentialAction")]
     action: Actions,
+    /// Gmail's flight markup puts the online check-in page here.
+    #[serde(default)]
+    checkin_url: Option<Scalar>,
+    /// Gmail documents this on the `Flight`; accepted on the
+    /// reservation too, in case an extractor flattens it.
+    #[serde(default)]
+    web_checkin_time: Option<Scalar>,
     #[serde(default)]
     reservation_status: Option<Scalar>,
     #[serde(default)]
@@ -868,6 +880,8 @@ struct For {
     url: Option<Scalar>,
     #[serde(default, rename = "pending:cabinClass")]
     cabin_class: Option<Scalar>,
+    #[serde(default)]
+    web_checkin_time: Option<Scalar>,
 }
 
 /// A value that ought to be a string but is routinely a number:
@@ -932,9 +946,13 @@ impl<'de> Deserialize<'de> for People {
 /// object or an array; each entry is a `ViewAction` (or similar)
 /// with a `name` and either a `url` scalar or a `target` list. We
 /// collect every https URL we can find and pair it with the
-/// action's name.
+/// action's name. A `CheckInAction` is set aside in `checkin`, since
+/// it is shown as its own link rather than as a generic one.
 #[derive(Debug, Default)]
-struct Actions(Vec<Action>);
+struct Actions {
+    links: Vec<Action>,
+    checkin: Option<String>,
+}
 
 impl<'de> Deserialize<'de> for Actions {
     fn deserialize<D>(de: D) -> Result<Self, D::Error>
@@ -947,20 +965,24 @@ impl<'de> Deserialize<'de> for Actions {
             serde_json::Value::Array(items) => items,
             other => vec![other],
         };
-        let mut out = Vec::new();
+        let mut out = Actions::default();
         for item in items {
             let Ok(node) = serde_json::from_value::<ActionNode>(item) else {
                 continue;
             };
+            if node.type_.as_deref() == Some("CheckInAction") {
+                out.checkin = out.checkin.or_else(|| node.urls().into_iter().next());
+                continue;
+            }
             let name = scalar(&node.name);
             for url in node.urls() {
-                out.push(Action {
+                out.links.push(Action {
                     name: name.clone(),
                     url,
                 });
             }
         }
-        Ok(Actions(out))
+        Ok(out)
     }
 }
 
@@ -969,6 +991,8 @@ impl<'de> Deserialize<'de> for Actions {
 /// of scalars, some of which may be app-scheme URLs we ignore).
 #[derive(Debug, Deserialize, Default)]
 struct ActionNode {
+    #[serde(rename = "@type", default)]
+    type_: Option<String>,
     #[serde(default)]
     name: Option<Scalar>,
     #[serde(default)]
@@ -1472,7 +1496,21 @@ fn segment_from(r: Record) -> Option<Segment> {
             .iter()
             .find_map(|t| t.ticketed_seat.as_ref())
     });
-    let (actions, barcodes, ticket_urls) = ticket_links(&r.action.0, &r.reserved_ticket.0);
+    let checkin_url = scalar(&r.checkin_url)
+        .filter(|u| is_http_url(u))
+        .or(r.action.checkin);
+    let (mut actions, barcodes, ticket_urls) = ticket_links(&r.action.links, &r.reserved_ticket.0);
+    // The check-in page gets its own link; a vendor that also lists it
+    // as a plain action shouldn't make it show twice.
+    actions.retain(|a| Some(&a.url) != checkin_url.as_ref());
+    let checkin_opens =
+        first([&f.web_checkin_time, &r.web_checkin_time, &NONE, &NONE]).and_then(|raw| {
+            let parsed = parse_timestamp(&raw);
+            if parsed.is_none() {
+                tracing::debug!(raw, "webCheckinTime wayfare can't parse");
+            }
+            parsed
+        });
     let seat = seat_source.and_then(|s| {
         let seat = Seat {
             number: scalar(&s.seat_number),
@@ -1530,6 +1568,8 @@ fn segment_from(r: Record) -> Option<Segment> {
         cancelled,
         status,
         booking_time,
+        checkin_url,
+        checkin_opens,
     })
 }
 
@@ -2695,5 +2735,123 @@ mod tests {
         assert_eq!(s.actions.len(), 2);
         assert_eq!(s.actions[0].url, "https://a.example/");
         assert_eq!(s.actions[1].url, "https://b.example/pdf");
+    }
+
+    /// Gmail's flight markup: `checkinUrl` on the reservation and
+    /// `webCheckinTime` on the flight.
+    #[test]
+    fn checkin_url_and_opening_time_are_read() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "reservationNumber": "XK9P2R",
+            "checkinUrl": "https://www.klm.com/check-in",
+            "reservationFor": {
+                "@type": "Flight",
+                "flightNumber": "1023",
+                "departureAirport": {"iataCode": "AMS"},
+                "arrivalAirport": {"iataCode": "LIS"},
+                "departureTime": "2026-05-14T07:25:00+02:00",
+                "webCheckinTime": "2026-05-13T05:25:00Z"
+            }
+        }));
+        assert_eq!(
+            s.checkin_url.as_deref(),
+            Some("https://www.klm.com/check-in")
+        );
+        assert_eq!(
+            s.checkin_opens,
+            Some(Timestamp::Zoned(
+                DateTime::parse_from_rfc3339("2026-05-13T05:25:00+00:00").unwrap()
+            ))
+        );
+    }
+
+    #[test]
+    fn checkin_action_is_kept_apart_from_other_actions() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "potentialAction": [
+                {"@type": "CheckInAction", "name": "Check in",
+                 "target": ["android-app://com.airline/", "https://airline.example/ci"]},
+                {"@type": "ViewAction", "name": "View booking",
+                 "url": "https://airline.example/booking"}
+            ],
+            "reservationFor": {"departureTime": "2026-05-14T07:25:00+02:00"}
+        }));
+        assert_eq!(s.checkin_url.as_deref(), Some("https://airline.example/ci"));
+        assert_eq!(
+            s.actions,
+            vec![Action {
+                name: Some("View booking".to_string()),
+                url: "https://airline.example/booking".to_string(),
+            }]
+        );
+    }
+
+    /// `checkinUrl` wins over a `CheckInAction`, and an action that
+    /// points at the same page isn't listed again.
+    #[test]
+    fn checkin_url_is_not_repeated_among_actions() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "checkinUrl": "https://airline.example/ci",
+            "potentialAction": [
+                {"@type": "CheckInAction", "url": "https://airline.example/other"},
+                {"@type": "ViewAction", "name": "Check in now",
+                 "url": "https://airline.example/ci"}
+            ],
+            "reservationFor": {"departureTime": "2026-05-14T07:25:00+02:00"}
+        }));
+        assert_eq!(s.checkin_url.as_deref(), Some("https://airline.example/ci"));
+        assert_eq!(s.actions, vec![]);
+    }
+
+    #[test]
+    fn non_http_checkin_url_is_dropped() {
+        let s = one(json!({
+            "@type": "FlightReservation",
+            "checkinUrl": "javascript:alert(1)",
+            "reservationFor": {"departureTime": "2026-05-14T07:25:00+02:00",
+                               "webCheckinTime": "not a time"}
+        }));
+        assert_eq!(s.checkin_url, None);
+        assert_eq!(s.checkin_opens, None);
+    }
+
+    /// In a file with several legs, each leg keeps its own check-in.
+    #[test]
+    fn each_leg_keeps_its_own_checkin() {
+        let segments = parse(&json!([
+            {
+                "@type": "FlightReservation",
+                "checkinUrl": "https://airline.example/ci/1",
+                "reservationFor": {"departureTime": "2026-05-14T07:25:00+02:00",
+                                   "webCheckinTime": "2026-05-13T07:25:00+02:00"}
+            },
+            {
+                "@type": "FlightReservation",
+                "reservationFor": {"departureTime": "2026-05-17T18:40:00+01:00",
+                                   "webCheckinTime": "2026-05-16T18:40:00+01:00"}
+            }
+        ]));
+        let got: Vec<_> = segments
+            .iter()
+            .map(|s| {
+                (
+                    s.checkin_url.as_deref(),
+                    s.checkin_opens.map(|t| t.to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    Some("https://airline.example/ci/1"),
+                    Some("2026-05-13 07:25".to_string())
+                ),
+                (None, Some("2026-05-16 18:40".to_string())),
+            ]
+        );
     }
 }

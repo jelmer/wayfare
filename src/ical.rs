@@ -209,6 +209,8 @@ mod tests {
             cancelled: false,
             status: None,
             booking_time: None,
+            checkin_url: None,
+            checkin_opens: None,
         }
     }
 

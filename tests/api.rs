@@ -443,6 +443,80 @@ async fn reservations_give_the_exact_moment_when_zoned() {
 }
 
 #[tokio::test]
+async fn reservations_carry_their_online_checkin() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    write(
+        tmp.path(),
+        "reservations/2026/tap-ab12cd.json",
+        br#"[{"@type":"FlightReservation","reservationNumber":"AB12CD",
+              "checkinUrl":"https://www.flytap.com/check-in",
+              "potentialAction":{"@type":"ViewAction","name":"Check in",
+                "url":"https://www.flytap.com/check-in"},
+              "reservationFor":{"@type":"Flight","flightNumber":"1234",
+                "departureAirport":{"iataCode":"LIS"},
+                "arrivalAirport":{"iataCode":"OPO"},
+                "departureTime":"2026-05-15T10:00:00+01:00",
+                "webCheckinTime":"2026-05-13T10:00:00+01:00"}},
+             {"@type":"FlightReservation","reservationNumber":"AB12CD",
+              "reservationFor":{"@type":"Flight","flightNumber":"1235",
+                "departureAirport":{"iataCode":"OPO"},
+                "arrivalAirport":{"iataCode":"LIS"},
+                "departureTime":"2026-05-16T10:00:00",
+                "webCheckinTime":"2026-05-14T10:00:00"}}]"#,
+    );
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/reservations").await;
+    assert_eq!(status, StatusCode::OK);
+    let checkins: Vec<_> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["summary"].as_str().unwrap(),
+                r["checkin_url"].clone(),
+                r["checkin_opens"].clone(),
+                r["actions"].clone(),
+            )
+        })
+        .collect();
+    let null = serde_json::Value::Null;
+    let json = |s: &str| serde_json::Value::from(s);
+    assert_eq!(
+        checkins,
+        vec![
+            (
+                "Stay at Hotel Alegria in Lisbon",
+                null.clone(),
+                null.clone(),
+                null.clone()
+            ),
+            (
+                "KL1023: AMS to LIS",
+                null.clone(),
+                null.clone(),
+                null.clone()
+            ),
+            (
+                "1234: LIS to OPO",
+                json("https://www.flytap.com/check-in"),
+                json("2026-05-13T10:00:00+01:00"),
+                null.clone(),
+            ),
+            // A floating time names no single moment.
+            ("1235: OPO to LIS", null.clone(), null.clone(), null.clone()),
+            (
+                "KL1698: LIS to AMS",
+                null.clone(),
+                null.clone(),
+                null.clone()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_ticket_is_served_in_its_own_type() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path());

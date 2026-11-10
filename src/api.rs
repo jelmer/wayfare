@@ -1343,6 +1343,14 @@ struct ApiReservation {
     /// Further vendor links ("View My Tickets"), separate from `url`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     actions: Vec<ApiAction>,
+    /// The airline's online check-in page. Not repeated in `actions`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkin_url: Option<String>,
+    /// When online check-in opens, as RFC 3339. Absent when the booking
+    /// doesn't say, or gives the time without an offset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    checkin_opens: Option<DateTime<FixedOffset>>,
     /// Barcodes the booking carries as data, to draw and scan.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     barcodes: Vec<ApiBarcode>,
@@ -1447,6 +1455,8 @@ impl ApiReservation {
             detail: segment.detail.clone(),
             url: segment.url.clone(),
             actions,
+            checkin_url: segment.checkin_url.clone(),
+            checkin_opens: segment.checkin_opens.and_then(Timestamp::zoned),
             barcodes: segment.barcodes.iter().map(ApiBarcode::from).collect(),
             // An all-empty Seat is what a booking with no seat
             // information parses to; report it as absent rather than
