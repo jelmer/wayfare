@@ -65,6 +65,12 @@ pub fn routes() -> Router<Arc<AppState>> {
         .routes(routes!(add_reservation_to_trip))
         .routes(routes!(remove_reservation_from_trip))
         .routes(routes!(stats))
+        .routes(routes!(list_unfiled))
+        .routes(routes!(list_dismissed))
+        .routes(routes!(attach_unfiled))
+        .routes(routes!(unfiled_new_trip))
+        .routes(routes!(dismiss_unfiled))
+        .routes(routes!(restore_dismissed))
         .split_for_parts();
     router.route(
         "/api/v1/openapi.json",
@@ -95,8 +101,9 @@ impl IntoResponse for ApiError {
 /// The store and reservations types both bail with distinctive
 /// prefixes exactly so this mapping stays honest: `no such ...` is a
 /// stale reference (404), `bad reservation path`, `does not hold` and
-/// `before it starts` and `named more than once` are caller mistakes
-/// (400), `already exists` is a clash (409), anything else is the
+/// `before it starts`, `named more than once` and a missing or
+/// malformed trip id are caller mistakes (400), `already exists` is a
+/// clash (409), anything else is the
 /// server (500).
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
@@ -108,6 +115,8 @@ impl From<anyhow::Error> for ApiError {
             || message.contains("does not hold")
             || message.contains("before it starts")
             || message.contains("named more than once")
+            || message.contains("a trip needs an id")
+            || message.contains("must be ASCII alphanumeric")
         {
             StatusCode::BAD_REQUEST
         } else if message.contains("already exists") {
@@ -1262,8 +1271,10 @@ struct ApiReservation {
     #[schema(value_type = String)]
     kind: &'static str,
     /// The trip this segment was grouped into, so a caller can follow
-    /// it to `/api/v1/trips/:id`.
-    trip: String,
+    /// it to `/api/v1/trips/:id`. Absent for an unfiled or dismissed
+    /// reservation, which is on no trip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trip: Option<String>,
     /// One-line description, as the timeline prints it.
     summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1334,7 +1345,8 @@ struct ApiReservation {
     num_rooms: Option<u32>,
     /// Tickets for this leg. A return booking's tickets are split
     /// between its legs when their slugs say which is which, and
-    /// shown on every leg when they don't.
+    /// shown on every leg when they don't. A reservation on no trip
+    /// lists only the tickets it links to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tickets: Vec<ApiTicket>,
     /// The wait at this leg's origin since the previous travel leg
@@ -1364,14 +1376,16 @@ impl From<&Layover> for ApiLayover {
 }
 
 impl ApiReservation {
+    /// `trip` is the trip the segment was grouped into, if any.
     fn new(
         segment: &Segment,
-        trip: &Trip,
+        trip: Option<&Trip>,
         images: &crate::ticket_image::Cache,
         user: &crate::config::User,
     ) -> Self {
         let mut tickets: Vec<ApiTicket> = trip
-            .tickets_for(segment)
+            .map(|t| t.tickets_for(segment))
+            .unwrap_or_default()
             .into_iter()
             .map(ApiTicket::from)
             .collect();
@@ -1383,16 +1397,18 @@ impl ApiReservation {
             provider: segment.provider.clone(),
         }));
         let actions: Vec<ApiAction> = segment.actions.iter().map(ApiAction::from).collect();
-        // Cancelled segments aren't in `trip.segments`, so they get none.
-        let layover_before = trip
-            .segments
-            .iter()
-            .position(|s| std::ptr::eq(s, segment))
-            .and_then(|index| trip.layover_before(index));
+        // Cancelled segments aren't in `trip.segments`, and unfiled ones
+        // have no trip, so neither gets one.
+        let layover_before = trip.and_then(|trip| {
+            trip.segments
+                .iter()
+                .position(|s| std::ptr::eq(s, segment))
+                .and_then(|index| trip.layover_before(index))
+        });
         ApiReservation {
             source: segment.source.clone(),
             kind: segment.kind.as_str(),
-            trip: trip.id.clone(),
+            trip: trip.map(|t| t.id.clone()),
             summary: segment.summary(),
             provider: segment.provider.clone(),
             reservation_number: segment.reservation_number.clone(),
@@ -1537,11 +1553,300 @@ async fn list_reservations(
         .iter()
         .flat_map(|trip| {
             trip.all_segments().map(|segment| {
-                ApiReservation::new(segment, trip, &state.ticket_image_cache, &state.user)
+                ApiReservation::new(segment, Some(trip), &state.ticket_image_cache, &state.user)
             })
         })
         .filter(|r| range.overlaps(r.start_date, r.end_date))
         .collect();
     out.sort_by(|a, b| (a.start_date, &a.source, a.kind).cmp(&(b.start_date, &b.source, b.kind)));
     Ok(Json(out))
+}
+
+/// What to prefill when turning an unfiled reservation into a trip: the
+/// values the grouper would pick for a trip of just this reservation.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiSuggestedTrip {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    destinations: Vec<String>,
+}
+
+/// A reservation mailsift filed that no trip has claimed, as the web
+/// UI's unfiled page lists it.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiUnfiled {
+    /// The reservation's source path, which the attach, new-trip and
+    /// dismiss requests take.
+    source: String,
+    /// The dates its segments cover.
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    /// Its segments, in scan order.
+    segments: Vec<ApiReservation>,
+    /// Up to 25 trip ids to attach it to, closest in time first.
+    suggested_trips: Vec<String>,
+    /// Fields for a new trip built around it.
+    new_trip: ApiSuggestedTrip,
+}
+
+/// A reservation dismissed from the unfiled list.
+#[derive(Debug, Serialize, ToSchema)]
+struct ApiDismissed {
+    source: String,
+    /// Empty when the reservation has since left the archive.
+    segments: Vec<ApiReservation>,
+}
+
+fn segments_of<'a>(
+    state: &AppState,
+    segments: impl IntoIterator<Item = &'a Segment>,
+) -> Vec<ApiReservation> {
+    segments
+        .into_iter()
+        .map(|s| ApiReservation::new(s, None, &state.ticket_image_cache, &state.user))
+        .collect()
+}
+
+/// Reservations no trip has claimed, latest first. Dismissed ones are
+/// left out; they are at `/api/v1/unfiled/dismissed`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/unfiled",
+    responses(
+        (status = 200, description = "Unfiled reservations", body = [ApiUnfiled]),
+    ),
+    tag = "unfiled",
+)]
+async fn list_unfiled(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<ApiUnfiled>>, ApiError> {
+    let (store, scan, trips) = state.view_full().await?;
+    let out = crate::trip::unfiled(&scan, &trips, &store)
+        .iter()
+        .map(|item| {
+            let suggested = crate::trip::suggested_for(item, &state.grouping.home, &trips);
+            ApiUnfiled {
+                source: item.source.clone(),
+                start_date: item.start().date_naive(),
+                end_date: item.end().date_naive(),
+                segments: segments_of(&state, &item.segments),
+                suggested_trips: crate::trip::suggest_trips_for(item, &trips)
+                    .into_iter()
+                    .take(25)
+                    .map(|t| t.id.clone())
+                    .collect(),
+                new_trip: ApiSuggestedTrip {
+                    id: suggested.id,
+                    name: suggested.title,
+                    destinations: suggested.destinations,
+                },
+            }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+/// Reservations dismissed from the unfiled list, by source path.
+#[utoipa::path(
+    get,
+    path = "/api/v1/unfiled/dismissed",
+    responses(
+        (status = 200, description = "Dismissed reservations", body = [ApiDismissed]),
+    ),
+    tag = "unfiled",
+)]
+async fn list_dismissed(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<ApiDismissed>>, ApiError> {
+    let (store, scan, _trips) = state.view_full().await?;
+    let out = store
+        .dismissed()
+        .iter()
+        .map(|source| ApiDismissed {
+            source: source.clone(),
+            segments: segments_of(&state, scan.segments().filter(|s| &s.source == source)),
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+#[derive(Deserialize, ToSchema)]
+struct AttachUnfiledBody {
+    reservation: String,
+    /// The trip to attach it to.
+    trip: String,
+}
+
+/// The unfiled reservation `source`, or a 404 naming it.
+fn find_unfiled(
+    store: &Store,
+    scan: &crate::store::Scan,
+    trips: &[Trip],
+    source: &str,
+) -> Result<crate::trip::Unfiled, ApiError> {
+    crate::trip::unfiled(scan, trips, store)
+        .into_iter()
+        .find(|u| u.source == source)
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no such unfiled reservation: {source}"),
+            )
+        })
+}
+
+/// Move an unfiled reservation onto an existing trip.
+#[utoipa::path(
+    post,
+    path = "/api/v1/unfiled/attach",
+    request_body = AttachUnfiledBody,
+    responses(
+        (status = 204, description = "Reservation attached to the trip"),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such unfiled reservation, or no such trip", body = ApiErrorBody),
+    ),
+    tag = "unfiled",
+)]
+async fn attach_unfiled(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<AttachUnfiledBody>,
+) -> Result<StatusCode, ApiError> {
+    require_trips(&state)?;
+    let (mut store, scan, trips) = state.view_full().await?;
+    find_unfiled(&store, &scan, &trips, &body.reservation)?;
+    edit::move_reservations(
+        &mut store,
+        &trips,
+        std::slice::from_ref(&body.reservation),
+        &body.trip,
+    )?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A new trip built around an unfiled reservation. Every field but
+/// `reservation` is optional: the id defaults to the one in the
+/// listing's `new_trip` and the dates to those the reservation covers,
+/// and without a name or destinations the trip is named the way an
+/// inferred one would be.
+#[derive(Deserialize, ToSchema)]
+struct UnfiledNewTripBody {
+    reservation: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    destinations: Vec<String>,
+    #[serde(default)]
+    start: Option<NaiveDate>,
+    #[serde(default)]
+    end: Option<NaiveDate>,
+}
+
+/// Turn an unfiled reservation into a trip of its own.
+#[utoipa::path(
+    post,
+    path = "/api/v1/unfiled/new-trip",
+    request_body = UnfiledNewTripBody,
+    responses(
+        (status = 201, description = "Trip created", body = ApiTrip),
+        (status = 400, description = "Bad request", body = ApiErrorBody),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such unfiled reservation", body = ApiErrorBody),
+        (status = 409, description = "A trip with that id already exists", body = ApiErrorBody),
+    ),
+    tag = "unfiled",
+)]
+async fn unfiled_new_trip(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<UnfiledNewTripBody>,
+) -> Result<Response, ApiError> {
+    require_trips(&state)?;
+    let (mut store, scan, trips) = state.view_full().await?;
+    let item = find_unfiled(&store, &scan, &trips, &body.reservation)?;
+    let id = match body.id {
+        Some(id) => id,
+        None => crate::trip::suggested_for(&item, &state.grouping.home, &trips).id,
+    };
+    let fields = Fields {
+        id: Some(&id),
+        name: body.name.as_deref(),
+        destinations: &body.destinations,
+        start: Some(body.start.unwrap_or_else(|| item.start().date_naive())),
+        end: Some(body.end.unwrap_or_else(|| item.end().date_naive())),
+    };
+    edit::create(&mut store, &trips, None, &fields)?;
+    state.file_into_new(&mut store, &body.reservation, &id)?;
+    let (store, trips) = state.view().await?;
+    let trip = store
+        .get(&id)
+        .ok_or_else(|| anyhow!("trip vanished after create: {id}"))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ApiTrip::new(trip, &trips, &state.user)),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, ToSchema)]
+struct UnfiledReservationBody {
+    reservation: String,
+}
+
+/// Take a reservation off the unfiled list, as belonging to no trip.
+/// Nothing is deleted, and `/api/v1/unfiled/restore` undoes it.
+#[utoipa::path(
+    post,
+    path = "/api/v1/unfiled/dismiss",
+    request_body = UnfiledReservationBody,
+    responses(
+        (status = 204, description = "Reservation dismissed"),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such unfiled reservation", body = ApiErrorBody),
+    ),
+    tag = "unfiled",
+)]
+async fn dismiss_unfiled(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<UnfiledReservationBody>,
+) -> Result<StatusCode, ApiError> {
+    require_trips(&state)?;
+    let (mut store, scan, trips) = state.view_full().await?;
+    find_unfiled(&store, &scan, &trips, &body.reservation)?;
+    // Orphaned too, as the web UI does, or the grouper could pull it
+    // onto an inferred trip later.
+    store.orphan(&body.reservation)?;
+    store.dismiss(&body.reservation)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Put a dismissed reservation back on the unfiled list, where the
+/// grouper may file it on a trip again.
+#[utoipa::path(
+    post,
+    path = "/api/v1/unfiled/restore",
+    request_body = UnfiledReservationBody,
+    responses(
+        (status = 204, description = "Reservation restored"),
+        (status = 403, description = "No trips directory configured", body = ApiErrorBody),
+        (status = 404, description = "No such dismissed reservation", body = ApiErrorBody),
+    ),
+    tag = "unfiled",
+)]
+async fn restore_dismissed(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<UnfiledReservationBody>,
+) -> Result<StatusCode, ApiError> {
+    let mut store = store_of(&state)?;
+    if !store.dismissed().contains(&body.reservation) {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no such dismissed reservation: {}", body.reservation),
+        ));
+    }
+    store.undismiss(&body.reservation)?;
+    store.unorphan(&body.reservation)?;
+    Ok(StatusCode::NO_CONTENT)
 }

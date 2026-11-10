@@ -1848,3 +1848,297 @@ async fn a_connecting_leg_carries_its_layover() {
         ]
     );
 }
+
+/// A hotel months away from the fixture's Lisbon trip, which no travel
+/// pulls into a group, so it stays unfiled.
+fn solo_hotel(root: &Path) {
+    write(
+        root,
+        "reservations/2026/hotel-solo-h-42.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"H-42",
+            "checkinDate":"2026-11-14","checkoutDate":"2026-11-16",
+            "reservationFor":{"name":"Hotel Solo",
+              "address":{"addressLocality":"Nowhere"}}}"#,
+    );
+}
+
+fn readonly_app(root: &Path) -> axum::Router {
+    router(AppState {
+        trips_dir: None,
+        ..state(root)
+    })
+}
+
+async fn unfiled_sources(app: axum::Router, uri: &str) -> Vec<String> {
+    let (status, value) = get_json(app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["source"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn unfiled_reservations_are_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/unfiled").await;
+    assert_eq!(status, StatusCode::OK);
+    let items = value.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item["source"], "2026/hotel-solo-h-42.json");
+    assert_eq!(item["start_date"], "2026-11-14");
+    assert_eq!(item["end_date"], "2026-11-16");
+    assert_eq!(
+        item["suggested_trips"],
+        serde_json::json!(["2026-05-lisbon"])
+    );
+    assert_eq!(
+        item["new_trip"],
+        serde_json::json!({
+            "id": "2026-11-nowhere",
+            "name": "Trip to Nowhere",
+            "destinations": ["Nowhere"],
+        })
+    );
+    let segments = item["segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0]["summary"], "Stay at Hotel Solo in Nowhere");
+    assert_eq!(segments[0]["kind"], "lodging");
+    // On no trip, so there is no trip to name.
+    assert_eq!(segments[0].get("trip"), None);
+}
+
+#[tokio::test]
+async fn a_readonly_deployment_lists_unfiled_but_refuses_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    assert_eq!(
+        unfiled_sources(readonly_app(tmp.path()), "/api/v1/unfiled").await,
+        vec!["2026/hotel-solo-h-42.json"]
+    );
+    assert_eq!(
+        unfiled_sources(readonly_app(tmp.path()), "/api/v1/unfiled/dismissed").await,
+        Vec::<String>::new()
+    );
+    let reservation = r#"{"reservation": "2026/hotel-solo-h-42.json"}"#;
+    let attach = r#"{"reservation": "2026/hotel-solo-h-42.json", "trip": "2026-05-lisbon"}"#;
+    for (uri, body) in [
+        ("/api/v1/unfiled/attach", attach),
+        ("/api/v1/unfiled/new-trip", reservation),
+        ("/api/v1/unfiled/dismiss", reservation),
+        ("/api/v1/unfiled/restore", reservation),
+    ] {
+        let (status, value) = json_body(readonly_app(tmp.path()), "POST", uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(value["error"], "no trips directory configured", "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn attaching_an_unfiled_reservation_moves_it_onto_the_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    let body = r#"{"reservation": "2026/hotel-solo-h-42.json", "trip": "2026-05-lisbon"}"#;
+    let (status, value) = json_body(app(tmp.path()), "POST", "/api/v1/unfiled/attach", body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+
+    assert_eq!(
+        unfiled_sources(app(tmp.path()), "/api/v1/unfiled").await,
+        Vec::<String>::new()
+    );
+    let (_, trip) = get_json(app(tmp.path()), "/api/v1/trips/2026-05-lisbon").await;
+    assert_eq!(
+        trip["reservations"],
+        serde_json::json!([
+            "2026/hotel-alegria-h-55120.json",
+            "2026/hotel-solo-h-42.json",
+            "2026/klm-xk9p2r-2026-05-14.json",
+            "2026/klm-xk9p2r-2026-05-17.json",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn attaching_needs_an_unfiled_reservation_and_a_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    // Already on a trip.
+    let body = r#"{"reservation": "2026/hotel-alegria-h-55120.json", "trip": "2026-05-lisbon"}"#;
+    let (status, value) = json_body(app(tmp.path()), "POST", "/api/v1/unfiled/attach", body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        value["error"],
+        "no such unfiled reservation: 2026/hotel-alegria-h-55120.json"
+    );
+
+    let body = r#"{"reservation": "2026/hotel-solo-h-42.json", "trip": "nope"}"#;
+    let (status, value) = json_body(app(tmp.path()), "POST", "/api/v1/unfiled/attach", body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(value["error"], "no such trip: nope");
+}
+
+#[tokio::test]
+async fn an_unfiled_reservation_becomes_a_trip_of_its_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    let body = r#"{"reservation": "2026/hotel-solo-h-42.json"}"#;
+    let (status, value) =
+        json_body(app(tmp.path()), "POST", "/api/v1/unfiled/new-trip", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "id": "2026-11-nowhere",
+            "destinations": ["Nowhere"],
+            "start": "2026-11-14",
+            "end": "2026-11-16",
+            "reservations": ["2026/hotel-solo-h-42.json"],
+            "bookings": [{"reference": "H-42"}],
+        })
+    );
+    assert_eq!(
+        unfiled_sources(app(tmp.path()), "/api/v1/unfiled").await,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn a_new_trip_takes_the_fields_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    let body = r#"{
+        "reservation": "2026/hotel-solo-h-42.json",
+        "id": "2026-11-away",
+        "name": "Weekend away",
+        "start": "2026-11-13",
+        "end": "2026-11-16"
+    }"#;
+    let (status, value) =
+        json_body(app(tmp.path()), "POST", "/api/v1/unfiled/new-trip", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["id"], "2026-11-away");
+    assert_eq!(value["name"], "Weekend away");
+    assert_eq!(value["start"], "2026-11-13");
+    assert_eq!(
+        value["reservations"],
+        serde_json::json!(["2026/hotel-solo-h-42.json"])
+    );
+}
+
+#[tokio::test]
+async fn a_new_trip_refuses_an_id_in_use_or_a_bad_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    let body = r#"{"reservation": "2026/hotel-solo-h-42.json", "id": "2026-05-lisbon"}"#;
+    let (status, value) =
+        json_body(app(tmp.path()), "POST", "/api/v1/unfiled/new-trip", body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(value["error"], "trip 2026-05-lisbon already exists");
+
+    let body = r#"{"reservation": "2026/hotel-solo-h-42.json", "id": "../x"}"#;
+    let (status, _) = json_body(app(tmp.path()), "POST", "/api/v1/unfiled/new-trip", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (_, trip) = get_json(app(tmp.path()), "/api/v1/trips/2026-05-lisbon").await;
+    assert_eq!(trip["reservations"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_dismissed_reservation_is_listed_apart_and_can_be_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    let body = r#"{"reservation": "2026/hotel-solo-h-42.json"}"#;
+    let (status, _) = json_body(app(tmp.path()), "POST", "/api/v1/unfiled/dismiss", body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        tmp.path()
+            .join("reservations/2026/hotel-solo-h-42.json")
+            .exists(),
+        "dismissing must not delete the reservation"
+    );
+
+    assert_eq!(
+        unfiled_sources(app(tmp.path()), "/api/v1/unfiled").await,
+        Vec::<String>::new()
+    );
+    let (status, value) = get_json(app(tmp.path()), "/api/v1/unfiled/dismissed").await;
+    assert_eq!(status, StatusCode::OK);
+    let items = value.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["source"], "2026/hotel-solo-h-42.json");
+    assert_eq!(
+        items[0]["segments"][0]["summary"],
+        "Stay at Hotel Solo in Nowhere"
+    );
+
+    let (status, _) = json_body(app(tmp.path()), "POST", "/api/v1/unfiled/restore", body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        unfiled_sources(app(tmp.path()), "/api/v1/unfiled").await,
+        vec!["2026/hotel-solo-h-42.json"]
+    );
+    assert_eq!(
+        unfiled_sources(app(tmp.path()), "/api/v1/unfiled/dismissed").await,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn a_dismissed_reservation_gone_from_the_archive_has_no_segments() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    let body = r#"{"reservation": "2026/hotel-solo-h-42.json"}"#;
+    json_body(app(tmp.path()), "POST", "/api/v1/unfiled/dismiss", body).await;
+    fs::remove_file(tmp.path().join("reservations/2026/hotel-solo-h-42.json")).unwrap();
+
+    let (_, value) = get_json(app(tmp.path()), "/api/v1/unfiled/dismissed").await;
+    assert_eq!(
+        value,
+        serde_json::json!([{"source": "2026/hotel-solo-h-42.json", "segments": []}])
+    );
+}
+
+#[tokio::test]
+async fn only_unfiled_reservations_are_dismissed_and_only_dismissed_ones_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    solo_hotel(tmp.path());
+
+    let body = r#"{"reservation": "2026/hotel-alegria-h-55120.json"}"#;
+    let (status, value) = json_body(app(tmp.path()), "POST", "/api/v1/unfiled/dismiss", body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        value["error"],
+        "no such unfiled reservation: 2026/hotel-alegria-h-55120.json"
+    );
+
+    let body = r#"{"reservation": "2026/hotel-solo-h-42.json"}"#;
+    let (status, value) = json_body(app(tmp.path()), "POST", "/api/v1/unfiled/restore", body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        value["error"],
+        "no such dismissed reservation: 2026/hotel-solo-h-42.json"
+    );
+}
