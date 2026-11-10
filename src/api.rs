@@ -16,6 +16,9 @@
 //! [`crate::edit`]. The filesystem work lives there, not here.
 //!
 //! Errors are returned as `{ "error": "..." }` with a matching status.
+//!
+//! Successful GETs carry an `ETag` and answer a matching
+//! `If-None-Match` with 304; see [`crate::etag`].
 
 use std::sync::Arc;
 
@@ -47,7 +50,10 @@ use crate::web::AppState;
 #[derive(OpenApi)]
 #[openapi(info(
     title = "wayfare API",
-    description = "JSON REST API over the same edits the web forms drive.",
+    description = "JSON REST API over the same edits the web forms drive.\n\n\
+        Successful GET responses carry a strong `ETag` and \
+        `Cache-Control: no-cache`. A GET whose `If-None-Match` names the \
+        current tag (or is `*`) is answered 304 Not Modified with no body.",
 ))]
 struct ApiDoc;
 
@@ -72,10 +78,12 @@ pub fn routes() -> Router<Arc<AppState>> {
         .routes(routes!(dismiss_unfiled))
         .routes(routes!(restore_dismissed))
         .split_for_parts();
-    router.route(
-        "/api/v1/openapi.json",
-        get(move || async move { Json(api.clone()) }),
-    )
+    router
+        .route(
+            "/api/v1/openapi.json",
+            get(move || async move { Json(api.clone()) }),
+        )
+        .layer(axum::middleware::from_fn(crate::etag::conditional_get))
 }
 
 /// A request or server failure rendered as JSON.

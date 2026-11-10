@@ -283,5 +283,10 @@ unix sockets (0666 by default).
 Both read the directories fresh on each request, so trips appear as
 mail arrives without a restart.
 
+`wayfare web` also serves a JSON API under `/api/v1`, described by
+`/api/v1/openapi.json`. Its GET responses carry an `ETag`, so a client
+that polls can send `If-None-Match` and get a bodyless 304 when
+nothing has changed.
+
 Nothing is ever written back: mailsift owns those directories and
 wayfare only reads them.
