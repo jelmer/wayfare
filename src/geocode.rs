@@ -92,6 +92,21 @@ impl Cache {
         resolve(&self.inner.lock().await.entries, place)
     }
 
+    /// An in-memory cache seeded with `(key, result)` pairs, never
+    /// written to disk. For tests; see [`Snapshot::from_entries`].
+    pub fn from_entries<I>(entries: I) -> Self
+    where
+        I: IntoIterator<Item = (String, Option<Coord>)>,
+    {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                entries: entries.into_iter().collect(),
+                path: None,
+                clean: true,
+            })),
+        }
+    }
+
     async fn get_key(&self, key: &str) -> Option<Option<Coord>> {
         self.inner.lock().await.entries.get(key).copied()
     }

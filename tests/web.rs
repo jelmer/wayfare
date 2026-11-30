@@ -2537,3 +2537,138 @@ async fn an_unfiled_cancelled_booking_is_marked() {
         "{body}"
     );
 }
+
+/// A flight to Vienna and a hotel there with no `geo` block, so the
+/// hotel's only way onto the map is the geocoder.
+fn unplaced_hotel_fixture(root: &Path) {
+    write(
+        root,
+        "reservations/2026/os-q7m4t2-2026-09-03.json",
+        br#"{"@type":"FlightReservation","reservationNumber":"Q7M4T2",
+            "reservationFor":{"flightNumber":"372",
+              "airline":{"iataCode":"OS","name":"Austrian"},
+              "departureAirport":{"iataCode":"AMS"},
+              "arrivalAirport":{"iataCode":"VIE"},
+              "departureTime":"2026-09-03T08:00:00+02:00",
+              "arrivalTime":"2026-09-03T10:00:00+02:00"}}"#,
+    );
+    write(
+        root,
+        "reservations/2026/gasthof-g-81234.json",
+        br#"{"@type":"LodgingReservation","reservationNumber":"G-81234",
+            "checkinDate":"2026-09-03","checkoutDate":"2026-09-05",
+            "reservationFor":{"name":"Gasthof Zum Eber",
+              "address":{"streetAddress":"Erfundene Gasse 9","addressLocality":"Vienna",
+                         "addressCountry":"AT"}}}"#,
+    );
+}
+
+/// A geocode cache that has asked about every place in the archive
+/// under `root` and found nothing.
+fn cache_of_misses(root: &Path) -> wayfare::geocode::Cache {
+    let scan = wayfare::store::scan(
+        Some(&root.join("reservations")),
+        Some(&root.join("tickets")),
+    )
+    .unwrap();
+    let entries: Vec<(String, Option<wayfare::model::Coord>)> = scan
+        .segments()
+        .flat_map(|s| [s.origin.as_ref(), s.destination.as_ref()])
+        .flatten()
+        .flat_map(wayfare::geocode::queries_for)
+        .map(|q| (q.key(), None))
+        .collect();
+    wayfare::geocode::Cache::from_entries(entries)
+}
+
+fn app_with_cache(root: &Path, geocode: wayfare::geocode::Cache) -> axum::Router {
+    router(AppState {
+        trips_dir: Some(root.join("trips")),
+        reservations_dir: Some(root.join("reservations")),
+        tickets_dir: Some(root.join("tickets")),
+        grouping: Grouper::default(),
+        user: Default::default(),
+        base_path: String::new(),
+        csrf: Default::default(),
+        flight_status: None,
+        geocode,
+        ticket_image_cache: Default::default(),
+    })
+}
+
+/// Every substring of `body` running from `start` up to and including
+/// the next `end`.
+fn fragments<'a>(body: &'a str, start: &str, end: &str) -> Vec<&'a str> {
+    body.match_indices(start)
+        .map(|(i, _)| {
+            let rest = &body[i..];
+            &rest[..rest.find(end).unwrap() + end.len()]
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_place_not_looked_up_yet_is_flagged() {
+    let tmp = tempfile::tempdir().unwrap();
+    unplaced_hotel_fixture(tmp.path());
+
+    let (_, body) = get_text(tmp.path(), "/trip/2026-09-vienna").await;
+    assert_eq!(
+        fragments(&body, "<span class=flag", "</span>"),
+        [
+            "<span class=flag>Not looked up</span>",
+            "<span class=flag title=\"Not on the map. Gasthof Zum Eber: not looked up\">\
+             Not looked up</span>",
+        ]
+    );
+    assert_eq!(
+        fragments(&body, "<details class=unlocated>", "</details>"),
+        [
+            "<details class=unlocated><summary>1 place not on the map (1 not looked up)</summary>\
+             <ul><li>Gasthof Zum Eber <span class=where>Erfundene Gasse 9, Vienna, AT</span> \
+             <span class=flag>Not looked up</span></li></ul></details>"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_place_the_geocoder_missed_is_flagged() {
+    let tmp = tempfile::tempdir().unwrap();
+    unplaced_hotel_fixture(tmp.path());
+    let app = || app_with_cache(tmp.path(), cache_of_misses(tmp.path()));
+
+    let (_, body) = get_text_with(app(), "/trip/2026-09-vienna").await;
+    assert_eq!(
+        fragments(&body, "<span class=flag title", "</span>"),
+        [
+            "<span class=flag title=\"Not on the map. Gasthof Zum Eber: no match found\">\
+          Not located</span>"
+        ]
+    );
+
+    let (_, index) = get_text_with(app(), "/").await;
+    assert_eq!(
+        fragments(&index, "<details class=unlocated>", "</details>"),
+        [
+            "<details class=unlocated><summary>1 place not on the map (1 not located)</summary>\
+             <ul><li>Gasthof Zum Eber <span class=where>Erfundene Gasse 9, Vienna, AT</span> \
+             <span class=flag>Not located</span> &middot; \
+             <a href=\"/trip/2026-09-vienna\">Trip to Vienna</a></li></ul></details>"
+        ]
+    );
+}
+
+/// Every place resolving means nothing to flag.
+#[tokio::test]
+async fn airports_alone_are_not_flagged() {
+    let tmp = tempfile::tempdir().unwrap();
+    unplaced_hotel_fixture(tmp.path());
+    fs::remove_file(tmp.path().join("reservations/2026/gasthof-g-81234.json")).unwrap();
+
+    let (_, index) = get_text(tmp.path(), "/").await;
+    assert_eq!(
+        fragments(&index, "class=unlocated", ">"),
+        Vec::<&str>::new()
+    );
+    assert_eq!(fragments(&index, "class=flag", ">"), Vec::<&str>::new());
+}
