@@ -41,7 +41,7 @@ use tracing::warn;
 use crate::csrf::{self, Secret};
 use crate::edit::{self, Fields};
 use crate::html::{esc, page};
-use crate::map::{self, Stop, Visit};
+use crate::map::{self, Stop, Unlocated, Visit};
 use crate::model::{Length, Money, Seat, Segment, SegmentKind, Timestamp};
 use crate::stats::{self, DayCount, DaysAway, Totals, Travelled};
 use crate::store::{self, Reservations, Ticket};
@@ -407,10 +407,18 @@ async fn index(
         // to the matches rather than always showing everything.
         let in_view: Vec<&Trip> = upcoming.iter().chain(past.iter()).collect();
         let visits = map::visited(&in_view, &state.geocode).await;
-        if !visits.is_empty() {
+        let misses = map::unlocated(
+            in_view
+                .iter()
+                .flat_map(|t| t.segments.iter().map(move |s| (*t, s))),
+        );
+        if !visits.is_empty() || !misses.is_empty() {
             body.push_str("<h2>Where you've been</h2>");
+        }
+        if !visits.is_empty() {
             body.push_str(&world_map_panel(&visits, &state));
         }
+        body.push_str(&unlocated_note(&misses, &state, true));
         let days = DaysAway::of(in_view.iter().copied(), Utc::now().date_naive());
         if !days.months.is_empty() {
             body.push_str("<h2>Days away</h2>");
@@ -509,7 +517,7 @@ fn travelled_label(t: &Travelled) -> String {
         let _ = write!(out, " ({} without a known route)", t.unknown_route);
     }
     if t.journeys > 0 {
-        let _ = write!(out, ", {}", t.distance_label());
+        let _ = write!(out, ", {}", t.short_distance_label());
     }
     out
 }
@@ -850,6 +858,10 @@ async fn show_trip(
     if !stops.is_empty() {
         body.push_str(&map_panel(&stops, &state));
     }
+    // Only what the timeline shows, so a hidden booking for another
+    // traveller doesn't turn up by name here.
+    let misses = map::unlocated(visible.iter().map(|s| (trip, *s)));
+    body.push_str(&unlocated_note(&misses, &state, false));
 
     // Cancelled bookings are listed on the days they were booked for,
     // alongside the ones that still stand.
@@ -1258,6 +1270,7 @@ fn segment_entry(
         pill = status.map(status_pill).unwrap_or_default(),
         badge = cancelled_badge(segment),
     );
+    out.push_str(&unlocated_badge(segment, trip));
 
     let mut notes: Vec<String> = Vec::new();
     if let Some(status) = status {
@@ -1685,6 +1698,75 @@ fn dismissed_section(scan: &store::Scan, store: &Store, state: &AppState) -> Str
 }
 
 /// Marks a cancelled booking or trip, styled like a flight status pill.
+/// A badge on a segment whose places aren't all on the map, saying
+/// which ones and why in its tooltip. "Not located" wins over "Not
+/// looked up" when both apply, since waiting won't fix that one.
+fn unlocated_badge(segment: &Segment, trip: &Trip) -> String {
+    if segment.cancelled {
+        return String::new();
+    }
+    let misses: Vec<(&crate::model::Place, Unlocated)> = map::segment_places(segment)
+        .into_iter()
+        .filter_map(|place| trip.locate(place).err().map(|why| (place, why)))
+        .collect();
+    let Some(why) = misses.iter().map(|(_, why)| *why).min() else {
+        return String::new();
+    };
+    let title = misses
+        .iter()
+        .map(|(place, why)| format!("{}: {}", place.label(), why.reason()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        " <span class=flag title=\"Not on the map. {title}\">{label}</span>",
+        title = esc(&title),
+        label = why.label(),
+    )
+}
+
+/// The places left off the map, as a collapsed list under it. With
+/// `link_trips` each entry links the trip it is on, for the index.
+fn unlocated_note(misses: &[map::Miss<'_>], state: &AppState, link_trips: bool) -> String {
+    if misses.is_empty() {
+        return String::new();
+    }
+    let count = |why: Unlocated| misses.iter().filter(|m| m.why == why).count();
+    let mut why = Vec::new();
+    for kind in [Unlocated::NotFound, Unlocated::NotLookedUp] {
+        if count(kind) > 0 {
+            why.push(format!("{} {}", count(kind), kind.label().to_lowercase()));
+        }
+    }
+    let mut out = format!(
+        "<details class=unlocated><summary>{n} place{s} not on the map ({why})</summary><ul>",
+        n = misses.len(),
+        s = if misses.len() == 1 { "" } else { "s" },
+        why = esc(&why.join(", ")),
+    );
+    for miss in misses {
+        let trip = match link_trips {
+            true => format!(
+                " &middot; <a href=\"{href}\">{title}</a>",
+                href = esc(&state.url(&format!("/trip/{}", miss.trip.id))),
+                title = esc(&miss.trip.title()),
+            ),
+            false => String::new(),
+        };
+        let address = match &miss.place.address {
+            Some(address) => format!(" <span class=where>{}</span>", esc(address)),
+            None => String::new(),
+        };
+        let _ = write!(
+            out,
+            "<li>{label}{address} <span class=flag>{why}</span>{trip}</li>",
+            label = esc(miss.place.label()),
+            why = miss.why.label(),
+        );
+    }
+    out.push_str("</ul></details>");
+    out
+}
+
 const CANCELLED_BADGE: &str = " <span class=\"status status-cancelled\">Cancelled</span>";
 
 fn cancelled_badge(segment: &Segment) -> &'static str {

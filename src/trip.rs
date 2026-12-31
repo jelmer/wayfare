@@ -284,6 +284,12 @@ impl Trip {
         crate::map::coord_of(place, &self.geocode)
     }
 
+    /// Like [`Trip::coord_of`], but says why a place has no
+    /// coordinate. See [`crate::map::locate`].
+    pub fn locate(&self, place: &Place) -> Result<Coord, crate::map::Unlocated> {
+        crate::map::locate(place, &self.geocode)
+    }
+
     /// Whether this trip was read from the store rather than inferred.
     pub fn is_stored(&self) -> bool {
         self.stored.is_some()

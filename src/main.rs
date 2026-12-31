@@ -440,7 +440,7 @@ fn travelled_label(t: &Travelled, one: &'static str, many: &'static str) -> Stri
         let _ = write!(out, " ({} without a known route)", t.unknown_route);
     }
     if t.journeys > 0 {
-        let _ = write!(out, ", {}", t.distance_label());
+        let _ = write!(out, ", {}", t.short_distance_label());
     }
     out
 }

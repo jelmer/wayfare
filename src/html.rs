@@ -77,11 +77,16 @@ background:var(--card);border:1px solid var(--line);border-left:3px solid var(--
 .segment.lodging{border-left-color:#9a6bb5}\
 .segment.event{border-left-color:#c2643f}\
 .segment.food{border-left-color:#bf5d76}\
-.status{display:inline-block;margin-left:.5rem;padding:.05rem .45rem;border-radius:99px;\
+.status,.flag{display:inline-block;margin-left:.5rem;padding:.05rem .45rem;border-radius:99px;\
 font-size:.7rem;font-weight:500;letter-spacing:.02em;vertical-align:.1rem;background:var(--line);color:var(--dim)}\
 .status-on-time,.status-boarding,.status-departed,.status-en-route,.status-landed{background:#204b30;color:#a7dcb2}\
 .status-delayed{background:#5a3b18;color:#f0c98a}\
 .status-cancelled,.status-diverted{background:#5a2222;color:#f3a8a8}\
+.flag{background:transparent;border:1px dashed var(--dim)}\
+.unlocated{margin:.5rem 0 1rem;color:var(--dim);font-size:.85rem}\
+.unlocated summary{cursor:pointer}\
+.unlocated li{margin-top:.2rem}\
+.unlocated .where{color:var(--dim)}\
 .layover{display:grid;grid-template-columns:8rem 1fr;gap:1rem;padding:.15rem 1rem .15rem 1rem;color:var(--dim);font-size:.85rem;font-style:italic;margin:.1rem 0}\
 .layover .summary{font-weight:normal}\
 .tickets{margin-top:.35rem;font-size:.85rem}\
