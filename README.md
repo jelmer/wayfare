@@ -290,3 +290,23 @@ nothing has changed.
 
 Nothing is ever written back: mailsift owns those directories and
 wayfare only reads them.
+
+## Container
+
+Images are published to `ghcr.io/jelmer/wayfare`. `latest` and `release`
+both point at the most recent release; there are also tags for each
+release (e.g. `v0.1.1`) and for the full id of each pushed commit.
+
+```sh
+podman run --rm -p 127.0.0.1:3000:3000 \
+    -v ./config:/etc/wayfare:ro \
+    -v ./reservations:/reservations:ro \
+    -v ./tickets:/tickets:ro \
+    -v wayfare-trips:/var/lib/wayfare \
+    ghcr.io/jelmer/wayfare
+```
+
+It reads `/etc/wayfare/config.toml`, where `reservations_dir` and
+`tickets_dir` should be the paths inside the container. Set `[user]
+names` as well, since there is no real name to fall back to. Trips are
+kept in `/var/lib/wayfare`, and the caches in `/var/cache/wayfare`.
